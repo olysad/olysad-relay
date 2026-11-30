@@ -1,15 +1,34 @@
 import { loadStats } from "@/lib/usage";
 import { statsEnabled, DASHBOARD_PASSWORD } from "@/lib/config";
+import { COOKIE_NAME, passwordMatches, verifyCookieValue } from "@/lib/dashAuth";
 import { NextRequest } from "next/server";
 
 export const dynamic = "force-dynamic";
 
+function cookieFrom(req: NextRequest): string | undefined {
+  const raw = req.headers.get("cookie") ?? "";
+  for (const part of raw.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === COOKIE_NAME) return rest.join("=");
+  }
+  return undefined;
+}
+
 function authorized(req: NextRequest): boolean {
   if (!DASHBOARD_PASSWORD) return true; // 没设密码就不拦，方便首次部署
+
+  // 1. 登录页发的 cookie（主要方式）
+  if (verifyCookieValue(cookieFrom(req))) return true;
+
+  // 2. Bearer 口令（脚本/curl 用）
   const auth = req.headers.get("authorization") ?? "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7) === DASHBOARD_PASSWORD;
-  // 也接受 ?key= 便于浏览器直接打开
-  return req.nextUrl.searchParams.get("key") === DASHBOARD_PASSWORD;
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    return passwordMatches(auth.slice(7).trim());
+  }
+
+  // 3. ?key= 口令（保留兼容，书签老链接还能用）
+  const key = req.nextUrl.searchParams.get("key");
+  return key !== null && passwordMatches(key);
 }
 
 export async function GET(req: NextRequest) {
