@@ -1,0 +1,138 @@
+# olysad-relay
+
+AIHubMix 反向代理，跑在 Vercel + Next.js 上。带用量统计和管理面板。
+
+> 用来替代原来跑在香港服务器上的 `main.py`（那个服务器 2026-12-22 到期停用）。
+> 行为兼容：token 校验规则、路径转发规则都和原版一致，调用方只需改域名。
+
+## 它做什么
+
+```
+调用方 ──→ https://你的域名/<token>/v1/chat/completions
+              │
+              ├─ 校验 token（header 或路径第一段）
+              ├─ 转发给 api.aihubmix.com
+              ├─ 顺手记录：模型名、token 数、耗时、状态码
+              └─ 原样返回（流式响应也是边转边返回）
+```
+
+## 调用方式
+
+两种都要带 token，选一种：
+
+```bash
+# 方式一：header（推荐）
+curl https://你的域名/v1/chat/completions \
+  -H "x-relay-token: <RELAY_TOKEN>" \
+  -H "Authorization: Bearer sk-你的AIHubMix密钥" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
+
+# 方式二：token 放路径第一段
+curl https://你的域名/<RELAY_TOKEN>/v1/chat/completions \
+  -H "Authorization: Bearer sk-你的AIHubMix密钥" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
+```
+
+也就是说，任何 OpenAI 兼容的客户端，把 `baseURL` 换成 `https://你的域名/<RELAY_TOKEN>/v1` 就能直接用。
+
+## 部署
+
+### 1. 建 Supabase 项目
+
+1. 去 [supabase.com](https://supabase.com) 注册，新建一个免费项目
+2. 打开 **SQL Editor**，把 [`supabase/schema.sql`](supabase/schema.sql) 整段贴进去执行
+3. 进 **Project Settings → API**，抄下三样：
+   - `Project URL` → 环境变量 `SUPABASE_URL`
+   - `service_role` 密钥 → 环境变量 `SUPABASE_SERVICE_ROLE_KEY`
+
+> **注意**：`service_role` 密钥权限很大，只能在 Vercel 的服务端环境变量里存，**绝对不能**写进 `NEXT_PUBLIC_` 开头的变量或前端代码。
+
+### 2. 导入 Vercel
+
+1. Vercel → **Add New → Project** → 选 `olysad/olysad-relay` 仓库
+2. Framework 会自动识别成 Next.js，**不用改构建配置**
+3. 在 **Environment Variables** 里加下面这些（Production / Preview 都勾上）
+
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `RELAY_TOKEN` | 建议 | 调用方要带的口令。不设则不校验，任何人都能用 |
+| `RELAY_TARGET` | 可选 | 上游地址，默认 `https://api.aihubmix.com` |
+| `SUPABASE_URL` | 想用面板就必填 | Supabase 项目地址 |
+| `SUPABASE_SERVICE_ROLE_KEY` | 想用面板就必填 | Supabase service_role 密钥 |
+| `DASHBOARD_PASSWORD` | 建议 | 面板口令。不设则面板公开可看 |
+
+4. 点 **Deploy**
+
+### 3. 绑域名（**这步不能省**）
+
+`xxx.vercel.app` 在国内访问不稳定。要国内稳定访问，必须绑自己的域名：
+
+1. Vercel 项目 → **Settings → Domains → Add**
+2. 填你的域名，按提示去 DNS 商加记录
+3. 等证书签发（一般几分钟）
+
+> 域名要一个正常买来的域名。`eu.org` 之类的免费二级域名虽然免费，但申请要人工审核、时间不确定。
+
+### 4. 验证
+
+```bash
+# 应该返回 ok:true，且 stats:enabled
+curl https://你的域名/api/ping
+
+# 面板能打开
+open https://你的域名/dashboard?key=<DASHBOARD_PASSWORD>
+```
+
+## 本地开发
+
+```bash
+pnpm install
+cp .env.example .env.local   # 填自己的值
+pnpm dev                     # http://localhost:3000
+```
+
+改了 `.env.local` 之后要**重启** dev server，Next 不会热更新环境变量。
+
+## 面板
+
+`/dashboard` 能看：
+
+- 调用次数、输入/输出 tokens、平均耗时、失败次数
+- 每日调用量柱状图（1 天 / 7 天 / 30 天）
+- 按模型聚合
+- 最近 50 条调用明细（含路径、状态码、耗时）
+
+有 `DASHBOARD_PASSWORD` 时，访问要带 `?key=<口令>` 或 `Authorization: Bearer <口令>`。
+
+## 一些踩过的坑
+
+**Vercel Hobby 函数上限 5 分钟**（官方文档写明 300 秒）。正常 LLM 调用远到不了，但如果接了特别慢的模型要留意。
+
+**流式响应的 usage 要旁路嗅探**。上游 SSE 只有在最后几个分片里才带 `usage`，所以 `src/lib/stream.ts` 用 `tee()` 复制一条流专门解析，不影响返回给客户端的字节流。
+
+**写库失败不能影响转发**。`recordUsage` 全包了 try/catch，Supabase 挂了最多丢统计，不会让请求失败。
+
+**Supabase 免费项目 7 天不活动会暂停**。只要还在调 relay 就不会触发；长期不用的话被暂停了，要在面板里点一下恢复。
+
+**免费版 500MB 数据库**。一条记录大概几百字节，够存几百万次调用。`schema.sql` 末尾留了 90 天清理语句，需要的话在 Supabase 里配个定时任务。
+
+## 结构
+
+```
+src/
+├── app/
+│   ├── [...path]/route.ts    # 核心：转发 + 记录
+│   ├── api/ping/route.ts     # 自检
+│   ├── api/stats/route.ts    # 面板数据
+│   ├── dashboard/page.tsx    # 面板页面
+│   ├── page.tsx              # 首页（调用示例）
+│   └── layout.tsx
+└── lib/
+    ├── config.ts             # 环境变量集中读取
+    ├── supabase.ts           # service_role 客户端
+    ├── usage.ts              # 记录与聚合
+    └── stream.ts             # 流式响应 usage 嗅探
+supabase/schema.sql           # 建表语句
+```
