@@ -1,6 +1,14 @@
 import { adminClient } from "./supabase";
 import { statsEnabled } from "./config";
 
+/**
+ * 面板只统计对话请求。
+ * 像 /v1/models 这种辅助请求也会落库，但它们没有 model、没有 usage，
+ * 混进来会在「按模型」里多出一根「未知」柱子，所以从页面数据里排掉。
+ * 数据库里的原始记录保留，只是不往面板送。
+ */
+export const CHAT_PATH = "/v1/chat/completions";
+
 export interface UsageRow {
   path: string;
   model: string | null;
@@ -38,6 +46,7 @@ export interface StatsSummary {
   recent: {
     created_at: string;
     path: string;
+    client_ip: string | null;
     model: string | null;
     status: number;
     total_tokens: number | null;
@@ -74,7 +83,8 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
   const since = new Date(Date.now() - (days + 1) * 86400_000).toISOString();
   const { data, error } = await adminClient()
     .from("relay_usage")
-    .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms")
+    .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip")
+    .eq("path", CHAT_PATH)
     .gte("created_at", since)
     .order("created_at", { ascending: false })
     .limit(5000);

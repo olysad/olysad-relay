@@ -88,9 +88,9 @@ async function load(days) {
 
   const esc = (v) => String(v ?? '-').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   $('recent').innerHTML = s.recent.length
-    ? '<table class="wide-only"><tr><th>时间</th><th>路径</th><th>模型</th><th>状态</th><th>tokens</th><th>耗时</th></tr>' +
+    ? '<table class="wide-only"><tr><th>时间</th><th>IP</th><th>模型</th><th>状态</th><th>tokens</th><th>耗时</th></tr>' +
       s.recent.map(r => '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="mono">' +
-        esc(r.path) + '</td><td>' + esc(r.model || '-') + '</td><td class="' + (r.status >= 400 ? 'bad' : 'ok') + '">' +
+        esc(r.client_ip || '-') + '</td><td>' + esc(r.model || '-') + '</td><td class="' + (r.status >= 400 ? 'bad' : 'ok') + '">' +
         r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + r.duration_ms + 'ms</td></tr>').join('') +
       '</table>' +
       // 窄屏：一行只放时间/模型/状态，其余折叠，点 ⋯ 展开
@@ -106,7 +106,7 @@ async function load(days) {
             '<button class="rbtn" data-row="' + i + '" aria-expanded="false" aria-label="展开详情">⋯</button>' +
           '</div>' +
           '<div class="rdetail"><div class="rinner">' +
-            '<div><span>路径</span><code>' + esc(r.path) + '</code></div>' +
+            '<div><span>IP</span><code>' + esc(r.client_ip || '-') + '</code></div>' +
             '<div><span>tokens</span><b>' + (r.total_tokens ?? '-') + '</b></div>' +
             '<div><span>耗时</span><b>' + r.duration_ms + 'ms</b></div>' +
           '</div></div>' +
