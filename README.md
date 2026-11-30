@@ -46,6 +46,10 @@ curl https://你的域名/<RELAY_TOKEN>/v1/chat/completions \
 
 也就是说，任何 OpenAI 兼容的客户端，把 `baseURL` 换成 `https://你的域名/<RELAY_TOKEN>/v1` 就能直接用。
 
+> **注意**：这里的「你的域名」必须是用**不跳转**的那个（带不带 `www` 一字不差）。
+> 如果根域名会 308 跳到 `www`，而你填了根域名，鉴权头会在跳转时丢掉，
+> 报「API Key 无效 / `no key provided`」。详见下面「绑域名」一节。
+
 ## 传图片（多模态）
 
 **必须用 OpenAI 的 `image_url` 格式，不能用 Anthropic 原生的 `image` + `base64` 格式。**
@@ -125,6 +129,30 @@ curl https://你的域名/v1/chat/completions \
 3. 等证书签发（一般几分钟）
 
 > 域名要一个正常买来的域名。`eu.org` 之类的免费二级域名虽然免费，但申请要人工审核、时间不确定。
+
+#### ⚠️ 填 baseURL 时必须用「不跳转」的那个域名
+
+Vercel 上同一个项目的根域名和 `www` 只有一个是真的在服务，另一个是 **308 跳转**。
+跳转会把 `Authorization` 头剥掉，上游于是报 **`no key provided`**，
+调用方界面上往往显示成「API Key 无效或已过期」，很容易误判成密钥坏了。
+
+> 2026-11-30 实测（真实踩过）：
+>
+> | 域名 | 结果 |
+> | --- | --- |
+> | `https://olysad-relay.site/v1/...` | 308 跳到 `www.`，跳完之后 `{"error":{"message":"no key provided"}}` |
+> | `https://www.olysad-relay.site/v1/...` | 200，正常返回 |
+>
+> 判断方法：`curl -sI https://你的域名/api/ping | head -3`
+> - 返回 `HTTP/2 200` → 这个域名能直接填
+> - 返回 `HTTP/2 308` 且带 `location:` → 这个不能填，换成 `location` 里那个
+
+**两头的规则**：
+
+- 调用方（App / SDK / 客户端）的 `baseURL` 必须和 Vercel 里「主域名」**一字不差**，`www` 该有就有；
+- 想换哪个域名当主，去 **Vercel → Settings → Domains** 把那个设成主域名，
+  **不要**自己在 DNS 面板里手改 CNAME / A 记录 —— 那样 Vercel 侧的跳转规则没跟着变，只会更乱。
+  改完 DNS 和 Vercel 的域名设置要对得上，两边一起改才算数。
 
 ### 4. 验证
 
