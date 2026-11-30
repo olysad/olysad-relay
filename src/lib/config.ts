@@ -8,6 +8,17 @@ export const SUPABASE_SERVICE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? ""
 
 export const DASHBOARD_PASSWORD = (process.env.DASHBOARD_PASSWORD ?? "").trim();
 
+/* ---- 账单相关 ---- */
+
+/** 查上游用量 / 消费金额时用的 AIHubMix 密钥；不填就复用 RELAY 转发时调用方自带的那把 */
+export const AIHUBMIX_API_KEY = (process.env.AIHUBMIX_API_KEY ?? "").trim();
+
+/** 上游 billing 接口可能要求的额外头（本仓库历史配置里有 X-Relay-Token） */
+export const AIHUBMIX_BILLING_HDR = (process.env.AIHUBMIX_BILLING_HEADER ?? "").trim();
+
+/** 还没记账时的初始充值额（美元）。真正的充值额记在 Supabase 里，这里只是兜底 */
+export const CHARGE_INITIAL = Number(process.env.AIHUBMIX_CHARGE_INITIAL ?? "20") || 0;
+
 export function relayTarget(): string {
   return RELAY_TARGET.replace(/\/+$/, "");
 }
@@ -15,4 +26,9 @@ export function relayTarget(): string {
 /** 面板是否可用：需要 supabase 三件套都配齐 */
 export function statsEnabled(): boolean {
   return Boolean(SUPABASE_URL && SUPABASE_SERVICE_KEY);
+}
+
+/** 账单金额能否查：需要上游密钥 */
+export function billingEnabled(): boolean {
+  return Boolean(AIHUBMIX_API_KEY);
 }

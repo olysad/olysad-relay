@@ -25,3 +25,23 @@ alter table public.relay_usage enable row level security;
 
 -- 只保留 90 天，避免免费版 500MB 撑爆（可在 Supabase 里加定时任务执行）
 -- delete from public.relay_usage where created_at < now() - interval '90 days';
+
+
+-- ============================================================
+-- 充值额记账流水
+-- 面板上的「记一笔 / 直接调成 / 撤回」都写这张表
+-- 当前充值额 = 所有 amount 之和；已用金额由上游 billing 接口给
+-- ============================================================
+
+create table if not exists public.relay_charge_ledger (
+  id          bigserial primary key,
+  created_at  timestamptz not null default now(),
+  amount      numeric(12,4) not null,   -- 正数=充值，负数=扣减/修正
+  note        text
+);
+
+create index if not exists relay_charge_ledger_created_at_idx
+  on public.relay_charge_ledger (created_at desc);
+
+alter table public.relay_charge_ledger enable row level security;
+

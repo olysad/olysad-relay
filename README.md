@@ -71,6 +71,9 @@ curl https://你的域名/<RELAY_TOKEN>/v1/chat/completions \
 | `SUPABASE_URL` | 想用面板就必填 | Supabase 项目地址 |
 | `SUPABASE_SERVICE_ROLE_KEY` | 想用面板就必填 | Supabase service_role 密钥 |
 | `DASHBOARD_PASSWORD` | 建议 | 面板口令。不设则面板公开可看 |
+| `AIHUBMIX_API_KEY` | 想用账单就必填 | 查上游已用金额用的 AIHubMix 密钥。**服务端专用，绝不外传前端** |
+| `AIHUBMIX_CHARGE_INITIAL` | 可选 | 还没有任何调整记录时的初始充值额（美元），默认 `20` |
+| `AIHUBMIX_BILLING_HEADER` | 可选 | 上游 billing 要额外头时写 `头名: 值` |
 
 4. 点 **Deploy**
 
@@ -108,12 +111,31 @@ pnpm dev                     # http://localhost:3000
 
 `/dashboard` 能看：
 
+- **AIHubMix 账单**：已用金额（上游 `/v1/dashboard/billing/usage`，单位美分换算成美元）、
+  充值额（本地流水求和）、估算余额 = 充值额 − 已用。
+  面板上可以直接「记一笔」（正数充值 / 负数扣减）或「直接调成」某个数，
+  每一次调整都留一条流水，可撤回。
 - 调用次数、输入/输出 tokens、平均耗时、失败次数
 - 每日调用量柱状图（1 天 / 7 天 / 30 天）
 - 按模型聚合
 - 最近 50 条调用明细（含路径、状态码、耗时）
 
+> **账单为什么必须在服务端查**：`api.aihubmix.com` 在部分网络（含国内手机直连）完全连不上，
+> 但 Vercel 的服务端能连通。所以 `/api/billing` 由服务端带 `AIHUBMIX_API_KEY` 去查，
+> 密钥只在 Vercel 环境变量里，不回传前端。
+
+> **充值额为什么存 Supabase 而不是环境变量**：环境变量改一次要重新部署，
+> 手机上点一下就记一笔做不到；而且没法留流水、没法撤回。
+
 有 `DASHBOARD_PASSWORD` 时，访问要带 `?key=<口令>` 或 `Authorization: Bearer <口令>`。
+
+接口一览：
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| `GET` | `/api/billing` | 查账单（`?recheck=1` 强制重查上游） |
+| `POST` | `/api/billing` | `{"amount":20}` 记一笔；`{"set":30}` 直接调成 30 |
+| `DELETE` | `/api/billing?id=12` | 撤回第 12 条流水 |
 
 ## 一些踩过的坑
 

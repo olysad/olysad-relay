@@ -102,14 +102,101 @@ async function load(days) {
     : '<p class="dim">暂无数据</p>';
 }
 
+/* ---------------- 账单 ---------------- */
+
+const usd = (n) => n === null || n === undefined ? '—'
+  : '$' + Number(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
+function renderBilling(b) {
+  $('used').textContent = usd(b.used_usd);
+  $('charged').textContent = usd(b.charged_usd);
+  $('remain').textContent = usd(b.remaining_usd);
+
+  const left = b.remaining_usd;
+  $('remain').className = 'val' + (left !== null && left < 0 ? ' neg' : '');
+
+  const notes = [];
+  if (b.usage_source !== 'upstream') notes.push('查不到上游用量：' + (b.usage_error || '未知原因'));
+  if (b.fallback_initial) notes.push('还没有任何调整记录，充值额按初始值 ' + usd(b.charged_usd) + ' 算');
+  $('billnote').textContent = notes.join('；');
+  $('billnote').style.display = notes.length ? 'block' : 'none';
+
+  $('ledger').innerHTML = b.ledger.length
+    ? '<table><tr><th>时间</th><th>调整</th><th>说明</th><th></th></tr>' +
+      b.ledger.slice().reverse().map(r =>
+        '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="' +
+        (r.amount < 0 ? 'bad' : 'ok') + '">' + (r.amount > 0 ? '+' : '') + usd(r.amount) +
+        '</td><td>' + (r.note || '-') + '</td><td><button class="del" data-id="' + r.id + '">撤回</button></td></tr>'
+      ).join('') + '</table>'
+    : '<p class="dim">还没有充值 / 调整记录</p>';
+
+  document.querySelectorAll('#ledger .del').forEach(btn =>
+    btn.addEventListener('click', async () => {
+      if (!confirm('撤回这条调整记录？')) return;
+      const res = await fetch('/api/billing?id=' + btn.dataset.id, { method: 'DELETE' });
+      if (res.ok) renderBilling(await res.json());
+      else $('billnote').textContent = '撤回失败';
+    }));
+}
+
+async function loadBilling(recheck) {
+  const res = await fetch('/api/billing' + (recheck ? '?recheck=1' : ''));
+  if (res.status === 401) { location.reload(); return; }
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    $('billnote').textContent = '账单加载失败：' + (e.error || res.status);
+    $('billnote').style.display = 'block';
+    return;
+  }
+  renderBilling(await res.json());
+}
+
+async function adjustBilling(payload) {
+  $('billnote').textContent = '保存中…';
+  $('billnote').style.display = 'block';
+  try {
+    const res = await fetch('/api/billing', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      $('billnote').textContent = '保存失败：' + (e.error || res.status);
+      return;
+    }
+    renderBilling(await res.json());
+  } catch {
+    $('billnote').textContent = '网络错误，稍后再试';
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   load(7);
+  loadBilling(false);
   document.querySelectorAll('[data-days]').forEach(b =>
     b.addEventListener('click', () => {
       document.querySelectorAll('[data-days]').forEach(x => x.classList.remove('on'));
       b.classList.add('on');
       load(Number(b.dataset.days));
     }));
+
+  $('refresh-bill').addEventListener('click', () => loadBilling(true));
+
+  $('chg-add').addEventListener('click', () => {
+    const v = Number($('chg-input').value);
+    if (!Number.isFinite(v) || v === 0) { alert('请输入一个非 0 的数字'); return; }
+    adjustBilling({ amount: v, note: v > 0 ? '充值' : '扣减' });
+    $('chg-input').value = '';
+  });
+
+  $('chg-set').addEventListener('click', () => {
+    const v = Number($('chg-input').value);
+    if (!Number.isFinite(v) || v < 0) { alert('请输入一个非负数字'); return; }
+    if (!confirm('把充值额直接调整成 ' + usd(v) + '？')) return;
+    adjustBilling({ set: v, note: '直接调整' });
+    $('chg-input').value = '';
+  });
   document.getElementById('logout').addEventListener('click', async () => {
     await fetch('/api/dashboard-login', { method: 'DELETE' });
     location.reload();
@@ -136,6 +223,28 @@ function DataView() {
           <button data-days="7" className="on">7 天</button>
           <button data-days="30">30 天</button>
         </div>
+
+        <section className="bill">
+          <div className="billhead">
+            <h2>AIHubMix 账单</h2>
+            <button id="refresh-bill" className="ghost">重新查询</button>
+          </div>
+          <div className="cards">
+            <div className="card"><div className="lbl">已用</div><div className="val" id="used">-</div></div>
+            <div className="card"><div className="lbl">充值额</div><div className="val" id="charged">-</div></div>
+            <div className="card"><div className="lbl">估算余额</div><div className="val" id="remain">-</div></div>
+          </div>
+          <p id="billnote" className="note" style={{ display: "none" }}></p>
+
+          <div className="adjust">
+            <input id="chg-input" type="number" step="0.01" min="0" placeholder="金额（美元）" />
+            <button id="chg-add" className="primary">记一笔</button>
+            <button id="chg-set" className="ghost">直接调成</button>
+          </div>
+          <p className="hint">记一笔：正数=充值、负数=扣减；文字记下每次变动，可撤回。</p>
+
+          <div id="ledger"><p className="dim">加载中…</p></div>
+        </section>
 
         <div className="cards">
           <div className="card"><div className="lbl">调用次数</div><div className="val" id="calls">-</div></div>
@@ -206,4 +315,22 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
 .mono { font-family: ui-monospace, Menlo, monospace; }
 .ok { color: #1a7f37; } .bad { color: #cf222e; font-weight: 600; }
 .dim { color: #8b949e; font-size: 13px; }
+
+/* 账单 */
+.billhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.billhead h2 { margin: 0; }
+.bill .cards { margin-bottom: 12px; }
+.val.neg { color: #cf222e; }
+.note { background: #fff8e1; border: 1px solid #f0d58c; border-radius: 6px;
+        padding: 8px 12px; font-size: 12.5px; color: #7a5b00; margin: 0 0 14px; }
+.adjust { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }
+.adjust input { border: 1px solid #d8dee4; border-radius: 6px; padding: 7px 10px;
+                font-size: 13px; width: 150px; }
+.adjust input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+.primary { background: #1f2328; color: #fff; border: 0; border-radius: 6px;
+           padding: 7px 14px; font-size: 13px; cursor: pointer; }
+.primary:hover { background: #30363d; }
+.hint { color: #8b949e; font-size: 12px; margin: 0 0 14px; }
+.del { border: 0; background: none; color: #cf222e; font-size: 12px; cursor: pointer; padding: 2px 4px; }
+.del:hover { text-decoration: underline; }
 `;
