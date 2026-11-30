@@ -208,7 +208,8 @@ pnpm dev                     # http://localhost:3000
 > **充值额为什么存 Supabase 而不是环境变量**：环境变量改一次要重新部署，
 > 手机上点一下就记一笔做不到；而且没法留流水、没法撤回。
 
-有 `DASHBOARD_PASSWORD` 时，访问要带 `?key=<口令>` 或 `Authorization: Bearer <口令>`。
+`DASHBOARD_PASSWORD` 设了的话，打开面板会先出登录页，登录后种一个 Cookie；
+脚本 / curl 还是可以直接带 `?key=<口令>` 或 `Authorization: Bearer <口令>`。
 
 接口一览：
 
@@ -219,6 +220,8 @@ pnpm dev                     # http://localhost:3000
 | `GET` | `/api/billing` | 查账单（`?recheck=1` 强制重查上游） |
 | `POST` | `/api/billing` | `{"amount":20}` 记一笔；`{"set":30}` 直接调成 30 |
 | `DELETE` | `/api/billing?id=12` | 撤回第 12 条流水 |
+| `POST` | `/api/dashboard-login` | 登录：`{"password":"..."}`，成功后种 Cookie |
+| `DELETE` | `/api/dashboard-login` | 退出，清 Cookie |
 
 ## 一些踩过的坑
 
@@ -249,6 +252,8 @@ src/
 │   ├── api/ping/route.ts       # 自检
 │   ├── api/stats/route.ts      # 面板聚合数据
 │   ├── api/calls/route.ts      # 记录页分页数据
+│   ├── api/billing/route.ts    # 账单查询与充值流水
+│   ├── api/dashboard-login/route.ts # 面板登录 / 退出
 │   ├── dashboard/page.tsx      # 面板页面
 │   ├── dashboard/calls/page.tsx # 记录页（分页 + 筛选）
 │   ├── dashboard/Charts.tsx    # 每日 / 按模型图表
@@ -257,9 +262,12 @@ src/
 │   ├── page.tsx                # 首页（调用示例）
 │   └── layout.tsx
 └── lib/
+    ├── apiAuth.ts              # 面板接口鉴权（cookie / Bearer / ?key=）
+    ├── billing.ts              # 账单查询与充值流水
     ├── config.ts               # 环境变量集中读取
+    ├── dashAuth.ts             # 登录 Cookie 的签发与校验
+    ├── stream.ts               # 流式响应 usage 嗅探（拿不到就返回空对象）
     ├── supabase.ts             # service_role 客户端
-    ├── usage.ts                # 记录、聚合、分页查询
-    └── stream.ts               # 流式响应 usage 嗅探（拿不到就返回空对象）
+    └── usage.ts                # 记录、聚合、分页查询
 supabase/schema.sql             # 建表语句
 ```
