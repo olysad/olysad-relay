@@ -160,9 +160,12 @@ Vercel 上同一个项目的根域名和 `www` 只有一个是真的在服务，
 # 应该返回 ok:true，且 stats:enabled
 curl https://你的域名/api/ping
 
-# 面板能打开
-open https://你的域名/dashboard?key=<DASHBOARD_PASSWORD>
+# 面板能打开（要登录，输 DASHBOARD_PASSWORD）
+open https://你的域名/dashboard
 ```
+
+> 首页（`/`）底部会显示「最后更新：构建时间」。部署完刷新首页，
+> 时间变了就说明新版本已经生效，不用靠猜。
 
 ## 本地开发
 
@@ -210,7 +213,15 @@ pnpm dev                     # http://localhost:3000
 
 **Vercel Hobby 函数上限 5 分钟**（官方文档写明 300 秒）。正常 LLM 调用远到不了，但如果接了特别慢的模型要留意。
 
-**流式响应的 usage 要旁路嗅探**。上游 SSE 只有在最后几个分片里才带 `usage`，所以 `src/lib/stream.ts` 用 `tee()` 复制一条流专门解析，不影响返回给客户端的字节流。
+**流式调用的统计要兜底**。上游 SSE 有时在最后几个分片里带 `usage`，有时压根不带
+（实测 `claude-sonnet-5-5` 就不带）。所以：
+
+1. 转发时给流式请求补 `stream_options.include_usage: true`（客户端自己传了就不动），
+   让上游把 usage 回出来，token 才统计得到；
+2. `src/lib/stream.ts` 用 `tee()` 复制一条流旁路嗅探，不影响返回给客户端的字节流；
+3. **不管有没有嗅到 usage 都记一行**——拿不到就只留空 token，绝不能整条丢掉，
+   否则那次调用会在面板上凭空消失（这个坑真踩过）；
+4. 写库放在 Next 的 `after()` 里，响应（含流）结束后还能跑完，不被 Vercel 提前掐掉。
 
 **写库失败不能影响转发**。`recordUsage` 全包了 try/catch，Supabase 挂了最多丢统计，不会让请求失败。
 
@@ -233,6 +244,6 @@ src/
     ├── config.ts             # 环境变量集中读取
     ├── supabase.ts           # service_role 客户端
     ├── usage.ts              # 记录与聚合
-    └── stream.ts             # 流式响应 usage 嗅探
+    └── stream.ts             # 流式响应 usage 嗅探（拿不到就返回空对象）
 supabase/schema.sql           # 建表语句
 ```
