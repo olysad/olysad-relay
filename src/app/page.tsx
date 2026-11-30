@@ -2,6 +2,17 @@ import { RELAY_TARGET, RELAY_TOKEN } from "@/lib/config";
 
 export const metadata = { title: "olysad-relay" };
 
+/** 构建时间（next.config.ts 里在构建时注入），用来确认「线上是不是这次的新版本」 */
+function buildStamp(): string {
+  const raw = process.env.NEXT_PUBLIC_BUILD_TIME;
+  const d = raw ? new Date(raw) : null;
+  if (!d || Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  // 固定按北京时间显示，服务器时区是 UTC 也不会错位
+  const cn = new Date(d.getTime() + 8 * 3600_000);
+  return `${cn.getUTCFullYear()}-${pad(cn.getUTCMonth() + 1)}-${pad(cn.getUTCDate())} ${pad(cn.getUTCHours())}:${pad(cn.getUTCMinutes())}`;
+}
+
 export default function Home() {
   const masked = RELAY_TOKEN
     ? RELAY_TOKEN.slice(0, 4) + "••••" + RELAY_TOKEN.slice(-2)
@@ -36,6 +47,9 @@ curl ${RELAY_TARGET}/<RELAY_TOKEN>/v1/chat/completions ...`}
 
       <p style={{ color: "#888", fontSize: 13, marginTop: 32 }}>
         当前 token：{masked}
+      </p>
+      <p style={{ color: "#888", fontSize: 13, marginTop: 4 }}>
+        最后更新：{buildStamp() || "未知"}
       </p>
 
       <script

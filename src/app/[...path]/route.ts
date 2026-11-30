@@ -1,4 +1,4 @@
-import { NextRequest } from "next/server";
+import { NextRequest, after } from "next/server";
 import { RELAY_TOKEN, relayTarget } from "@/lib/config";
 import { recordUsage } from "@/lib/usage";
 import { teeForUsage } from "@/lib/stream";
@@ -47,10 +47,17 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
   const rawBody = hasBody ? await req.arrayBuffer() : undefined;
 
   let model: string | null = null;
+  let outBody: Uint8Array | undefined = rawBody ? new Uint8Array(rawBody) : undefined;
   if (rawBody && req.headers.get("content-type")?.includes("json")) {
     try {
       const parsed = JSON.parse(new TextDecoder().decode(rawBody));
       if (typeof parsed?.model === "string") model = parsed.model;
+      // 流式请求默认不带 usage；补上 stream_options.include_usage，上游才会在
+      // 最后一个分片回 usage，token 统计才准。客户端自己传了 stream_options 就不动它。
+      if (parsed?.stream === true && parsed.stream_options == null) {
+        parsed.stream_options = { include_usage: true };
+        outBody = new TextEncoder().encode(JSON.stringify(parsed));
+      }
     } catch {
       /* 请求体不是合法 JSON，不影响转发 */
     }
@@ -69,18 +76,20 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     res = await fetch(upstreamUrl, {
       method: req.method,
       headers,
-      body: rawBody ? new Uint8Array(rawBody) : undefined,
-      ...(rawBody ? { duplex: "half" } : {}),
+      body: outBody ? new Uint8Array(outBody) : undefined,
+      ...(outBody ? { duplex: "half" } : {}),
       signal: AbortSignal.timeout(290_000),
     } as RequestInit);
   } catch (e) {
-    void recordUsage({
-      ...baseRow,
-      model,
-      status: 502,
-      duration_ms: Date.now() - started,
-      streamed: false,
-    });
+    after(() =>
+      recordUsage({
+        ...baseRow,
+        model,
+        status: 502,
+        duration_ms: Date.now() - started,
+        streamed: false,
+      }),
+    );
     const err = e as Error & { cause?: { code?: string; message?: string } };
     return Response.json(
       {
@@ -97,8 +106,13 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
   const streamed = ctype.includes("text/event-stream");
 
   if (streamed) {
-    const wrapped = teeForUsage(res, (u) => {
-      void recordUsage({
+    const { response, sniffDone } = teeForUsage(res);
+    // 流式调用无条件记一行：哪怕上游没回 usage，这次调用也要出现在面板上，
+    // 只是 token 留空。写库放在 after() 里，保证响应（含流）结束后还能跑完，
+    // 不被 Vercel 在响应结束时提前掐掉。
+    after(async () => {
+      const u = await sniffDone;
+      await recordUsage({
         ...baseRow,
         model: u.model ?? model,
         status: res.status,
@@ -109,7 +123,7 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
         streamed: true,
       });
     });
-    return wrapped;
+    return response;
   }
 
   const buf = await res.arrayBuffer();
@@ -122,16 +136,18 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     }
   }
 
-  void recordUsage({
-    ...baseRow,
-    model,
-    status: res.status,
-    prompt_tokens: usage?.prompt_tokens ?? null,
-    completion_tokens: usage?.completion_tokens ?? null,
-    total_tokens: usage?.total_tokens ?? null,
-    duration_ms: Date.now() - started,
-    streamed: false,
-  });
+  after(() =>
+    recordUsage({
+      ...baseRow,
+      model,
+      status: res.status,
+      prompt_tokens: usage?.prompt_tokens ?? null,
+      completion_tokens: usage?.completion_tokens ?? null,
+      total_tokens: usage?.total_tokens ?? null,
+      duration_ms: Date.now() - started,
+      streamed: false,
+    }),
+  );
 
   const outHeaders = new Headers();
   res.headers.forEach((v, k) => {
