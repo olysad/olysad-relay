@@ -20,25 +20,17 @@ const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? '-').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const LIMIT = 30;
 let cur = 1;
-let pathFilter = 'all';
-let statusFilter = 'all';
+let pages = 1;
 
-/** 分页按钮：‹ 1 … 4 5 6 … 20 › */
-function pagerHTML(page, total) {
-  const out = [];
-  const btn = (label, target, disabled, on) =>
-    '<button data-page="' + target + '"' + (disabled ? ' disabled' : '') + (on ? ' class="on"' : '') + '>' + label + '</button>';
-  out.push(btn('‹', page - 1, page <= 1, false));
-  const nums = new Set([1, total, page - 2, page - 1, page, page + 1, page + 2]);
-  const sorted = [...nums].filter(n => n >= 1 && n <= total).sort((a, b) => a - b);
-  let prev = 0;
-  for (const n of sorted) {
-    if (n - prev > 1) out.push('<span class="gap">…</span>');
-    out.push(btn(String(n), n, false, n === page));
-    prev = n;
-  }
-  out.push(btn('›', page + 1, page >= total, false));
-  return out.join('');
+/** 筛选条件从页面上的 select 现读，加维度只要多一个 select[data-filter] */
+function currentQuery(page) {
+  const params = new URLSearchParams();
+  params.set('page', String(page));
+  params.set('limit', String(LIMIT));
+  document.querySelectorAll('.filters select[data-filter]').forEach(sel => {
+    params.set(sel.dataset.filter, sel.value);
+  });
+  return params.toString();
 }
 
 function renderList(rows) {
@@ -82,39 +74,56 @@ function renderList(rows) {
     }));
 }
 
-function bindPager() {
-  document.querySelectorAll('.pager button').forEach(b => {
-    if (b.disabled) return;
-    b.addEventListener('click', () => {
-      const p = Number(b.dataset.page);
-      if (p && p !== cur) load(p);
-    });
+/** 更新两份分页控件上的「当前页/总页数」和箭头可用状态 */
+function updatePagers() {
+  document.querySelectorAll('.jump-label').forEach(el => {
+    el.textContent = cur + '/' + pages;
+  });
+  document.querySelectorAll('.pnav').forEach(b => {
+    const step = Number(b.dataset.step);
+    b.disabled = step < 0 ? cur <= 1 : cur >= pages;
   });
 }
 
-function bindFilters() {
-  document.querySelectorAll('#path-tabs button').forEach(b =>
+/** 回车跳页：只认纯数字，越界夹到首尾，跟当前页相同就什么也不做 */
+function jumpTo(raw) {
+  const s = String(raw).trim();
+  if (!/^\\d+$/.test(s)) return;
+  const target = Math.min(Math.max(Number(s), 1), pages);
+  if (target !== cur) load(target);
+}
+
+function bindPagers() {
+  document.querySelectorAll('.pnav').forEach(b => {
     b.addEventListener('click', () => {
-      if (b.classList.contains('on')) return;
-      pathFilter = b.dataset.path;
-      document.querySelectorAll('#path-tabs button').forEach(x => x.classList.remove('on'));
-      b.classList.add('on');
-      load(1);
-    }));
-  document.querySelectorAll('#status-tabs button').forEach(b =>
-    b.addEventListener('click', () => {
-      if (b.classList.contains('on')) return;
-      statusFilter = b.dataset.status;
-      document.querySelectorAll('#status-tabs button').forEach(x => x.classList.remove('on'));
-      b.classList.add('on');
-      load(1);
-    }));
+      const target = cur + Number(b.dataset.step);
+      if (target >= 1 && target <= pages) load(target);
+    });
+  });
+  document.querySelectorAll('.pjump .jump').forEach(inp => {
+    // 点进来先把当前页填上并全选，直接输数字就能覆盖
+    inp.addEventListener('focus', () => {
+      inp.value = String(cur);
+      requestAnimationFrame(() => inp.select());
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        jumpTo(inp.value);
+        inp.blur();
+      } else if (e.key === 'Escape') {
+        inp.value = '';
+        inp.blur();
+      }
+    });
+    // 离开输入框就恢复成「当前页/总页数」的显示态
+    inp.addEventListener('blur', () => { inp.value = ''; });
+  });
 }
 
 async function load(page) {
   $('status').textContent = '加载中…';
-  const res = await fetch('/api/calls?page=' + page + '&limit=' + LIMIT +
-    '&path=' + pathFilter + '&status=' + statusFilter);
+  const res = await fetch('/api/calls?' + currentQuery(page));
   if (res.status === 401) { location.reload(); return; }
   if (!res.ok) {
     const e = await res.json().catch(() => ({}));
@@ -123,17 +132,17 @@ async function load(page) {
   }
   const d = await res.json();
   cur = d.page;
-  $('status').textContent = '共 ' + d.total + ' 条 · 每页 ' + d.limit + ' 条 · 第 ' + d.page + ' / ' + d.pages + ' 页';
-  const html = pagerHTML(d.page, d.pages);
-  $('pager-top').innerHTML = html;
-  $('pager-bottom').innerHTML = html;
+  pages = d.pages;
+  $('status').textContent = '共 ' + d.total + ' 条 · 每页 ' + d.limit + ' 条';
   renderList(d.rows);
-  bindPager();
+  updatePagers();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-  bindFilters();
+  document.querySelectorAll('.filters select[data-filter]').forEach(sel =>
+    sel.addEventListener('change', () => load(1)));
+  bindPagers();
   load(1);
 });
 `;
@@ -155,19 +164,36 @@ function CallsView() {
 
         <section>
           <div className="filters">
-            <div className="tabs" id="path-tabs">
-              <button data-path="all" className="on">全部路径</button>
-              <button data-path="chat">对话</button>
-              <button data-path="aux">辅助</button>
-            </div>
-            <div className="tabs" id="status-tabs">
-              <button data-status="all" className="on">全部状态</button>
-              <button data-status="failed">只看失败</button>
-            </div>
+            <select data-filter="path" aria-label="按路径筛选">
+              <option value="all">全部路径</option>
+              <option value="chat">只看对话</option>
+              <option value="aux">只看辅助</option>
+            </select>
+            <select data-filter="status" aria-label="按状态筛选">
+              <option value="all">全部状态</option>
+              <option value="failed">只看失败</option>
+            </select>
           </div>
-          <div id="pager-top" className="pager"></div>
+
+          <div className="pager">
+            <button className="pnav" data-step="-1" aria-label="上一页">‹</button>
+            <div className="pjump">
+              <input className="jump" type="text" inputMode="numeric" autoComplete="off" aria-label="跳转到第几页，共几页" />
+              <span className="jump-label" aria-hidden="true">…</span>
+            </div>
+            <button className="pnav" data-step="1" aria-label="下一页">›</button>
+          </div>
+
           <div id="list"><p className="dim">加载中…</p></div>
-          <div id="pager-bottom" className="pager bottom"></div>
+
+          <div className="pager bottom">
+            <button className="pnav" data-step="-1" aria-label="上一页">‹</button>
+            <div className="pjump">
+              <input className="jump" type="text" inputMode="numeric" autoComplete="off" aria-label="跳转到第几页，共几页" />
+              <span className="jump-label" aria-hidden="true">…</span>
+            </div>
+            <button className="pnav" data-step="1" aria-label="下一页">›</button>
+          </div>
         </section>
       </main>
     </>

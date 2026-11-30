@@ -97,18 +97,36 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
 .rinner span { color: #8b949e; min-width: 46px; flex: none; }
 .rinner code { font-family: ui-monospace, Menlo, monospace; word-break: break-all; }
 
-/* ---- 查看更多 / 分页 / 筛选 ---- */
-.filters { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; }
-.filters .tabs { margin: 0; }
+/* ---- 查看更多 / 筛选 / 分页 ---- */
 .more { display: flex; justify-content: center; margin-top: 14px; }
-.count { color: #656d76; font-size: 13px; margin: 0 0 12px; }
-.pager { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 14px; }
-.pager button { border: 1px solid #d8dee4; background: #fff; border-radius: 6px;
-                padding: 5px 12px; cursor: pointer; font-size: 13px; color: #1f2328; }
-.pager button:disabled { opacity: .45; cursor: default; }
-.pager button.on { background: #1f2328; color: #fff; border-color: #1f2328; }
-.pager .gap { color: #8b949e; font-size: 13px; padding: 0 2px; }
+
+.filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+.filters select { flex: 0 1 180px; min-width: 120px; max-width: 220px; height: 32px;
+                  border: 1px solid #d8dee4; border-radius: 6px; background-color: #fff;
+                  padding: 0 28px 0 10px; font-size: 13px; color: #1f2328; cursor: pointer;
+                  appearance: none; -webkit-appearance: none;
+                  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%2357606a' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
+                  background-repeat: no-repeat; background-position: right 9px center; }
+.filters select:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+
+/* 分页：‹ [n/总页数] ›。中间是输入框，上面浮一层显示「当前页/总页数」，
+   显示层 pointer-events:none，点上去直接落到输入框。 */
+.pager { display: flex; justify-content: center; align-items: center; gap: 8px; margin: 0 0 14px; }
 .pager.bottom { margin: 14px 0 0; }
+.pager .pnav { width: 34px; height: 30px; padding: 0; line-height: 1; cursor: pointer;
+               border: 1px solid #d8dee4; background: #fff; border-radius: 6px;
+               color: #57606a; font-size: 15px; }
+.pager .pnav:hover:not(:disabled) { background: #f3f4f6; }
+.pager .pnav:disabled { opacity: .45; cursor: default; }
+.pjump { position: relative; width: 76px; height: 30px; }
+.pjump .jump { width: 100%; height: 100%; padding: 0 6px; text-align: center;
+               border: 1px solid #d8dee4; border-radius: 6px; background: #fff;
+               font-size: 13px; color: #1f2328; font-variant-numeric: tabular-nums; }
+.pjump .jump:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+.pjump .jump-label { position: absolute; inset: 0; display: flex; align-items: center;
+                     justify-content: center; font-size: 13px; color: #1f2328;
+                     pointer-events: none; font-variant-numeric: tabular-nums; }
+.pjump .jump:focus + .jump-label { opacity: 0; }
 
 @media (max-width: 640px) {
   .recent-list { display: block; }
