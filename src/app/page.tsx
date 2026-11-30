@@ -26,13 +26,47 @@ curl ${RELAY_TARGET}/<RELAY_TOKEN>/v1/chat/completions ...`}
       </pre>
 
       <h2 style={{ fontSize: 17, marginTop: 32 }}>自检</h2>
-      <p>
-        <a href="/api/ping">/api/ping</a> · <a href="/dashboard">/dashboard</a>
+      <p style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <button id="ping-btn" style={pingBtnStyle}>测试连通性</button>
+        <span id="ping-out" style={{ fontSize: 13, color: "#656d76" }}></span>
+        {" "}
+        <a href="/dashboard">面板</a>
       </p>
 
       <p style={{ color: "#888", fontSize: 13, marginTop: 32 }}>
         当前 token：{masked}
       </p>
+
+      <script
+        dangerouslySetInnerHTML={{
+          __html: `
+document.addEventListener('DOMContentLoaded', () => {
+  const btn = document.getElementById('ping-btn');
+  const out = document.getElementById('ping-out');
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    out.style.color = '#656d76';
+    out.textContent = '检测中…';
+    try {
+      const res = await fetch('/api/ping', { cache: 'no-store' });
+      const j = await res.json();
+      if (res.ok && j.ok) {
+        out.style.color = '#1a7f37';
+        out.textContent = 'OK · 上游 ' + j.target + ' · 统计 ' + j.stats;
+      } else {
+        out.style.color = '#cf222e';
+        out.textContent = '异常 · HTTP ' + res.status;
+      }
+    } catch (e) {
+      out.style.color = '#cf222e';
+      out.textContent = '请求失败：' + e.message;
+    }
+    btn.disabled = false;
+  });
+});
+`,
+        }}
+      />
     </main>
   );
 }
@@ -46,4 +80,14 @@ const boxStyle: React.CSSProperties = {
   overflowX: "auto",
   whiteSpace: "pre-wrap",
   wordBreak: "break-all",
+};
+
+const pingBtnStyle: React.CSSProperties = {
+  border: "1px solid #d8dee4",
+  background: "#fff",
+  borderRadius: 6,
+  padding: "5px 12px",
+  fontSize: 13,
+  cursor: "pointer",
+  color: "#57606a",
 };

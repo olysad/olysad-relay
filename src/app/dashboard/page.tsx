@@ -21,6 +21,7 @@ function LoginView() {
           <input id="pw" type="password" placeholder="口令" autoComplete="current-password" required />
           <button type="submit">进入</button>
           <p id="msg" className="err"></p>
+          <a className="back" href="/">← 返回主页</a>
         </form>
         <script
           dangerouslySetInnerHTML={{
@@ -295,6 +296,9 @@ h1 { font-size: 22px; margin: 0 0 4px; }
 #login button { background: #1f2328; color: #fff; border: 0; border-radius: 6px;
                 padding: 9px 12px; font-size: 14px; cursor: pointer; }
 #login button:disabled { opacity: .5; cursor: default; }
+.back { display: block; text-align: center; font-size: 12.5px; color: #656d76;
+        text-decoration: none; margin-top: 14px; }
+.back:hover { color: #1f2328; text-decoration: underline; }
 .err { color: #cf222e; font-size: 12.5px; min-height: 18px; margin: 8px 0 0; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 24px; }
 .card { background: #fff; border: 1px solid #d8dee4; border-radius: 8px; padding: 14px 16px; }
