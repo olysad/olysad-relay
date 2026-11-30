@@ -43,6 +43,7 @@ export interface StatsSummary {
   error_calls: number;
   by_model: { model: string; calls: number; total_tokens: number }[];
   by_day: { day: string; calls: number; total_tokens: number }[];
+  /** 面板首屏只给最近几条，全量明细走 loadCallsPage 的分页接口 */
   recent: {
     created_at: string;
     path: string;
@@ -53,6 +54,12 @@ export interface StatsSummary {
     duration_ms: number;
   }[];
 }
+
+/** 面板「最近调用」显示多少条。再多就进记录页翻页看 */
+export const RECENT_LIMIT = 10;
+
+/** 记录页每页条数 */
+export const CALLS_PAGE_SIZE = 30;
 
 /** 按天分桶用的时区偏移（分钟，东八区 = 480）。
  *  以前直接切 created_at 字符串前 10 位，那是 UTC 日期，
@@ -126,6 +133,89 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
       .sort((a, b) => b.calls - a.calls),
     by_day: [...byDay].map(([day, v]) => ({ day, ...v }))
       .sort((a, b) => a.day.localeCompare(b.day)),
-    recent: rows.slice(0, 50),
+    recent: rows.slice(0, RECENT_LIMIT),
   };
+}
+
+/* ---------------- 记录页：按页取明细 ---------------- */
+
+export interface CallRow {
+  id: number;
+  created_at: string;
+  path: string;
+  model: string | null;
+  status: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  duration_ms: number;
+  client_ip: string | null;
+}
+
+export interface CallsPage {
+  rows: CallRow[];
+  total: number;
+  page: number;
+  pages: number;
+  limit: number;
+}
+
+/** 记录页筛选：按路径分「全部 / 对话 / 辅助」，按状态分「全部 / 只看失败」 */
+export type CallPathFilter = "all" | "chat" | "aux";
+export type CallStatusFilter = "all" | "failed";
+
+export interface CallsQuery {
+  page?: number;
+  limit?: number;
+  path?: CallPathFilter;
+  status?: CallStatusFilter;
+}
+
+const CALL_COLUMNS =
+  "id,created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip";
+
+/**
+ * 记录页：按时间倒序一页一页取调用明细，只返回当前页。
+ * 面板和记录页看的东西不一样——面板只算对话请求，这里默认所有路径都列，
+ * 想只看对话 / 只看失败的再筛。
+ * 页码越界时自动落到最后一页，前端不用自己纠偏。
+ */
+export async function loadCallsPage(opts: CallsQuery = {}): Promise<CallsPage> {
+  const lim = Math.min(Math.max(Math.round(Number(opts.limit)) || CALLS_PAGE_SIZE, 1), 100);
+  const pathFilter: CallPathFilter = opts.path ?? "all";
+  const statusFilter: CallStatusFilter = opts.status ?? "all";
+  let p = Math.max(Math.round(Number(opts.page)) || 1, 1);
+
+  // 先数总数：Supabase 的 range 越界会直接回 416（range not satisfiable），
+  // 所以页码要先按总数夹住，再取那一页。
+  const head = () => {
+    let q = adminClient()
+      .from("relay_usage")
+      .select("id", { count: "exact", head: true });
+    if (pathFilter === "chat") q = q.eq("path", CHAT_PATH);
+    else if (pathFilter === "aux") q = q.neq("path", CHAT_PATH);
+    if (statusFilter === "failed") q = q.gte("status", 400);
+    return q;
+  };
+
+  const { count, error: countError } = await head();
+  if (countError) throw new Error(countError.message);
+
+  const total = count ?? 0;
+  const pages = Math.max(Math.ceil(total / lim), 1);
+  p = Math.min(p, pages);
+
+  let q = adminClient()
+    .from("relay_usage")
+    .select(CALL_COLUMNS);
+  if (pathFilter === "chat") q = q.eq("path", CHAT_PATH);
+  else if (pathFilter === "aux") q = q.neq("path", CHAT_PATH);
+  if (statusFilter === "failed") q = q.gte("status", 400);
+  const { data, error } = await q
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .range((p - 1) * lim, p * lim - 1);
+  if (error) throw new Error(error.message);
+
+  return { rows: (data ?? []) as CallRow[], total, page: p, pages, limit: lim };
 }

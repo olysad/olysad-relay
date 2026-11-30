@@ -190,7 +190,15 @@ pnpm dev                     # http://localhost:3000
   但不上面板，免得在「按模型」里多出「未知」柱子）
 - 每日调用量柱状图（1 天 / 7 天 / 30 天）
 - 按模型聚合
-- 最近 50 条调用明细（含来源 IP、状态码、耗时）
+- 最近 **10 条**调用明细（含来源 IP、状态码、耗时）。底下「⋯ 查看全部记录」进记录页。
+
+**记录页 `/dashboard/calls`**：
+
+- 默认列出**所有路径**的调用（包括 `/v1/models` 这类辅助请求），每页 30 条，
+  页码按钮分页，翻页不整页刷新。
+- 筛选：路径「全部 / 对话 / 辅助」、状态「全部 / 只看失败」，筛选在数据库侧做。
+- 面板首屏只给 10 条：明细是排查时才看的，没必要一次渲染几十条把页面撑长；
+  聚合仍然在服务端算，全量明细走单独的分页接口。
 
 > **账单为什么必须在服务端查**：`api.aihubmix.com` 在部分网络（含国内手机直连）完全连不上，
 > 但 Vercel 的服务端能连通。所以 `/api/billing` 由服务端带 `AIHUBMIX_API_KEY` 去查，
@@ -205,6 +213,8 @@ pnpm dev                     # http://localhost:3000
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
+| `GET` | `/api/stats?days=7` | 面板聚合数据（含最近 10 条明细） |
+| `GET` | `/api/calls` | 记录页分页数据：`?page=1&limit=30&path=all\|chat\|aux&status=all\|failed` |
 | `GET` | `/api/billing` | 查账单（`?recheck=1` 强制重查上游） |
 | `POST` | `/api/billing` | `{"amount":20}` 记一笔；`{"set":30}` 直接调成 30 |
 | `DELETE` | `/api/billing?id=12` | 撤回第 12 条流水 |
@@ -234,16 +244,21 @@ pnpm dev                     # http://localhost:3000
 ```
 src/
 ├── app/
-│   ├── [...path]/route.ts    # 核心：转发 + 记录
-│   ├── api/ping/route.ts     # 自检
-│   ├── api/stats/route.ts    # 面板数据
-│   ├── dashboard/page.tsx    # 面板页面
-│   ├── page.tsx              # 首页（调用示例）
+│   ├── [...path]/route.ts      # 核心：转发 + 记录
+│   ├── api/ping/route.ts       # 自检
+│   ├── api/stats/route.ts      # 面板聚合数据
+│   ├── api/calls/route.ts      # 记录页分页数据
+│   ├── dashboard/page.tsx      # 面板页面
+│   ├── dashboard/calls/page.tsx # 记录页（分页 + 筛选）
+│   ├── dashboard/Charts.tsx    # 每日 / 按模型图表
+│   ├── dashboard/LoginView.tsx # 登录视图（两页共用）
+│   ├── dashboard/styles.ts     # 两页共用的内联样式
+│   ├── page.tsx                # 首页（调用示例）
 │   └── layout.tsx
 └── lib/
-    ├── config.ts             # 环境变量集中读取
-    ├── supabase.ts           # service_role 客户端
-    ├── usage.ts              # 记录与聚合
-    └── stream.ts             # 流式响应 usage 嗅探（拿不到就返回空对象）
-supabase/schema.sql           # 建表语句
+    ├── config.ts               # 环境变量集中读取
+    ├── supabase.ts             # service_role 客户端
+    ├── usage.ts                # 记录、聚合、分页查询
+    └── stream.ts               # 流式响应 usage 嗅探（拿不到就返回空对象）
+supabase/schema.sql             # 建表语句
 ```

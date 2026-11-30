@@ -1,0 +1,117 @@
+/**
+ * 面板和记录页共用的内联样式。
+ * 两个页面都要 <style dangerouslySetInnerHTML>，放这里免得抄两份、以后改一处。
+ */
+export const css = `
+* { box-sizing: border-box; }
+body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+       margin: 0; padding: 32px 20px; background: #fafbfc; color: #1f2328; }
+main { max-width: 960px; margin: 0 auto; }
+main.center { display: flex; align-items: center; justify-content: center; min-height: 60vh; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+.sub { color: #656d76; font-size: 13px; margin: 0 0 20px; }
+.head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.head .acts { display: flex; gap: 8px; align-items: center; flex: none; }
+a.ghost { display: inline-block; text-decoration: none; line-height: 1.4; }
+.ghost { border: 1px solid #d8dee4; background: #fff; border-radius: 6px;
+         padding: 5px 12px; font-size: 13px; cursor: pointer; color: #57606a; }
+.ghost:hover { background: #f3f4f6; }
+#login { width: 300px; display: flex; flex-direction: column; }
+#login h1 { margin-bottom: 2px; }
+#login input { border: 1px solid #d8dee4; border-radius: 6px; padding: 9px 12px;
+               font-size: 14px; margin-bottom: 10px; }
+#login input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+#login button { background: #1f2328; color: #fff; border: 0; border-radius: 6px;
+                padding: 9px 12px; font-size: 14px; cursor: pointer; }
+#login button:disabled { opacity: .5; cursor: default; }
+.back { display: block; text-align: center; font-size: 12.5px; color: #656d76;
+        text-decoration: none; margin-top: 14px; }
+.back:hover { color: #1f2328; text-decoration: underline; }
+.err { color: #cf222e; font-size: 12.5px; min-height: 18px; margin: 8px 0 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 24px; }
+.card { background: #fff; border: 1px solid #d8dee4; border-radius: 8px; padding: 14px 16px; }
+.card .lbl { font-size: 12px; color: #656d76; }
+.card .val { font-size: 22px; font-weight: 600; margin-top: 4px; }
+section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px; padding: 18px 20px; margin-bottom: 20px; }
+h2 { font-size: 15px; margin: 0 0 14px; }
+.tabs { display: flex; gap: 6px; margin-bottom: 20px; }
+.tabs button { border: 1px solid #d8dee4; background: #fff; border-radius: 6px; padding: 5px 14px; cursor: pointer; font-size: 13px; }
+.tabs button.on { background: #1f2328; color: #fff; border-color: #1f2328; }
+
+/* 图 / 表 切换 */
+.viewtabs { display: flex; gap: 6px; margin: -6px 0 10px; }
+.viewtabs button { border: 1px solid #d8dee4; background: #fff; border-radius: 6px;
+                   padding: 3px 12px; font-size: 12px; cursor: pointer; color: #57606a; }
+.viewtabs button.on { background: #1f2328; color: #fff; border-color: #1f2328; }
+.recharts-wrapper text { font-family: inherit; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { text-align: left; color: #656d76; font-weight: 500; border-bottom: 1px solid #d8dee4; padding: 6px 8px; }
+td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
+.mono { font-family: ui-monospace, Menlo, monospace; }
+.ok { color: #1a7f37; } .bad { color: #cf222e; font-weight: 600; }
+.dim { color: #8b949e; font-size: 13px; }
+
+/* 账单 */
+.billhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.billhead h2 { margin: 0; }
+.bill .cards { margin-bottom: 12px; }
+.val.neg { color: #cf222e; }
+.note { background: #fff8e1; border: 1px solid #f0d58c; border-radius: 6px;
+        padding: 8px 12px; font-size: 12.5px; color: #7a5b00; margin: 0 0 14px; }
+.adjust { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }
+.adjust input { border: 1px solid #d8dee4; border-radius: 6px; padding: 7px 10px;
+                font-size: 13px; width: 150px; }
+.adjust input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+.primary { background: #1f2328; color: #fff; border: 0; border-radius: 6px;
+           padding: 7px 14px; font-size: 13px; cursor: pointer; }
+.primary:hover { background: #30363d; }
+.hint { color: #8b949e; font-size: 12px; margin: 0 0 14px; }
+.del { border: 0; background: none; color: #cf222e; font-size: 12px; cursor: pointer; padding: 2px 4px; }
+.del:hover { text-decoration: underline; }
+
+/* ---- 最近调用 / 记录页：宽屏用表格，窄屏换成可展开的列表 ---- */
+.recent-list { display: none; }
+.rrow { border-bottom: 1px solid #f0f2f4; }
+.rrow:last-child { border-bottom: 0; }
+.rmain { display: flex; align-items: center; gap: 10px; padding: 8px 2px; }
+.rtime { display: flex; flex-direction: column; line-height: 1.25; min-width: 46px; }
+.rtime b { font-size: 12.5px; font-weight: 600; }
+.rtime span { font-size: 10.5px; color: #8b949e; }
+.rmodel { flex: 1; min-width: 0; font-size: 12.5px; overflow: hidden;
+          text-overflow: ellipsis; white-space: nowrap; }
+.rstat { font-size: 12px; font-weight: 600; min-width: 30px; text-align: right; }
+
+/* 展开按钮：跟其他按钮同款样式 */
+.rbtn { flex: none; width: 30px; height: 24px; line-height: 1; padding: 0;
+        border: 1px solid #d8dee4; background: #fff; border-radius: 6px;
+        color: #57606a; font-size: 14px; cursor: pointer; }
+.rbtn:hover { background: #f3f4f6; }
+.rbtn[aria-expanded="true"] { background: #f3f4f6; border-color: #b9c0c8; }
+
+/* 高度过渡：0fr -> 1fr，内容撑开时自动渐变，不用写死高度 */
+.rdetail { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .25s ease; }
+.rrow.open .rdetail { grid-template-rows: 1fr; }
+.rinner { overflow: hidden; }
+.rinner > div { display: flex; gap: 10px; padding: 2px 2px 4px; font-size: 12px; }
+.rinner > div:last-child { padding-bottom: 10px; }
+.rinner span { color: #8b949e; min-width: 46px; flex: none; }
+.rinner code { font-family: ui-monospace, Menlo, monospace; word-break: break-all; }
+
+/* ---- 查看更多 / 分页 / 筛选 ---- */
+.filters { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 14px; }
+.filters .tabs { margin: 0; }
+.more { display: flex; justify-content: center; margin-top: 14px; }
+.count { color: #656d76; font-size: 13px; margin: 0 0 12px; }
+.pager { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 14px; }
+.pager button { border: 1px solid #d8dee4; background: #fff; border-radius: 6px;
+                padding: 5px 12px; cursor: pointer; font-size: 13px; color: #1f2328; }
+.pager button:disabled { opacity: .45; cursor: default; }
+.pager button.on { background: #1f2328; color: #fff; border-color: #1f2328; }
+.pager .gap { color: #8b949e; font-size: 13px; padding: 0 2px; }
+.pager.bottom { margin: 14px 0 0; }
+
+@media (max-width: 640px) {
+  .recent-list { display: block; }
+  .wide-only { display: none; }
+}
+`;
