@@ -26,12 +26,13 @@ curl ${RELAY_TARGET}/<RELAY_TOKEN>/v1/chat/completions ...`}
       </pre>
 
       <h2 style={{ fontSize: 17, marginTop: 32 }}>自检</h2>
-      <p style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-        <button id="ping-btn" style={pingBtnStyle}>测试连通性</button>
-        <span id="ping-out" style={{ fontSize: 13, color: "#656d76" }}></span>
-        {" "}
-        <a href="/dashboard">面板</a>
-      </p>
+      <div>
+        <p style={{ display: "flex", alignItems: "center", gap: 10, margin: 0 }}>
+          <button id="ping-btn" style={pingBtnStyle}>测试连通性</button>
+          <a href="/dashboard" style={pingBtnStyle}>面板</a>
+        </p>
+        <span id="ping-out" style={{ fontSize: 13, color: "#656d76", display: "block", marginTop: 8 }}></span>
+      </div>
 
       <p style={{ color: "#888", fontSize: 13, marginTop: 32 }}>
         当前 token：{masked}
