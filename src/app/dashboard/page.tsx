@@ -1,4 +1,5 @@
 import { isLoggedIn } from "@/lib/dashAuth";
+import { StatsCharts } from "./Charts";
 
 export const metadata = { title: "用量 · olysad-relay" };
 export const dynamic = "force-dynamic";
@@ -74,25 +75,16 @@ async function load(days) {
     return;
   }
   const s = await res.json();
+
+  // 图表和表格都由 React 组件渲染，这里只派发数据
+  window.dispatchEvent(new CustomEvent('relay:stats', { detail: s }));
+
   $('status').textContent = '统计周期：最近 ' + days + ' 天';
   $('calls').textContent = fmt(s.total_calls);
   $('ptok').textContent = fmt(s.total_prompt_tokens);
   $('ctok').textContent = fmt(s.total_completion_tokens);
   $('dur').textContent = fmt(s.avg_duration_ms) + 'ms';
   $('errs').textContent = fmt(s.error_calls);
-
-  const max = Math.max(1, ...s.by_day.map(d => d.calls));
-  $('chart').innerHTML = s.by_day.map(d => {
-    const h = Math.round((d.calls / max) * 100);
-    return '<div class="bar" title="' + d.day + '：' + d.calls + ' 次 / ' + fmt(d.total_tokens) + ' tokens">' +
-      '<div class="fill" style="height:' + h + '%"></div><span>' + d.day.slice(5) + '</span></div>';
-  }).join('') || '<p class="dim">暂无数据</p>';
-
-  $('models').innerHTML = s.by_model.length
-    ? '<table><tr><th>模型</th><th>调用</th><th>tokens</th></tr>' +
-      s.by_model.map(m => '<tr><td>' + m.model + '</td><td>' + m.calls + '</td><td>' + fmt(m.total_tokens) + '</td></tr>').join('') +
-      '</table>'
-    : '<p class="dim">暂无数据</p>';
 
   $('recent').innerHTML = s.recent.length
     ? '<table><tr><th>时间</th><th>路径</th><th>模型</th><th>状态</th><th>tokens</th><th>耗时</th></tr>' +
@@ -257,12 +249,12 @@ function DataView() {
 
         <section>
           <h2>每日调用</h2>
-          <div id="chart"><p className="dim">加载中…</p></div>
+          <StatsCharts kind="daily" />
         </section>
 
         <section>
           <h2>按模型</h2>
-          <div id="models"><p className="dim">加载中…</p></div>
+          <StatsCharts kind="model" />
         </section>
 
         <section>
@@ -309,10 +301,13 @@ h2 { font-size: 15px; margin: 0 0 14px; }
 .tabs { display: flex; gap: 6px; margin-bottom: 20px; }
 .tabs button { border: 1px solid #d8dee4; background: #fff; border-radius: 6px; padding: 5px 14px; cursor: pointer; font-size: 13px; }
 .tabs button.on { background: #1f2328; color: #fff; border-color: #1f2328; }
-#chart { display: flex; align-items: flex-end; gap: 8px; height: 140px; }
-.bar { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; }
-.bar .fill { width: 100%; background: #4a7dff; border-radius: 3px 3px 0 0; min-height: 2px; }
-.bar span { font-size: 10px; color: #656d76; margin-top: 6px; }
+
+/* 图 / 表 切换 */
+.viewtabs { display: flex; gap: 6px; margin: -6px 0 10px; }
+.viewtabs button { border: 1px solid #d8dee4; background: #fff; border-radius: 6px;
+                   padding: 3px 12px; font-size: 12px; cursor: pointer; color: #57606a; }
+.viewtabs button.on { background: #1f2328; color: #fff; border-color: #1f2328; }
+.recharts-wrapper text { font-family: inherit; }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 th { text-align: left; color: #656d76; font-weight: 500; border-bottom: 1px solid #d8dee4; padding: 6px 8px; }
 td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }

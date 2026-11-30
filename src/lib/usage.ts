@@ -45,9 +45,33 @@ export interface StatsSummary {
   }[];
 }
 
+/** 按天分桶用的时区偏移（分钟，东八区 = 480）。
+ *  以前直接切 created_at 字符串前 10 位，那是 UTC 日期，
+ *  国内早上 8 点前的调用会被算到「昨天」，柱状图就错位了。 */
+const TZ_OFFSET_MIN = 8 * 60;
+
+/** 把 ISO 时间换成指定时区的 YYYY-MM-DD */
+export function dayKey(iso: string): string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "";
+  return new Date(t + TZ_OFFSET_MIN * 60_000).toISOString().slice(0, 10);
+}
+
+/** 从 N 天前（含今天）到今天，按日期升序的所有日期，用于把空白天补 0 */
+function recentDays(limitDays: number): string[] {
+  const days: string[] = [];
+  const today = Date.now() + TZ_OFFSET_MIN * 60_000;
+  for (let i = limitDays - 1; i >= 0; i--) {
+    days.push(new Date(today - i * 86400_000).toISOString().slice(0, 10));
+  }
+  return days;
+}
+
 /** 面板用：拉最近的调用记录并在服务端聚合，避免前端拿到全量数据 */
 export async function loadStats(limitDays = 7): Promise<StatsSummary> {
-  const since = new Date(Date.now() - limitDays * 86400_000).toISOString();
+  const days = Math.min(Math.max(Math.round(limitDays) || 7, 1), 90);
+  // 多拉一天，避免时区偏移把窗口边缘的记录漏掉
+  const since = new Date(Date.now() - (days + 1) * 86400_000).toISOString();
   const { data, error } = await adminClient()
     .from("relay_usage")
     .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms")
@@ -60,6 +84,10 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
 
   const byModel = new Map<string, { calls: number; total_tokens: number }>();
   const byDay = new Map<string, { calls: number; total_tokens: number }>();
+  // 先把窗口内每一天都放进去（0 次），这样没有调用的日子也会画成空柱，
+  // 不会因为缺日子把整体挤在一坨
+  for (const d of recentDays(days)) byDay.set(d, { calls: 0, total_tokens: 0 });
+
   let prompt = 0, completion = 0, dur = 0, errors = 0;
 
   for (const r of rows) {
@@ -71,7 +99,7 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
     if ((r.status ?? 200) >= 400) errors++;
     const m = byModel.get(model) ?? { calls: 0, total_tokens: 0 };
     m.calls++; m.total_tokens += tokens; byModel.set(model, m);
-    const day = (r.created_at ?? "").slice(0, 10);
+    const day = dayKey(r.created_at ?? "");
     if (day) {
       const d = byDay.get(day) ?? { calls: 0, total_tokens: 0 };
       d.calls++; d.total_tokens += tokens; byDay.set(day, d);

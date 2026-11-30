@@ -91,4 +91,5 @@ const pingBtnStyle: React.CSSProperties = {
   fontSize: 13,
   cursor: "pointer",
   color: "#57606a",
+  textDecoration: "none",
 };
