@@ -46,6 +46,45 @@ curl https://你的域名/<RELAY_TOKEN>/v1/chat/completions \
 
 也就是说，任何 OpenAI 兼容的客户端，把 `baseURL` 换成 `https://你的域名/<RELAY_TOKEN>/v1` 就能直接用。
 
+## 传图片（多模态）
+
+**必须用 OpenAI 的 `image_url` 格式，不能用 Anthropic 原生的 `image` + `base64` 格式。**
+
+AIHubMix 这层是 OpenAI 兼容接口。如果把 Anthropic 原生写法（`{"type":"image","source":{"type":"base64",...}}`）发过来，
+它**不会报错**，而是把图片那一段悄悄丢掉，然后正常回一句「我没看到图片」——
+`prompt_tokens` 会和纯文字请求一模一样，很容易误判成 relay 坏了。实测 `claude-haiku-5-5` 就是这种情况。
+
+```bash
+IMG_B64=$(base64 -w0 photo.png)
+
+curl https://你的域名/v1/chat/completions \
+  -H "x-relay-token: <RELAY_TOKEN>" \
+  -H "Authorization: Bearer sk-你的AIHubMix密钥" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-haiku-5-5",
+    "max_tokens": 300,
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,'"$IMG_B64"'"}},
+        {"type": "text", "text": "这张图里有什么？"}
+      ]
+    }]
+  }'
+```
+
+`data:image/png;base64,` 里的 `image/png` 按实际格式换成 `image/jpeg`、`image/webp` 等。
+
+**怎么判断图真的进去了**：看响应里的 `usage.prompt_tokens`。同一段提示词，
+带图和不带图的 `prompt_tokens` 应该差出几百（图像 token）；
+**如果两个数一模一样，就是图片被上游丢了**，先检查是不是用错了格式。
+
+> 注意：这里的「传图」只是把 base64 塞进 JSON body。Vercel 函数对请求体有大小限制，
+> 超了直接回 `413 FUNCTION_PAYLOAD_TOO_LARGE`。实测（2026-11-30）：
+> 4.2MB 的 body 能过，4.4MB 就被 413 挡掉——**留点余量，按 4MB 以内来发**。
+> base64 会让原图变大约 4/3，所以原图最好压在 2.5MB 以下。大图先压一下再发；纯文字的调用完全不受影响。
+
 ## 部署
 
 ### 1. 建 Supabase 项目
