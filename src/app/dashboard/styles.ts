@@ -100,8 +100,10 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
 /* ---- 查看更多 / 筛选 / 分页 ---- */
 .more { display: flex; justify-content: center; margin-top: 14px; }
 
+/* 筛选下拉：能并排就并排，放不下自动换行。
+   现在两个筛选一行；以后加第三个/第四个，会自动排成 2+1 或 2+2，不会挤破。 */
 .filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
-.filters select { flex: 0 1 180px; min-width: 120px; max-width: 220px; height: 32px;
+.filters select { flex: 1 1 110px; min-width: 0; max-width: 200px; height: 32px;
                   border: 1px solid #d8dee4; border-radius: 6px; background-color: #fff;
                   padding: 0 28px 0 10px; font-size: 13px; color: #1f2328; cursor: pointer;
                   appearance: none; -webkit-appearance: none;
