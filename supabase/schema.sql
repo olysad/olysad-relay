@@ -50,7 +50,7 @@ create index if not exists relay_charge_ledger_created_at_idx
 alter table public.relay_charge_ledger enable row level security;
 
 -- ============================================================
--- 模型单价（美元 / 1M tokens）与上游用量快照
+-- 模型单价（美元 / 百万 tokens，1M = 1,000,000 个 token）与上游用量快照
 -- 详细说明见 migrations/20261201_usage_cost.sql
 -- ============================================================
 

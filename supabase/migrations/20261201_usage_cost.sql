@@ -23,7 +23,8 @@ create index if not exists relay_usage_settle_idx
   on public.relay_usage (id)
   where settled_at is null;
 
--- 2. 模型单价表（美元 / 1M tokens）。面板上没单价就让这个模型走余额分摊
+-- 2. 模型单价表（美元 / 百万 tokens，1M = 1,000,000 个 token）。
+--    面板上没单价就让这个模型走余额分摊
 create table if not exists public.relay_pricing (
   model                text primary key,
   prompt_per_mtok      numeric(12,6) not null,   -- 输入单价
