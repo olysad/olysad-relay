@@ -4,8 +4,11 @@
  */
 export const css = `
 * { box-sizing: border-box; }
+/* 2026-12-01：页面留白加大。以前 32/20 + section 18/20 两层叠起来，手机上内容框
+   跟屏幕边框只隔 20px，看着挤（用户反馈「紧贴着边框不太好看」）。
+   现在页面层 40/24，卡片层跟着抬，两层合起来手机上也有 ~28px 的呼吸感。 */
 body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-       margin: 0; padding: 32px 20px; background: #fafbfc; color: #1f2328; }
+       margin: 0; padding: 40px 24px; background: #fafbfc; color: #1f2328; }
 main { max-width: 960px; margin: 0 auto; }
 main.center { display: flex; align-items: center; justify-content: center; min-height: 60vh; }
 h1 { font-size: 22px; margin: 0 0 4px; }
@@ -32,7 +35,7 @@ a.ghost { display: inline-block; text-decoration: none; line-height: 1.4; }
 .card { background: #fff; border: 1px solid #d8dee4; border-radius: 8px; padding: 14px 16px; }
 .card .lbl { font-size: 12px; color: #656d76; }
 .card .val { font-size: 22px; font-weight: 600; margin-top: 4px; }
-section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px; padding: 18px 20px; margin-bottom: 20px; }
+section { background: #fff; border: 1px solid #d8dee4; border-radius: 10px; padding: 22px 24px; margin-bottom: 20px; }
 h2 { font-size: 15px; margin: 0 0 14px; }
 .tabs { display: flex; gap: 6px; margin-bottom: 20px; }
 .tabs button { border: 1px solid #d8dee4; background: #fff; border-radius: 6px; padding: 5px 14px; cursor: pointer; font-size: 13px; }
@@ -140,8 +143,8 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
    搜索框铺满。不要用 .searchwrap{width:100%} 那种写法——它在 640 以下也会生效，
    连 iPad 竖屏这种其实放得下的宽度都硬拆成两行。 */
 @media (max-width: 520px) {
-  body { padding: 20px 12px; }
-  section { padding: 14px 14px; }
+  body { padding: 24px 16px; }
+  section { padding: 18px 16px; }
   .billhead { align-items: flex-start; }
   .billhead > *:not(h2) { margin-left: 0; flex: 1 1 100%; }
   .search { flex: 1 1 auto; width: 100%; max-width: none; min-width: 0; }

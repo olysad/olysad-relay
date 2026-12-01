@@ -82,9 +82,13 @@ export const shellCss = `
 /* 抽屉本身也禁止横向溢出，避免长用户名把宽度撑出去 */
 .sh-drawer * { min-width: 0; }
 
+/* 2026-12-01：整条抽屉加了外圈留白，内容不再贴着边框。
+   以前标题贴着顶边、导航项贴着左右边，手机上看着像被切掉一块。
+   做法：标题 / 导航 / 底部共用一条左内边距（见下面那条组合规则），
+   这里只负责上方和右方 —— 关闭按钮 44px 本身自带内边距，右方不用再补。 */
 .sh-dhead {
   display: flex; align-items: center; justify-content: space-between;
-  gap: 10px; padding: 14px 14px 10px 18px;
+  gap: 10px; padding-top: 16px; padding-bottom: 10px; padding-right: 8px;
 }
 .sh-dtitle { font-size: 15px; font-weight: 600; letter-spacing: .2px; }
 .sh-close {
@@ -97,7 +101,9 @@ export const shellCss = `
 .sh-close:hover { background: #f3f4f6; }
 .sh-close:focus-visible { outline: 2px solid #4a7dff; outline-offset: 2px; }
 
-.sh-nav { display: flex; flex-direction: column; gap: 4px; padding: 6px 10px; }
+.sh-nav { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; }
+/* 抽屉内容区：左右统一留白 14px（标题、导航、分隔线、底部对齐同一条线） */
+.sh-dhead, .sh-nav, .sh-foot { padding-left: 14px; padding-right: 14px; }
 .sh-nav a {
   display: flex; align-items: center; gap: 12px;
   min-height: 48px; padding: 0 12px;
@@ -116,10 +122,10 @@ export const shellCss = `
 .sh-nav .txt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sh-nav .meta { font-size: 11.5px; color: #8b949e; font-weight: 400; flex: none; }
 
-.sh-sep { height: 1px; background: #eef1f4; margin: 8px 16px; }
+.sh-sep { height: 1px; background: #eef1f4; margin: 8px 14px; }
 
 /* 抽屉底部：当前用户 + 退出登录。贴底，滚动区在中间 */
-.sh-foot { margin-top: auto; padding: 10px 12px 18px; }
+.sh-foot { margin-top: auto; padding-top: 10px; padding-bottom: 18px; }
 .sh-account {
   display: flex; align-items: center; gap: 10px;
   padding: 10px 8px; margin-bottom: 8px;

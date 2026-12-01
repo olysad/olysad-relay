@@ -197,6 +197,13 @@ export function SiteMenu({ user }: { user: SessionUser | null }) {
         </div>
 
         <nav className="sh-nav" aria-label="主导航">
+          {/* 首页放第一位：侧边栏是侧滑抽屉，在控制台 / 管理页里想回首页，
+              以前只能点左上角那个站名（不是链接）或者退浏览器，很难找。
+              aria-current 让它和其它页一样有「当前页」标记。 */}
+          <a href="/" aria-current={path === "/" ? "page" : undefined} aria-label="回到首页">
+            <HomeIcon />
+            <span className="txt">首页</span>
+          </a>
           <a href="/dashboard" aria-current={isActive("/dashboard") ? "page" : undefined}>
             <ChartIcon />
             <span className="txt">用量信息</span>
@@ -300,6 +307,15 @@ function CloseIcon() {
   return (
     <svg {...box}>
       <path d="M6 6l12 12M18 6L6 18" />
+    </svg>
+  );
+}
+
+function HomeIcon() {
+  return (
+    <svg {...box}>
+      <path d="M3 10.5L12 3l9 7.5M5.5 9.5V20h13V9.5" />
+      <path d="M9.5 20v-6h5v6" />
     </svg>
   );
 }

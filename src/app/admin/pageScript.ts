@@ -528,12 +528,47 @@ function renderQuotaSummary(q) {
     (remain === null && q.error ? '<span class="dim">（' + esc(q.error) + '）</span>' : '');
 }
 
+/**
+ * 按搜索框里的词过滤，再渲染。
+ *
+ * 跟 /dashboard/pricing 的 applySearch 同一套路（用户要求复用那块代码的交互）：
+ * 数据已经在 users 里了，过滤只改渲染、不发请求，边打字边筛；
+ * 空搜索词 = 显示全部；右边写「找到 N / 总数」。
+ * 只匹配用户名，大小写不敏感，支持前缀 / 中缀 / 后缀。
+ */
+function filteredUsers() {
+  const el = $('usearch');
+  const q = el ? String(el.value || '').trim().toLowerCase() : '';
+  return q ? users.filter((u) => String(u.username).toLowerCase().includes(q)) : users;
+}
+
 function renderUsers() {
   const box = $('users');
   if (!box) return;
-  if (!users.length) { box.innerHTML = '<p class="dim">还没有账号</p>'; return; }
 
-  const rows = users.map(u => {
+  // 搜索计数放标题行右边（跟 pricing 页一样）：没有数据时也照常更新，免得留着上一次的旧数字
+  const cnt = $('usearchcount');
+  const total = users.length;
+  const shown = filteredUsers();
+
+  if (!total) {
+    box.innerHTML = '<p class="dim">还没有账号</p>';
+    if (cnt) cnt.textContent = '';
+    return;
+  }
+  if (cnt) cnt.textContent = shown.length === total
+    ? '共 ' + total + ' 个'
+    : '找到 ' + shown.length + ' / ' + total + ' 个';
+
+  if (!shown.length) {
+    // 搜索没命中：说清楚是「筛没了」，别让人以为账号被删了
+    const cur = $('usearch');
+    const q = cur && typeof cur.value === 'string' ? cur.value.trim() : '';
+    box.innerHTML = '<p class="dim">没有用户名包含「' + esc(q) + '」的账号</p>';
+    return;
+  }
+
+  const rows = shown.map(u => {
     const isMe = ME && u.username === ME;
     const badge = u.role === 'admin'
       ? '<span class="rolepill admin">管理员</span>'
@@ -559,7 +594,7 @@ function renderUsers() {
   box.innerHTML =
     '<table class="wide-only"><tr><th>用户名</th><th>角色</th><th>创建时间</th><th>密钥数</th><th>已用 / 限额</th><th></th></tr>' + rows + '</table>' +
     // 窄屏：真正的卡片——标题 / 用量 / 额度 / 操作各占一行（见 adminCss 的 .mcard 注释）
-    '<div class="mlist">' + users.map(u => {
+    '<div class="mlist">' + shown.map(u => {
       const isMe = ME && u.username === ME;
       const roleBtn = u.role === 'admin'
         ? '<button class="link" data-act="demote" data-id="' + u.id + '">降为普通用户</button>'
@@ -924,6 +959,15 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   /* ---- 用户管理 ---- */
+  // 用户搜索：边打字边筛（跟 pricing 页的模型搜索一样）。
+  // Esc 清空并恢复全部——手机上 type=search 自带的叉在某些浏览器不出现，留个键盘退路。
+  const us = $('usearch');
+  if (us) {
+    us.addEventListener('input', renderUsers);
+    us.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { us.value = ''; renderUsers(); }
+    });
+  }
   // 随机生成：只填输入框，不发请求（见 fillRandom 注释）
   $('nu-rand').addEventListener('click', () => fillRandom('nu-pw'));
   $('nu-create').addEventListener('click', createUser);

@@ -171,6 +171,21 @@ function AdminView({ username }: { username: string }) {
         <section>
           <div className="billhead">
             <h2>用户管理</h2>
+            {/* 用户搜索：跟「模型单价」页的搜索框同一套样式和交互（.searchwrap/.search/.searchcount），
+                只认用户名、大小写不敏感的前缀 / 中缀 / 后缀匹配，边打字边筛。
+                筛选的是已经拿到的列表，不发请求——跟 pricing 页的 applySearch 一个道理：
+                全量数据在 users 变量里，过滤只改渲染，不重新拉。 */}
+            <div className="searchwrap">
+              <input
+                id="usearch"
+                className="search"
+                type="search"
+                placeholder="搜索用户名"
+                autoComplete="off"
+                aria-label="按用户名搜索账号"
+              />
+              <span className="searchcount" id="usearchcount"></span>
+            </div>
           </div>
 
           {/* 限额总览：改限额前先看还有多少钱能分（后端会硬拦超额分配） */}
