@@ -7,7 +7,9 @@ import { useState } from "react";
  *
  * 以前这一段是服务端组件里塞一坨 <script> + document.getElementById 拼出来的，
  * 挪成客户端组件之后：不用等到 DOMContentLoaded、不用管 id、卸载时也不会留下监听。
- * 逻辑没变：打一次 /api/ping，把上游地址和统计开关显示出来。
+ * 逻辑：打一次 /api/ping，把「通不通 + 统计开没开」显示出来。
+ * 注意 /api/ping 已经不再回上游地址（那是管理员才该看到的信息），
+ * 所以这里也不能再去拼 `j.target`——会显示成 undefined。
  */
 export default function HomeActions({
   target,
@@ -30,7 +32,7 @@ export default function HomeActions({
       const res = await fetch("/api/ping", { cache: "no-store" });
       const j = await res.json().catch(() => null);
       if (res.ok && j?.ok) {
-        setState({ ok: true, text: `OK · 上游 ${j.target} · 统计 ${j.stats}` });
+        setState({ ok: true, text: `正常 · 统计 ${j.stats === "enabled" ? "已启用" : "未启用"}` });
       } else {
         setState({ ok: false, text: `异常 · HTTP ${res.status}` });
       }

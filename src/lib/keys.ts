@@ -17,21 +17,23 @@ export const KEY_LIMIT = 5;
 const PREFIX = "sk-oly-";
 
 /**
- * 调用方带 relay 密钥的**唯一**请求头。
+ * 调用方带 relay 密钥的**唯一**请求头：标准的 `Authorization`。
  *
- * 以前有三条路（Authorization: Bearer / x-relay-token / URL 首段），
- * 结果 Authorization 被当成两用的：既猜是不是 relay 密钥，又是上游密钥，
- * 写入方式一错就报「no key provided」，很像密钥坏了。
- * 现在分工写死：
- *   - relay 自己的密钥 → 只认这个头；
- *   - 上游的密钥 → **由服务端从数据库读**，调用方不需要、也不应该带
- *     Authorization（带了也不会转发出去，见 [...path]/route.ts）。
+ * 历史（别走回头路）：
+ *   - 最早 Authorization 是两用的：既猜是不是 relay 令牌，又是要原样透传给上游的密钥。
+ *     因为要把调用方的请求头原样转发，那个头被「占用」了，relay 密钥只好另起一个
+ *     自定义头 `X-Relay-Key`（前身还有 x-relay-token / URL 首段）；
+ *   - 后来上游密钥改成**由服务端从数据库读**、调用方带来的 Authorization 一律不转发，
+ *     那个头就不再被占用，于是 2026-12-01 换回标准写法 `Authorization: Bearer sk-oly-*`。
  *
- * 名字按 HTTP 头惯例写成这个大小写。头名本身是大小写无关的（HTTP 规范如此，
- * 运行时也会统一归一化），所以调用方写 x-relay-key / X-RELAY-KEY 都能用——
- * 但只有这一个头，没有第二条路，见下面 readRelayKey 的说明。
+ * 现在只有这一条路：
+ *   - relay 密钥 → 只从 Authorization 取（Bearer 形式，见下面 readRelayKey）；
+ *   - 上游密钥 → 服务端配置，鉴权完成后调用方的 Authorization 会被整个丢掉再换掉，
+ *     所以「借道别人的上游密钥」依然做不到（见 [...path]/route.ts）。
+ *
+ * `X-Relay-Key` 已彻底取消，**不保留兼容**：还用旧头的调用方会收到 401。
  */
-export const RELAY_KEY_HEADER = "X-Relay-Key";
+export const RELAY_KEY_HEADER = "Authorization";
 
 export interface ApiKey {
   id: number;
@@ -99,32 +101,32 @@ export function generateToken(): string {
 type HeaderSource = { get(name: string): string | null };
 
 /**
- * 读 relay 密钥头（`X-Relay-Key`）。
+ * 从 `Authorization: Bearer <token>` 里取 relay 密钥。
  *
- * ## 关于「头名严格大小写」这件事（2026-12 的结论）
+ * 只认标准 Authorization 头，**没有任何第二条路径**：把密钥放错头
+ * （比如旧的 `X-Relay-Key`）或者拼错头名，就是 401，一眼能看出是头的问题。
  *
- * 需求最初是「只有 `X-Relay-Key` 这个写法算数，小写 / 全大写都不认」。
- * 实测**在 Next.js 的 Route Handler 里做不到**，原因在运行时不在本代码：
- *   - `Request.headers` 是标准 `Headers`，它把所有头名归一化成小写，
- *     并把同名头用 ", " 合并成一个值（实测 `X-Relay-Key: a` + `x-relay-key: b`
- *     → `[['x-relay-key', 'a, b']]`）；
- *   - 原始头名只留在 undici 内部的 `HeadersList` 里（它的 inspect 输出还看得见
- *     `'X-Relay-Key'`），但那是 `#private` 字段，没有公开访问器，
- *     Next 也没把原始头透出来。想拿到它只能读私有字段，升级一次就可能静默失效。
+ * 关于头名大小写：`Request.headers` 是标准 `Headers`，会把头名归一化成小写、
+ * 同名头用 ", " 合并（实测 `Authorization: a` + `authorization: b` → `"a, b"`），
+ * 所以下面按逗号切一段取第一个。这也意味着**不会**因为大小写不同就认不出来——
+ * HTTP 规范本来如此，不需要额外处理。
  *
- * 所以改成「**只有一种写法、不会歧义**」，同样解决了原来真正的问题——
- * 以前 Authorization 身兼两职（既当 relay 令牌又当上游密钥），拼错就报
- * `no key provided`，看不出是哪个头的错。现在：
- *   - relay 密钥只从这个头取，**完全不看 Authorization**（那个头整个禁用，见路由）；
- *   - 头名写什么大小写都认（HTTP 规范本来就如此），但**没有任何第二条路径**，
- *     把密钥放错头 / 拼错名字就是 401，一眼能看出是头的问题。
+ * 容错：接受不带 `Bearer ` 前缀的裸 token（有些客户端直接填 key）。
+ * 两种写法都会原样交给调用方做 `looksLikeKey` / 查库判断，
+ * 认不出来一律 401，不会因为多了个前缀就变成另一个语义。
+ *
+ * 注意这里**只负责取值**：取到的可能是 relay 密钥，这跟「转发给上游的
+ * Authorization」是两回事——鉴权完成后那个头会被整个丢掉再换掉，见路由。
  */
 export function readRelayKey(req: HeaderSource): string | null {
   const raw = req.get(RELAY_KEY_HEADER);
   if (!raw) return null;
-  // 理论上只会有一个值；万一真被合并了，取第一段（多值不是我们的用法）
+  // 理论上只有一个值；万一被合并了，取第一段（多值不是我们的用法）
   const first = raw.split(",")[0]!.trim();
-  return first || null;
+  if (!first) return null;
+  // "Bearer xxx" / "bearer xxx" / "BEARER xxx" 都认（HTTP 认证方案名大小写不敏感）
+  const m = /^bearer\s+(\S+)$/i.exec(first);
+  return m ? m[1]! : first;
 }
 
 /** 看起来像不像我们发的 key。转发路由先用它快速排除，省一次查库 */
@@ -242,7 +244,14 @@ export async function updateKey(
     const n = typeof patch.name === "string" ? patch.name.trim().slice(0, 60) : "";
     update.name = n || null;
   }
-  if (patch.status !== undefined) update.status = patch.status;
+  // 再校验一次取值：路由层已经挡过非法值，这里守住库不写脏数据
+  // （`status` 有 check 约束，写错了会直接报 database error，不如提前拒掉）。
+  if (patch.status !== undefined) {
+    if (patch.status !== "active" && patch.status !== "disabled") {
+      throw new Error(`密钥状态只能是 active 或 disabled，收到：${patch.status}`);
+    }
+    update.status = patch.status;
+  }
   if (!Object.keys(update).length) return existing;
 
   const { data, error } = await adminClient()
@@ -290,7 +299,7 @@ export async function findKeyByToken(token: string): Promise<KeyRowOwned | null>
 /**
  * 转发路由用：验证一个 token。
  * 只有 active 才放行；disabled 跟不存在一样（都回 401），不给探测者区分。
- * 传进来的 token 来源由调用方决定——转发路由只从 X-Relay-Key 取值。
+ * 传进来的 token 来源由调用方决定——转发路由只从 Authorization: Bearer 取值。
  */
 export async function authenticateRelayToken(
   token: string,

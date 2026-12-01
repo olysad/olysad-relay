@@ -64,13 +64,14 @@ export default async function Home() {
       */}
       <pre style={boxStyle}>
 {`curl https://olysad-relay.site/v1/chat/completions \\
-  -H "X-Relay-Key: sk-oly-你的密钥" \\
+  -H "Authorization: Bearer sk-oly-你的密钥" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"...","messages":[...]}'`}
       </pre>
       <p style={{ color: "#57606a", fontSize: 13, marginTop: 10, marginBottom: 0 }}>
-        只用 <code>X-Relay-Key</code> 带自己的密钥。<b>不要带 Authorization</b>——
-        上游的密钥由本站服务端统一配置，调用方带来的 Authorization 一律丢弃。
+        密钥放在标准的 <code>Authorization: Bearer</code> 头里，
+        OpenAI 兼容客户端直接填 apiKey 就行。本站的上游密钥由服务端统一配置，
+        永远不会借用调用方的密钥。
       </p>
 
       <h2 style={{ fontSize: 17, marginTop: 32 }}>自检</h2>

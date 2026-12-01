@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 /**
  * GET /api/balance?days=1|7|30
  *
- * 免登录：凭 `X-Relay-Key: sk-oly-*` 查**这把 key 所属账号**的余额 + 这把 key 自己的用量。
+ * 免登录：凭 `Authorization: Bearer sk-oly-*` 查**这把 key 所属账号**的余额 + 这把 key 自己的用量。
  *
  * 一句话：**出示账号下任意一把 key，就能查这个账号的余额**。
  * 限额本来就是账号级的（账号下几把 key 花的是同一个池子，见 quota.ts 文件头），
@@ -20,8 +20,8 @@ export const dynamic = "force-dynamic";
  * 用量部分原样保留，另外加上了 `balance` 字段。
  *
  * 几条刻意为之的取舍（别改歪）：
- *   - **只认 X-Relay-Key**：和转发路由用同一个头，调用方不必记第二个名字。
- *     不认 Authorization——那个头在转发路由里整个禁用了，两套语义挤一个头迟早出事。
+ *   - **只认标准 Authorization**：和转发路由用同一个头（keys.ts 的 readRelayKey），
+ *     调用方不必记第二个名字。旧的自定义头 `X-Relay-Key` 已取消，不再认。
  *   - 不存在 / 已停用 / 没带 / 格式不对 → **一律 401 同一句文案**，
  *     不给探测者区分「有没有这把」「是不是被禁了」。
  *   - **余额只给额度这一件事**：limit / spent / remaining / percent / blocked。
@@ -31,7 +31,13 @@ export const dynamic = "force-dynamic";
  *     硬塞登录校验只会让人误以为这是登录态接口。
  */
 
-/** 每把 key 每分钟最多查 60 次；进程内计数，多实例各数各的（原因见 ratelimit.ts） */
+/**
+ * 每把 key 每分钟最多查 60 次；进程内计数，多实例各数各的（原因见 ratelimit.ts）。
+ *
+ * 故意**不做成环境变量可调**（2026-12-01 决定）：这是一道公开接口的防护闸门，
+ * 做成开关就等于给「不经意配错 / 被误改」留了一个把线上限流关掉的口子——
+ * 防护不应该有旋钮。要测多轮就换测试密钥或等窗口过去。
+ */
 const LIMIT_PER_MINUTE = 60;
 
 function unauthorized() {

@@ -31,7 +31,9 @@ export const HEADER_LIMIT = 20;
 /** HTTP 头名规则（RFC 7230 token）：不要冒号、空格、中文 */
 const NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-/** 我们自己的头，不许在后台配置——否则会把鉴权搞乱 */
+/** 我们自己的头，不许在后台配置——否则会把鉴权搞乱。
+ *  authorization 是 relay 密钥的位置（也是上游密钥的位置），由服务端管；
+ *  x-relay-key 是已经废弃的旧 auth 头，同名自定义头只会误导人，一并挡掉。 */
 const RESERVED = new Set([
   "x-relay-key",
   "authorization",

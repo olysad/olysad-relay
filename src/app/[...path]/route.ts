@@ -6,10 +6,31 @@ import { authenticateRelayToken, looksLikeKey, readRelayKey, touchKey } from "@/
 import { getUpstreamKey } from "@/lib/settings";
 import { getCustomHeaders } from "@/lib/headers";
 import { isOverLimit, limitOfUser, spentByUser } from "@/lib/quota";
+import { hitRateLimit } from "@/lib/ratelimit";
+import { clientIp } from "@/lib/clientIp";
 
 // Vercel Hobby 上限 5 分钟
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
+
+/**
+ * 请求体上限（字节）。这个路由**不限形状**地转发任意 JSON / 二进制，
+ * 不加限制时一次请求就能把整个函数内存（Vercel 512MB）撑爆——
+ * 而且 `await req.arrayBuffer()` 是「先全部读进内存再转发」，
+ * 攻击者只要发个超大 body 就能白白吃掉一份内存，不需要密钥也能试着打。
+ *
+ * 30MB 覆盖真实的对话请求绰绰有余：文本 + 几张 base64 图片，
+ * OpenAI 的单条消息上限在几十 MB 以内。先看 Content-Length 早退，
+ * 缺了这个头（分块传输）就在读到超限时中断。
+ */
+const MAX_BODY_BYTES = 30 * 1024 * 1024;
+
+function tooLarge(): Response {
+  return Response.json(
+    { error: "request body too large", detail: `请求体不能超过 ${MAX_BODY_BYTES / 1024 / 1024} MB` },
+    { status: 413 },
+  );
+}
 
 const HOP_BY_HOP = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -17,10 +38,11 @@ const HOP_BY_HOP = new Set([
 ]);
 
 // 不该给上游看的 header。
-//   - x-relay-key：本服务自己的密钥，上游拿到没用，还会跟着日志散到别处；
-//   - authorization：**一律不转发**。上游密钥由服务端从数据库读并现场拼（见下文），
-//     调用方带来的 Authorization 无论是不是 relay 密钥都扣掉——
-//     留着只会让上游把一把不该出现的密钥当成自己的。
+//   - authorization：**一律不转发**。这个头现在装的是调用方的 relay 密钥（见 keys.ts），
+//     上游密钥由服务端从数据库读并现场拼（见下文），所以鉴权完成后整段丢掉，
+//     后面再 set 成上游那把——调用方的密钥永远到不了上游。
+//   - x-relay-key：已经彻底废弃的旧头。留着这一条只是防御性地把老客户端
+//     顺手带上的东西也挡在门外（它本来也不带密钥了，鉴权不认它）。
 // 按原样拼小写比较，来源是 req.headers.forEach 给出的（它已经统一小写）。
 const REQUEST_HEADER_DENY = new Set(["x-relay-key", "authorization"]);
 
@@ -34,13 +56,15 @@ interface Authz {
 
 /**
  * 找调用方的 relay 密钥，来源只有两个，优先级从上到下：
- *   1. `X-Relay-Key` 头 —— 推荐写法（大小写不限，见 keys.ts 的 readRelayKey）
+ *   1. `Authorization: Bearer sk-oly-*` —— 标准写法（见 keys.ts 的 readRelayKey）
  *   2. URL 首段 `sk-oly-xxx/v1/...` —— 老 curl 用法，转发时把这段扣掉
  *
- * 明确**不看** `Authorization`：那个头是上游密钥的位置，
- * 由服务端自己配（见 resolveUpstreamAuth），调用方不用带、带了也不转发。
- * 早先版本还会从 Authorization 里猜 relay 令牌，两个语义挤在一个头里，
- * 写错地方就报「no key provided」，很难查——已经去掉了。
+ * 旧的自定义头 `X-Relay-Key` 已经取消、**不再认**（2026-12-01 换回标准 Authorization）。
+ * 它出现的原因已经没了：以前 Authorization 要被原样透传给上游，所以被占用；
+ * 现在上游密钥由服务端配置、那个头不转发，正好空出来给 relay 密钥用。
+ *
+ * 别把「这里读 Authorization」误会成「Authorization 会透传给上游」：
+ * 鉴权只是取值，转发前那个头会被整个丢掉再换成上游密钥（见下面的 headers 组装）。
  *
  * 令牌分两种：
  *   - sk-oly-* 密钥：查 relay_keys，只有 active 才放行，并记下 key_id 用于记账
@@ -91,7 +115,7 @@ async function extractToken(req: NextRequest, segs: string[]): Promise<Authz> {
  *
  * 两种来源，优先级从上到下：
  *   1. 站点配置：管理员在后台存的那把（数据库，AES-256-GCM 加密）。这是默认做法，
- *      调用方只要带 X-Relay-Key，上游密钥由服务端补上。
+ *      调用方带 `Authorization: Bearer sk-oly-*`，上游密钥由服务端补上。
  *   2. 路径里带：`/sk-上游密钥/v1/...`。迁移期兼容老调用方，也方便临时测某把上游密钥。
  *      这里**仍然禁止**从 Authorization 拿上游密钥——那个头已经整个扣掉了。
  *
@@ -123,11 +147,29 @@ function resolveUpstreamAuth(
   return { auth: null, segs };
 }
 
-function clientIp(req: NextRequest): string | null {
-  return (
-    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    req.headers.get("x-real-ip") ??
-    null
+/**
+ * 转发前的一道「防滥用」闸门。两道，键都**不用 IP**：
+ *
+ *   1. **已验证密钥的请求频率**（每把密钥）：
+ *      300 次 / 分钟。正常对话远到不了，主要是挡住「一把密钥被脚本刷」这种
+ *      「一次请求一次 Supabase 查询 + 一次上游调用」的放大攻击。
+ *      注意 `spentByUser` 每次都要分页扫一遍金额表，高频调用会把它打爆，
+ *      这是最需要挡住的一类滥用。
+ *   2. **无效密钥的失败次数**（全局一个桶）：
+ *      100 次 / 分钟。挡「拿假密钥狂刷」——每个假密钥都会先过 looksLikeKey，
+ *      长得像的就要查一次库；不挡的话，一轮随机串就能把 Supabase 的查询配额烧掉。
+ *      并发放量受实例数影响（进程内计数），这是有意的取舍，见 ratelimit.ts 文件头。
+ *
+ * 一律按「攻击者改不了的东西」做键（密钥 id / 固定桶名），不按 IP——
+ * x-forwarded-for 是请求头，可以随便伪造，拿它当键等于把绕过方法直接告诉对方。
+ */
+const KEY_RATE_PER_MINUTE = 300;
+const INVALID_KEY_RATE_PER_MINUTE = 100;
+
+function tooManyRequests(resetInSeconds: number): Response {
+  return Response.json(
+    { error: "too many requests", detail: `请求太频繁，${resetInSeconds} 秒后再试` },
+    { status: 429, headers: { "Retry-After": String(resetInSeconds) } },
   );
 }
 
@@ -142,8 +184,17 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204 });
     }
+    // 无效密钥计数：OPTIONS 预检不计数（它本来就不带密钥，线上浏览器会先打一次），
+    // 其余一律记一笔。超了就 429——文案还是那句 401 的，免得给探测者额外信号。
+    const bad = hitRateLimit("relay:invalid-key", INVALID_KEY_RATE_PER_MINUTE);
+    if (!bad.allowed) return tooManyRequests(bad.resetInSeconds);
     return Response.json({ error: "invalid or missing relay key" }, { status: 401 });
   }
+
+  // 已通过鉴权：按密钥限流。全局令牌（keyId 为 null）没有密钥 id，用固定桶名，
+  // 全站共用一个额度——它本来就该只给服务器间调用用，量很小。
+  const rl = hitRateLimit(keyId != null ? `relay:key:${keyId}` : "relay:global", KEY_RATE_PER_MINUTE);
+  if (!rl.allowed) return tooManyRequests(rl.resetInSeconds);
 
   // 额度闸门：这个账号所有密钥累计花掉的钱 >= 管理员设的限额，就暂停服务。
   //
@@ -198,8 +249,9 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
 
   // 调用方自带的 header 原样转发，除了两类：
   //   - 逐跳头（HOP_BY_HOP）；
-  //   - 本服务自己的密钥和调用方的 Authorization（REQUEST_HEADER_DENY）。
-  //     Authorization 由下面现场拼一把新的，调用方带什么都不继承。
+  //   - 调用方的 Authorization（里面是 relay 密钥）和已废弃的 x-relay-key
+  //     （REQUEST_HEADER_DENY）。Authorization 由下面现场拼一把上游的，
+  //     调用方带什么都不继承——relay 密钥绝不会泄露给上游。
   const headers = new Headers();
   req.headers.forEach((v, k) => {
     const key = k.toLowerCase();
@@ -216,7 +268,12 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
   for (const h of customHeaders) headers.set(h.name, h.value);
 
   const hasBody = !["GET", "HEAD"].includes(req.method);
+  // 体积闸门：Content-Length 能提前判就先判（不读 body 直接回 413），
+  // 读不到再看实际读出来的长度（分块传输没有 Content-Length）。
+  const declared = Number(req.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return tooLarge();
   const rawBody = hasBody ? await req.arrayBuffer() : undefined;
+  if (rawBody && rawBody.byteLength > MAX_BODY_BYTES) return tooLarge();
 
   let model: string | null = null;
   let outBody: Uint8Array | undefined = rawBody ? new Uint8Array(rawBody) : undefined;
@@ -289,6 +346,9 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
       const u = await sniffDone;
       await trackCall({
         ...baseRow,
+        // 从流里嗅到的是**上游真实回的模型名**（可能和请求里写的不一样，比如别名的展开），
+        // 优先用它；嗅不到才退回请求体里那个。以前这里把模型整个丢掉了，
+        // 流式调用全记成 model=null，配额和统计都按「未知模型」算——记错了钱。
         model: u.model ?? model,
         status: res.status,
         prompt_tokens: u.prompt_tokens ?? null,

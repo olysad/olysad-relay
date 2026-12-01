@@ -76,12 +76,44 @@ async function sumCostPages(
  * 两步查：先拿密钥 id 列表（每人最多 5 把），再按 in 分页取金额求和。
  * 一把密钥都没有直接返回 0——`.in("key_id", [])` 在有的 PostgREST 版本上
  * 会变成「不过滤」，那样就把全站的花费算到这个人头上了，必须提前返回。
+ *
+ * **结果缓存 2 秒（2026-12-01 加）**：这个函数在**每次转发前**都要跑一遍，
+ * 要分页扫整张金额表，是全站最贵的查询之一。被脚本高频调用时会把 Supabase
+ * 拖垮（也就拖垮所有调用方的转发）。限额判定对 2 秒的延迟不敏感——
+ * 「允许最后一笔超额」本来就是调用前查、调用后记账，允许的余量远大于 2 秒内花掉的钱。
+ *
+ * 缓存键是 userId；放进全局 Map（同一实例内的请求共享）。容量有上限，
+ * 超了整表清空（简单可靠，账不会算错，只是多查几次）。
+ * 失败**不**写缓存：查库失败必须下一次重新查，不能把「读失败」固化 2 秒。
  */
+const SPENT_TTL_MS = 2000;
+const SPENT_CACHE_MAX = 5000;
+const spentCache = new Map<number, { at: number; usd: number }>();
+
 export async function spentByUser(userId: number): Promise<number> {
   if (!statsEnabled()) return 0;
+  const hit = spentCache.get(userId);
+  if (hit && Date.now() - hit.at < SPENT_TTL_MS) return hit.usd;
+
   const ids = await keyIdsOfUser(userId);
+  // 一把都没有直接返回 0，**不进缓存**：这通常是「刚建号还没建密钥」，
+  // 建完密钥立刻就该能算，不该被缓存的 0 卡 2 秒（0 会让判断更宽松，宁可别缓存）。
   if (!ids.length) return 0;
-  return round2(await sumCostPages({ keyIds: ids }));
+
+  const usd = round2(await sumCostPages({ keyIds: ids }));
+  if (spentCache.size >= SPENT_CACHE_MAX) spentCache.clear();
+  spentCache.set(userId, { at: Date.now(), usd });
+  return usd;
+}
+
+/**
+ * 清掉某个账号的「已花」缓存。
+ *
+ * 改限额后要调一次：管理页改完限额会立刻显示「已花 / 余额」，
+ * 如果拿到的是 2 秒前那份缓存，数字会和刚改的动作对不上，看起来像没生效。
+ */
+export function invalidateSpent(userId: number): void {
+  spentCache.delete(userId);
 }
 
 /** 没设限额时用的值：0 表示一律拦。全库只有这一处定义这个数字 */
@@ -165,6 +197,8 @@ export async function setUserLimit(userId: number, limit: number | null): Promis
     .update({ credit_limit_usd: value })
     .eq("id", userId);
   if (error) throw new Error(error.message);
+  // 改完立刻让下一次查询重新算，管理页回显的「已花」不会撞上旧缓存
+  invalidateSpent(userId);
 }
 
 /**

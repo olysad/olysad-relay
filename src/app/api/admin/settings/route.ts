@@ -22,7 +22,11 @@ export const dynamic = "force-dynamic";
  *
  * 自定义请求头（2026-12 改）：以前叫「计费请求头」，只能配一条、只用在查账单上。
  * 现在是一组，**加进所有发往上游的请求**（转发对话、查账单、查模型列表都一样），
- * 不按路径区分。别把 relay 自己的密钥配进来——那是 X-Relay-Key，不走上游。
+ * 不按路径区分。别把 relay 自己的密钥配进来——那个头是 Authorization。
+ *
+ * 安全：值会原样加进**所有**上游请求，包括别的用户触发的转发，
+ * 所以这里只收「上游（第三方）要的鉴权头 / 定制头」，绝不能放本站自己的秘密；
+ * 校验在 lib/headers.ts 的 normalizeHeaders（头名合法性、长度上限、保留名单）。
  */
 
 export async function GET(req: NextRequest) {

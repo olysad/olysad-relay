@@ -5,8 +5,11 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 
 > **2026-12-01 最近一次大改（五项）**
 >
-> 1. **鉴权头收敛**：调用方只带 `X-Relay-Key` 一个头。`Authorization` 一律不转发，
->    上游密钥由服务端统一配置、现场拼上。后台「请求头」可配多条，加进**所有**上游请求。
+> 1. **鉴权头收敛**：调用方用标准 `Authorization: Bearer sk-oly-*` 带自己的密钥；
+>    上游密钥仍由服务端统一配置、现场拼上，调用方带来的 `Authorization` 一律不转发。
+>    后台「请求头」可配多条，加进**所有**上游请求。
+>    另：**鉴权头改为标准 `Authorization`**（2026-12-01 定），自定义头 `X-Relay-Key`
+>    **整个取消、不留兼容**——还用旧头的调用方会拿到 `401 {"error":"invalid or missing relay key"}`。
 > 2. **账单归位**：`/api/billing` 改为**仅管理员**；`/dashboard` 顶部按角色显示
 >    「管理员看全站账单 / 普通用户看自己的限额·已用·余额」。删掉了「初始充值额」。
 > 3. **用量限额**：每个账号可设累计花费上限，超了回 `402` 暂停；
@@ -25,10 +28,28 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 > 更早的一次（2026-12-01 脚手架）：从「一把全局 token + 一个面板口令」改成了
 > **网站账号 + 每人自己的 `sk-oly-*` 密钥**。账号由管理员开通（不开放自助注册）。
 
+> **2026-12-01 这一轮（换鉴权头 + 安全加固）**
+>
+> 1. **鉴权头换成标准 `Authorization: Bearer`**：自定义头 `X-Relay-Key` 整个取消、不留兼容。
+>    原因：以前要把调用方的请求头原样透传给上游，`Authorization` 被占用；现在上游密钥由服务端
+>    配置、那个头不转发，正好空出来给 SDK 的标准写法用。
+> 2. **转发链路加了限流**：已验证密钥 300 次/分钟、无效密钥 100 次/分钟（见「[安全与限流](#安全与限流)」）。
+> 3. **登录加暴力破解防护**：20 次/5 分钟，按用户名限流。
+> 4. **请求体限制 30MB**：超过回 `413`。
+> 5. **`/api/ping` 不再返回上游地址**（以前把这个公开接口的响应当成「读者看不到了」，
+>    实际上谁都能 curl 到）。
+> 6. **修了一个记账 bug**：流式调用写库时把模型名整个丢掉了，全记成 `model=null`，
+>    配额和统计按「未知模型」算——也就是算错了钱。
+> 7. **`spentByUser` 加 2 秒缓存**：它每次转发前都要分页扫金额表，是最大的查询开销。
+>
+> ⚠️ **部署要注意**：这轮部署后，还在用 `X-Relay-Key` 的调用方会立刻 401
+> （包括本机 `~/.dsh/profiles/web/cordis.patch.yml` 里的 DSH 模型配置）。
+> **两边要同时换**，见「[部署](#部署)」的验证清单。
+
 > **2026-11-30 状态：这个项目现在是唯一在跑的 relay。** 香港服务器已退订停用，
 > 原来那台机器上的 `main.py` 已经访问不到了。
 >
-> 行为兼容：路径转发规则和原版一致，调用方只需改域名（鉴权头按上面那条改成 `X-Relay-Key`）。
+> 行为兼容：路径转发规则和原版一致，调用方只需改域名（鉴权头按上面那条改成 `Authorization: Bearer sk-oly-*`）。
 
 ## 已知限制
 
@@ -40,7 +61,8 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 - 控制台访问用**网站账号登录**（Cookie 会话），没有面板口令。
 - 侧边栏（左上角「菜单」）里有一项「首页」，所有页面都能回站点首页。
 - 调用方用自己的 `sk-oly-*` 密钥，在控制台自助创建，每人最多 5 把。
-- **上游密钥全站共用一把**，调用方不能自带（这也是为什么 `Authorization` 被禁用）。
+- **上游密钥全站共用一把**，调用方不能自带：调用方 `Authorization` 里放的是**自己的 relay 密钥**，
+  上游密钥由服务端配置并现场换上，所以调用方依然借不了道。
 - **没有「无限额」账号**：以前不设限额就不限，现在一律要分配额度，否则调不动。
   代价是 Supabase 读限额出错的瞬间所有账号都会 402（刻意的取舍，见「读不到限额就一律拦」）。
 - **限额依赖金额已结算**：没配单价的模型要等管理员刷新账单才算出金额，
@@ -51,10 +73,11 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 
 ```
 调用方 ──→ https://你的域名/v1/chat/completions
-              │        header: X-Relay-Key: sk-oly-xxxx
+              │        header: Authorization: Bearer sk-oly-xxxx
               │
               ├─ 校验密钥（查 relay_keys，active 才放行）
               ├─ 丢掉调用方的 Authorization，换上站点后台配的上游密钥
+              │  （同一个头：先拿来鉴权，鉴权完整个丢掉再换掉，不转发）
               ├─ 转发给 api.aihubmix.com
               ├─ 顺手记录：模型名、token 数、耗时、状态码、**是哪把密钥调用的**
               └─ 原样返回（流式响应也是边转边返回）
@@ -73,25 +96,31 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 
 ## 调用方式
 
-只要一个头：`X-Relay-Key`，填你在控制台 `/console` 里创建的 `sk-oly-*` 密钥（明文只显示一次）。
+只用标准 HTTP 头 `Authorization: Bearer <密钥>`，密钥填你在控制台 `/console` 里创建的 `sk-oly-*`
+（明文只显示一次）。也接受不带 `Bearer ` 前缀的裸 token（`Authorization: sk-oly-xxxx`），
+但**只有 `Authorization` 这一个头、这一条路**。
 
 ```bash
 curl https://你的域名/v1/chat/completions \
-  -H "X-Relay-Key: sk-oly-你创建的密钥" \
+  -H "Authorization: Bearer sk-oly-你创建的密钥" \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-> **不要带 `Authorization`。** 上游的密钥由本站服务端统一配置（管理员在 `/admin`
-> 里填，加密存数据库）。即使调用方带了 `Authorization`，**也不会转发给上游**——那个头会被整个丢掉。
-> 站点只用自己的那把上游密钥，调用方借不了道，也不必保管别人的密钥。
+> **`Authorization` 放的就是你自己的 relay 密钥**，和 OpenAI SDK 等标准客户端的惯例一致。
+> 上游的密钥由本站服务端统一配置（管理员在 `/admin` 里填，加密存数据库）：
+> 转发路由鉴权完会把调用方带来的 `Authorization` **整个丢掉**，再换成本站那把，
+> 所以**这个头永远不会被转发给上游**，调用方借不了道，也不必保管别人的密钥。
 >
-> 头名按 HTTP 惯例写成 `X-Relay-Key`，大小写不敏感（`x-relay-key` 也认，这是 HTTP 规范）。
-> 关键不是大小写，而是**只有这一个头**：转发路由完全不看 `Authorization`，
-> 也没有别的路径可以带 relay 密钥。密钥放错头、拼错名字，一律
-> `401 invalid or missing relay key`，一眼能看出是头的问题。
+> 头名按 HTTP 规范大小写不敏感（`Request.headers` 会归一化成小写 `authorization`），
+> 写 `Authorization` 或 `authorization` 都认。标准客户端直接可用——OpenAI SDK 的 `apiKey`
+> 就是 `Authorization: Bearer`。
+>
+> 旧的自定义头 `X-Relay-Key` **已彻底取消、不留兼容**，用它带密钥一律
+> `401 invalid or missing relay key`。密钥放错头、拼错名字，也是这个报错，一眼能看出是头的问题。
 
-另外还有一条老用法，URL 第一段带密钥（转发时扣掉）：
+另外还有一条**老调用方式**：URL 第一段带密钥（转发时扣掉）。它跟请求头是并行的，
+不是「第二种头」，也不受上面「只有 Authorization 一个头」那条限制：
 
 ```bash
 # 兼容老 curl；新接入一律用上面的头
@@ -99,7 +128,7 @@ curl https://你的域名/sk-oly-xxxx/v1/chat/completions ...
 ```
 
 也就是说，任何 OpenAI 兼容的客户端，把 `baseURL` 换成 `https://你的域名/v1`、
-密钥填进自定义 header `X-Relay-Key`，就能直接用。
+密钥按标准方式填（OpenAI SDK 的 `apiKey` 就是 `Authorization: Bearer`），就能直接用。
 
 **密钥失效的几种情况**：不存在、被停用、被删除 → 一律 `401 {"error":"invalid or missing relay key"}`。
 换钥 / 停用后**立即生效**，不用重启。
@@ -121,7 +150,7 @@ AIHubMix 这层是 OpenAI 兼容接口。如果把 Anthropic 原生写法（`{"t
 IMG_B64=$(base64 -w0 photo.png)
 
 curl https://你的域名/v1/chat/completions \
-  -H "X-Relay-Key: sk-oly-你创建的密钥" \
+  -H "Authorization: Bearer sk-oly-你创建的密钥" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "claude-haiku-5-5",
@@ -260,7 +289,7 @@ values ('你的用户名', '把上一步整串粘这里', 'admin');
 
 #### ⚠️ 填 baseURL 前先确认这个域名「不跳转」
 
-跳转是这里最容易踩的坑：很多 HTTP 客户端在跳转时会把自定义头（包括 `X-Relay-Key`）一起丢掉，
+跳转是这里最容易踩的坑：很多 HTTP 客户端在跳转时会把鉴权头（包括 `Authorization`）一起丢掉，
 于是到了 relay 那边等于没带密钥，回 `401 {"error":"invalid or missing relay key"}`，
 调用方界面上往往显示成「API Key 无效或已过期」，很容易误判成密钥坏了。
 
@@ -292,7 +321,7 @@ curl -s -o /dev/null -w '%{http_code} redirects=%{num_redirects}\n' \
   https://你的域名/v1/models
 ```
 
-期望输出 `401 redirects=0`。**`redirects` 不是 0 就说明中间有跳转**，那 `X-Relay-Key` 大概率已经被丢了。
+期望输出 `401 redirects=0`。**`redirects` 不是 0 就说明中间有跳转**，那 `Authorization` 大概率已经被丢了。
 
 **两头的规则**：
 
@@ -315,17 +344,48 @@ curl -X POST https://你的域名/api/auth/register \
 curl -o /dev/null -w '%{http_code}\n' -X POST https://你的域名/v1/chat/completions \
   -H "content-type: application/json" -d '{}'
 
-# 4) 带了密钥但用错头（Authorization 不算）也必须 401
+# 4) 头里是假的 / 不存在的密钥，也必须 401
 curl -o /dev/null -w '%{http_code}\n' -X POST https://你的域名/v1/chat/completions \
   -H "Authorization: Bearer sk-oly-随便" \
   -H "content-type: application/json" -d '{}'
+
+# 5) 旧的 X-Relay-Key 头不再认：必须 401
+curl -o /dev/null -w '%{http_code}\n' -X POST https://你的域名/v1/chat/completions \
+  -H "X-Relay-Key: sk-oly-随便" \
+  -H "content-type: application/json" -d '{}'
 ```
+
+第 4 条验的是「密钥不存在 → 401」；第 5 条验的是「旧头已彻底失效 → 401」，两条都输出 `401` 才算对。
+
+```bash
+# 6) 安全：无效密钥狂刷应当被限流（100 次/分钟后返回 429）
+for i in $(seq 1 110); do
+  curl -s -o /dev/null -w '%{http_code}\n' -X POST https://你的域名/v1/chat/completions \
+    -H "Authorization: Bearer sk-oly-$(printf '%032d' $i)" \
+    -H "content-type: application/json" -d '{}'
+done | sort | uniq -c
+#   期望：前半段 401，后半段出现 429（多实例部署时 429 会晚一点出现）
+
+# 7) 安全：登录暴力破解应当被限流（20 次/5 分钟）
+for i in $(seq 1 25); do
+  curl -s -o /dev/null -w '%{http_code}\n' -X POST https://你的域名/api/auth/login \
+    -H "content-type: application/json" -d '{"username":"不存在的人","password":"x"}'
+done | sort | uniq -c
+#   期望：前 20 次 401，之后响应带 Retry-After 头
+
+# 8) 安全：公开的 ping 不能泄露上游地址
+curl -s https://你的域名/api/ping
+#   期望只有 {"ok":true,"stats":"...","time":"..."}，绝不能有上游域名
+```
+
+> 限流是**进程内计数**（见「[安全与限流](#安全与限流)」），多实例部署时实际放行量是
+> 「实例数 × 阈值」，上面第 6/7 条看到 429 比阈值晚出现属正常。
 
 然后用手工建的那个管理员账号登录 `https://你的域名/login`，逐项确认：
 
 - [ ] 能看到侧边栏：用量信息 / 控制台 / 管理面板
 - [ ] **控制台**里能新建密钥，明文只弹一次
-- [ ] 拿新密钥调一次转发（带 `X-Relay-Key` 头、**不带** `Authorization`），
+- [ ] 拿新密钥调一次转发（带 `Authorization: Bearer` 头），
       **用量信息**里能查到这次调用
 - [ ] 用量信息顶部切到那把密钥，数字跟着变
 - [ ] 用量信息顶部有**额度区**（普通用户 = 限额/已用/余额 + 进度条；管理员 = 全站账单）
@@ -539,11 +599,11 @@ pnpm dev                     # http://localhost:3000
 
 ```bash
 curl "https://你的域名/api/balance?days=7" \
-  -H "X-Relay-Key: sk-oly-你的密钥"
+  -H "Authorization: Bearer sk-oly-你的密钥"
 ```
 
-- **凭证只用 `X-Relay-Key`**，和转发路由同一个头，调用方不必记第二个名字。
-  它不认 `Authorization`——那个头在转发路由里已经整个禁用了。
+- **凭证只用标准 `Authorization: Bearer`**，和转发路由同一个头，调用方不必记第二个名字。
+  旧的自定义头 `X-Relay-Key` 已彻底取消，用它带密钥只会 401。
 - **余额是账号级**：同一账号下的任意一把 key 查到的 `balance` 完全相同。
   限额本来就按账号分（账号下几把 key 花的是同一个池子），拆到单把 key 没有意义。
 - **用量是密钥级**：`usage` 里只含**这一把 key 自己**的调用记录。
@@ -848,6 +908,67 @@ AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单�
 如果上游计数被重置或人工调整（数字变小），记账基准会跟着拉回去对齐，
 已经登记过的金额保留不动，不会出现负数或把历史金额抹掉。
 
+## 安全与限流
+
+2026-12-01 做了一轮安全加固。这一节记的是**现在生效的防护**和**为什么这么做**，
+改这些代码前先读一遍——它们大多是「拿血换来的」，改动看似无害，实际上是在拆墙。
+
+### 鉴权与凭据
+
+| 东西 | 规则 |
+| --- | --- |
+| relay 密钥 | 只从 `Authorization: Bearer sk-oly-*` 取；旧头 `X-Relay-Key` 已取消，一律 401 |
+| 上游密钥 | 只在服务端（数据库 AES-256-GCM），**永远不会**转发给任何调用方；调用方的 `Authorization` 鉴权后被整个丢掉再换掉 |
+| 网站密码 | scrypt（N=16384），库里只有哈希；会话是 HMAC 签名 Cookie，httpOnly |
+| 请求头泄露 | 公开接口（`/api/ping`、首页、转发错误体）都不出现上游地址 |
+
+### 公开接口的限流
+
+两个不需要登录的入口是最容易被拿去打的，各有一道闸：
+
+| 接口 | 阈值 | 桶的键 | 为什么 |
+| --- | --- | --- | --- |
+| `/v1/*` 转发（已验证密钥） | **300 次/分钟** | 密钥 id | 每次转发要查库 + 扫金额 + 调上游，一把密钥被脚本刷会把 Supabase 和上游一起拖垮 |
+| `/v1/*` 转发（无效密钥） | **100 次/分钟**（全局一个桶） | 固定桶名 | 假密钥长得像也要查一次库，不挡的话随机串能把查询配额烧掉 |
+| `/api/balance` | **60 次/分钟** | 密钥 id | 免登录查余额 |
+| `/api/auth/login` | **20 次/5 分钟** | 用户名（小写归一化） | 暴力破解 + scrypt 是 CPU 重活，打满就把整个实例拖慢 |
+
+### 限流的键为什么不用 IP
+
+`x-forwarded-for` / `x-real-ip` 都是**请求头**，调用方可以随便填。拿它当限流键等于
+把「换个假 IP 就绕过去」的方法直接告诉对方。所以所有限流都按**攻击者改不了的东西**
+做键：密钥 id、用户名、固定桶名。客户端 IP 只用于写进 `relay_usage.client_ip` 供人查看
+（见 `src/lib/clientIp.ts` 的注释）。
+
+### 防护闸门没有旋钮
+
+限流阈值全部写死成常量，**故意不做成环境变量**。防护闸门一旦可配，一次误配置
+（比如复制 `.env` 时写了个 0）就能把线上限流悄悄关掉，而且没有任何迹象。
+
+### 已知局限（想清楚再动）
+
+- **进程内计数**：Vercel 多实例时每个实例各数各的，实际放行量接近「实例数 × 阈值」。
+  这挡住的是「一把密钥被脚本刷爆」这种误用和初级滥用，不是计费级的精确配额。
+  要做到全局精确，得换 Redis / 数据库计数表（见 `src/lib/ratelimit.ts` 文件头）。
+- **按用户名限流的副作用**：攻击者反复用某个用户名登录，会让**这个用户名**的人
+  暂时登不上（5 分钟窗口）。这是「护住账号本身」的代价——我们没法可信地拿到 IP。
+- **请求体上限 30MB**：转发路由 `MAX_BODY_BYTES`。超过回 `413`。真实对话请求远到不了；
+  要传更大的文件得先改这个常量，同时想清楚 Vercel 512MB 内存上限。
+- **`spentByUser` 缓存 2 秒**：金额判断最多滞后 2 秒（`quota.ts`）。
+  这是给「每次转发都要扫金额表」降负载用的，不会算错账，只是拦得晚最多 2 秒。
+
+### 做安全改动时的自检清单
+
+改鉴权 / 限流 / 转发相关代码后，至少跑一遍这些（本地 `pnpm dev` + `curl` 即可）：
+
+- [ ] `pnpm -s typecheck` 通过
+- [ ] 无密钥 / 假密钥 / 旧头 `X-Relay-Key` 三种请求都回 **401**
+- [ ] 真实密钥能把 `Authorization: Bearer` 一路打穿到上游
+- [ ] 上游收到的 `Authorization` 是**站点那把**，不是调用方的 relay 密钥（拿本地回显服务验）
+- [ ] `/api/ping` 不返回上游地址
+- [ ] 无效密钥刷 100 次以上出现 **429**；登录错 20 次以后带 **Retry-After**
+- [ ] `grep -rn "X-Relay-Key" src/` 的结果全是注释里的历史说明，没有活代码
+
 ## 一些踩过的坑
 
 **鉴权判断错字段 = 全站放行（2026-12-01 真实踩过）**。`requireApiAdmin` 返回
@@ -916,8 +1037,9 @@ AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单�
 另外 `Promise.race` 里那个 `setTimeout` 用完记得 `clearTimeout`，不然请求一多就攒一堆待触发定时器。
 
 **别在 Next.js Route Handler 里指望「头名严格区分大小写」**。`Request.headers` 是标准 `Headers`，
-会把头名归一化成小写、同名头合并成 `"a, b"`；原始头名只在 undici 的 `#private` 字段里，
-没有公开访问器。想做「只认一种写法」只能靠「**只有这一条路**」（现在是 `X-Relay-Key`），
+会把头名归一化成小写、同名头合并成 `"a, b"`（`Authorization` 也被归一化成小写 `authorization`）；
+原始头名只在 undici 的 `#private` 字段里，
+没有公开访问器。想做「只认一种写法」只能靠「**只有这一条路**」（现在是 `Authorization`），
 而不是靠大小写比较——后者在运行时根本做不到。
 
 **Supabase 免费项目 7 天不活动会暂停**。只要还在调 relay 就不会触发；长期不用的话被暂停了，要在控制台里点一下恢复。
@@ -950,7 +1072,7 @@ src/
 │       ├── keys/                   # 密钥增删改查
 │       ├── stats/ calls/           # 用量统计与明细（支持 ?key_id=）
 │       ├── billing/ pricing/       # 账单（全限 admin）、单价（改操作限 admin）
-│       ├── balance/                 # 免登录查账号余额 + 这把 key 的用量（只认 X-Relay-Key）
+│       ├── balance/                 # 免登录查账号余额 + 这把 key 的用量（只认 Authorization: Bearer）
 │       ├── admin/{settings,users}/ # 站点设置、用户管理（仅 admin）
 │       └── ping/                   # 自检
 └── lib/
