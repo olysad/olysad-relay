@@ -61,6 +61,32 @@ export interface SettleResult {
 }
 
 /**
+ * 把失败请求（HTTP >= 400）标成「已结清、无金额」。
+ *
+ * 它们没有正常产出，不参与金额分配，也不该一直显示「待定」。
+ * 结清后面板上显示「—」，既不占待结名额，也不会被后面的余额「认领」。
+ */
+export async function settleFailed(): Promise<number> {
+  if (!statsEnabled()) return 0;
+  try {
+    const { data, error } = await adminClient()
+      .from("relay_usage")
+      .update({ settled_at: new Date().toISOString() })
+      .is("settled_at", null)
+      .gte("status", 400)
+      .select("id");
+    if (error) {
+      console.error("[meter] 结算失败请求出错:", error.message);
+      return 0;
+    }
+    return data?.length ?? 0;
+  } catch (e) {
+    console.error("[meter] settleFailed 出错:", (e as Error).message);
+    return 0;
+  }
+}
+
+/**
  * 结算一次。参数 knownUsedUsd 用来复用调用方刚查到的上游数字（省一次请求）。
  */
 export async function settleOnce(knownUsedUsd?: number | null): Promise<SettleResult> {
@@ -68,6 +94,9 @@ export async function settleOnce(knownUsedUsd?: number | null): Promise<SettleRe
   if (!statsEnabled()) return empty;
 
   try {
+    // 第零步：失败请求直接结清、不给金额，不参与后面的分配
+    await settleFailed();
+
     // 第一步：有单价的记录按 token 结掉。这一步完全不碰上游——
     // 单价是本地配置 + 上游返回的 token 数，上游账单接口挂了也照结。
     const pending = await loadPending();
@@ -188,12 +217,19 @@ interface PendingRow {
   completion_tokens: number | null;
 }
 
-/** 还没结清、且带 usage 的记录，按落库顺序 */
+/**
+ * 还没结清、且带 usage 的成功调用，按落库顺序。
+ *
+ * 失败请求（HTTP >= 400）不算金额：它们没有正常产出，通常也没产生消耗。
+ * 这类记录由 settleFailed 直接标成「已结清、无金额」，不参与分配，
+ * 免得它们占着待结位置、把余额算到自己头上。
+ */
 async function loadPending(): Promise<PendingRow[]> {
   const { data, error } = await adminClient()
     .from("relay_usage")
     .select("id,model,prompt_tokens,completion_tokens")
     .is("settled_at", null)
+    .lt("status", 400)
     .or("prompt_tokens.not.is.null,completion_tokens.not.is.null")
     .order("id", { ascending: true })
     .limit(200);

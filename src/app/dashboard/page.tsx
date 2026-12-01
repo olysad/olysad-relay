@@ -28,7 +28,12 @@ const money = (n) => {
   return '$' + v.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
 };
 /** 待定：有 token 但金额还没结清（上游计费延迟，下一次查询会补上） */
-const costText = (r) => r.cost_pending ? '待定' : r.cost_usd === null || r.cost_usd === undefined ? '—' : money(r.cost_usd);
+/** 失败请求不显示金额：没产生消耗，统一显示「—」 */
+const costText = (r) => {
+  if (r.status >= 400) return '—';
+  if (r.cost_pending) return '待定';
+  return r.cost_usd === null || r.cost_usd === undefined ? '—' : money(r.cost_usd);
+};
 const fmt = (n) => n >= 1e6 ? (n/1e6).toFixed(2)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'k' : String(n);
 
 async function load(days) {

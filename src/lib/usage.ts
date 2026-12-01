@@ -154,9 +154,9 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
     completion += r.completion_tokens ?? 0;
     dur += r.duration_ms ?? 0;
     if ((r.status ?? 200) >= 400) errors++;
-    // 金额：有数字就累加，没有且还没结清就算「待定」
+    // 金额：有数字就累加；成功但还没结清的算「待定」（失败请求不算，它没消耗）
     if (r.cost_usd != null) cost += Number(r.cost_usd);
-    else if (!r.settled_at) costPending++;
+    else if (!r.settled_at && (r.status ?? 200) < 400) costPending++;
     const m = byModel.get(model) ?? { calls: 0, total_tokens: 0 };
     m.calls++; m.total_tokens += tokens; byModel.set(model, m);
     const day = dayKey(r.created_at ?? "");
@@ -188,8 +188,9 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
       duration_ms: r.duration_ms,
       cost_usd: r.cost_usd == null ? null : Number(r.cost_usd),
       cost_kind: r.cost_kind ?? null,
-      // 没有金额又没结清：金额还在等上游计费，面板显示「待定」而不是 $0
-      cost_pending: r.cost_usd == null && !r.settled_at,
+      // 「待定」只用于成功但金额还没结清的调用（上游计费延迟）。
+      // 失败请求（>= 400）不产生消耗，直接按无金额处理，不显示待定。
+      cost_pending: r.cost_usd == null && !r.settled_at && (r.status ?? 200) < 400,
     })),
   };
 }
@@ -295,7 +296,8 @@ export async function loadCallsPage(opts: CallsQuery = {}): Promise<CallsPage> {
         client_ip: (row.client_ip as string | null) ?? null,
         cost_usd: cost,
         cost_kind: (row.cost_kind as string | null) ?? null,
-        cost_pending: cost == null && !row.settled_at,
+        // 失败请求不算待定：没产生消耗，显示「—」
+        cost_pending: cost == null && !row.settled_at && Number(row.status) < 400,
       } satisfies CallRow;
     }),
     total,
