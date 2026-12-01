@@ -59,12 +59,15 @@ export default async function Home() {
 
       <h2 style={{ fontSize: 17, marginTop: 32 }}>调用方式</h2>
       <pre style={boxStyle}>
-{`# 密钥写在 header
-curl ${RELAY_TARGET}/v1/chat/completions \\
-  -H "Authorization: Bearer sk-oly-你的密钥" \\
+{`curl ${RELAY_TARGET}/v1/chat/completions \\
+  -H "X-Relay-Key: sk-oly-你的密钥" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"...","messages":[...]}'`}
       </pre>
+      <p style={{ color: "#57606a", fontSize: 13, marginTop: 10, marginBottom: 0 }}>
+        只用 <code>X-Relay-Key</code> 带自己的密钥。<b>不要带 Authorization</b>——
+        上游 AIHubMix 的密钥由本站服务端统一配置，调用方带来的 Authorization 一律丢弃。
+      </p>
 
       <h2 style={{ fontSize: 17, marginTop: 32 }}>自检</h2>
       {/* 首页只保留「测试连通性」+ 跳控制台；超链接塞进服务端组件里，

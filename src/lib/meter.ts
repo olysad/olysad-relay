@@ -20,6 +20,14 @@ import { priceCost, round6 } from "./pricing";
  * 单条金额的优先级：
  *   price —— 配了单价：按 token 直接算，最准，并发也不串
  *   delta —— 没单价：从 budget 里均摊（上游有延迟的会被下一条先领走，属于估算）
+ *
+ * **触发时机（2026-12 改）**：以前每次调用结束都会顺带查一次上游账单，
+ * 现在只有管理员打开账单（/api/billing）时才查。原因有两个：
+ *   1. 上游密钥从「调用方带」改成了「只有站点后台配的那把」，而配没配是调用方管不着的
+ *      ——没配的用户每次调用都会白白失败一次网络请求；
+ *   2. 调用结束后立刻查本来也查不到这一笔（上游计费有延迟），等于白跑。
+ * 单价模式完全不需要上游（本地单价 × 自己的 token），所以调用后照样能精确结算，
+ * 只有「没配单价的模型」要等管理员下次看账单时才按差值补上。
  */
 
 const SNAP_TABLE = "relay_usage_snapshot";
@@ -87,9 +95,16 @@ export async function settleFailed(): Promise<number> {
 }
 
 /**
- * 结算一次。参数 knownUsedUsd 用来复用调用方刚查到的上游数字（省一次请求）。
+ * 结算一次。
+ *
+ * @param knownUsedUsd 复用调用方刚查到的上游数字（省一次请求）；undefined = 不查上游
+ * @param includeDelta 是否允许走「差值估算」。默认 true（管理员刷新账单时）。
+ *                     调用结束后的那次结算传 false，只结按单价的，不碰上游。
  */
-export async function settleOnce(knownUsedUsd?: number | null): Promise<SettleResult> {
+export async function settleOnce(
+  knownUsedUsd?: number | null,
+  opts: { includeDelta?: boolean } = {},
+): Promise<SettleResult> {
   const empty: SettleResult = { budget: 0, settled: 0, settledUsd: 0 };
   if (!statsEnabled()) return empty;
 
@@ -103,7 +118,14 @@ export async function settleOnce(knownUsedUsd?: number | null): Promise<SettleRe
     const { pricedSettled, pricedUsd, unpricedIds } = await settlePriced(pending);
 
     // 第二步：没单价的才需要「上游累计花费 − 已登记」的余额，上游查不到就到此为止。
-    const used = unpricedIds.length || knownUsedUsd !== undefined ? await fetchUsed(knownUsedUsd) : null;
+    // includeDelta = false（调用结束后那次）直接跳过：不查上游、不动快照，
+    // 没单价的那些留给管理员下次打开账单时结算。
+    const wantDelta = opts.includeDelta !== false;
+    const used = !wantDelta
+      ? null
+      : unpricedIds.length || knownUsedUsd !== undefined
+        ? await fetchUsed(knownUsedUsd)
+        : null;
     if (used === null) {
       return { budget: 0, settled: pricedSettled, settledUsd: pricedUsd };
     }
@@ -267,10 +289,12 @@ async function loadPending(): Promise<PendingRow[]> {
   }));
 }
 
-/** 调用结束后的入口：查快照并结算，全程不抛异常 */
+/**
+ * 调用结束后的入口：只按单价结算，全程不抛异常、不发起任何上游请求。
+ *
+ * 为什么不带差值：见文件头「触发时机」。没配单价的调用会一直是「待定」，
+ * 等管理员打开 /api/billing（或记录页看到后手动刷新账单）时再按差值补上。
+ */
 export async function settleAfterCall(): Promise<void> {
-  const r = await settleOnce();
-  if (r.budget > 0 && r.settledUsd < r.budget) {
-    console.warn(`[meter] 本次结 ${r.settledUsd} / 可用 ${r.budget}，剩下的等下次（上游计费延迟）`);
-  }
+  await settleOnce(undefined, { includeDelta: false });
 }

@@ -32,19 +32,91 @@ function atText(item) {
 function renderStatus() {
   const s = (last && last.settings) || {};
   const uk = s.upstream_key || {};
-  const bh = s.billing_header || {};
-  const ci = s.charge_initial || {};
 
   $('cur-key').innerHTML = stateHtml(uk, '上游用量、账单金额都查不到');
   $('cur-key-at').textContent = atText(uk);
+}
 
-  $('cur-hdr').innerHTML = stateHtml(bh, '不发送额外请求头');
-  $('cur-hdr-at').textContent = atText(bh);
+/* ================= 请求头 ================= */
+/*
+ * 2026-12 改：以前是「一条计费请求头」，只加在查账单的请求上。
+ * 现在是一组，**加进所有发往上游的请求**，不按路径区分。
+ *
+ * 交互约定（跟「上游密钥」那种「填了就覆盖」不一样，这里要能管理多条）：
+ *   - 已保存的行只回显掩码，value 框留空；
+ *   - 某行 value 留空 = 这条不算数（等于删除），但**没动过的旧行**要能原样保留；
+ *   - 所以判断规则是：value 框有内容 = 改写成新值；名字跟某条已存的一样且 value 空 = 保持原值不动。
+ *     为了让「保持原样」能和「删掉这行」区分开，已保存的行会在行尾标一个「已保存」小字，
+ *     删行用右侧的「删除」，不是清空输入框。
+ */
 
-  // 初始充值额：没设置时留空，占位符给提示；记下已保存值，用来判断有没有改动
-  const ciVal = ci.value === null || ci.value === undefined ? '' : String(ci.value);
-  $('f-initial').value = ciVal;
-  $('f-initial').dataset.saved = ciVal;
+/** 当前展示的行：[{ id, name, preview, value, saved }]；saved=true 表示值还没被改过 */
+let hdrRows = [];
+let hdrSeq = 0;
+
+/** 把已保存的请求头渲染成行 */
+function renderHeaders() {
+  const list = $('hdr-list');
+  if (!list) return;
+  if (!hdrRows.length) {
+    list.innerHTML = '<p class="dim">还没有配置请求头</p>';
+  } else {
+    list.innerHTML = hdrRows.map(r =>
+      '<div class="hdr-row" data-row="' + r.id + '">' +
+        '<input class="hdr-name" data-f="name" placeholder="头名，如 X-Api-Key" value="' + esc(r.name) + '" spellcheck="false" autocomplete="off">' +
+        '<input class="hdr-val" data-f="value" type="text" placeholder="' + (r.saved ? esc(r.preview || '') : '头的值') + '" value="' + esc(r.value) + '" spellcheck="false" autocomplete="off">' +
+        (r.saved ? '<span class="hdr-tag">已保存</span>' : '') +
+        '<button class="del hdr-del" data-act="del" type="button">删除</button>' +
+      '</div>'
+    ).join('');
+  }
+  // 计数 + 输入绑定
+  const savedCount = hdrRows.filter(r => r.saved && !r.value.trim()).length;
+  if ($('hdr-count')) $('hdr-count').textContent = hdrRows.length ? hdrRows.length + ' 条' : '';
+
+  document.querySelectorAll('#hdr-list .hdr-row').forEach(rowEl => {
+    const id = Number(rowEl.dataset.row);
+    const row = hdrRows.find(r => r.id === id);
+    if (!row) return;
+    rowEl.querySelectorAll('input').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const f = inp.dataset.f;
+        if (f === 'name' || f === 'value') row[f] = inp.value;
+      });
+    });
+    const del = rowEl.querySelector('.hdr-del');
+    if (del) del.addEventListener('click', () => {
+      hdrRows = hdrRows.filter(r => r.id !== id);
+      renderHeaders();
+    });
+  });
+  return savedCount;
+}
+
+/** 用后端返回的头列表重建行（保存成功后 / 首次加载） */
+function loadHeadersFromServer(list) {
+  hdrRows = (Array.isArray(list) ? list : []).map(h => ({
+    id: ++hdrSeq, name: h.name || '', preview: h.preview || '', value: '', saved: true,
+  }));
+  renderHeaders();
+}
+
+/** 从表单收集要提交的整份列表；保留原值的行用它的名字（值是掩码，不回传） */
+function collectHeaders() {
+  const out = [];
+  for (const r of hdrRows) {
+    const name = String(r.name || '').trim();
+    const value = String(r.value || '').trim();
+    if (!name && !value) continue;                       // 整行空：跳过
+    if (!name) return { error: '有一行的头名是空的' };
+    if (!value) {
+      // 值没填：这条要么保持原值（已保存过），要么是新增行没填完
+      if (!r.saved) return { error: '请求头「' + name + '」还没填值' };
+      continue;                                          // 已保存且没改：不提交，后端保持原样
+    }
+    out.push({ name, value });
+  }
+  return { list: out };
 }
 
 /** 顶部提示条：type = ok | err | info */
@@ -73,13 +145,60 @@ async function loadSettings() {
     }
     last = await res.json();
     renderStatus();
+    // 请求头是列表，单独渲染（跟「上游密钥」那种单值状态块不一样）
+    loadHeadersFromServer(last.headers);
     $('status').textContent = '';
   } catch {
     $('status').textContent = '网络错误，稍后刷新页面重试';
   }
 }
 
-const btns = ['save-key', 'save-hdr', 'save-initial', 'clear-key', 'clear-hdr'];
+/**
+ * 保存请求头：整份覆盖。
+ * 收集失败（有空名 / 新增行没填值）时直接提示，不发请求。
+ */
+async function saveHeaders() {
+  const r = collectHeaders();
+  if (r.error) { tip(r.error, 'err'); return; }
+  if (!r.list.length && !confirm('现在一条请求头都没有，保存会把上游请求头全部清空。确定？')) return;
+
+  tip('保存中…', 'info');
+  setBusy(true);
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ headers: r.list }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    loadHeadersFromServer(last.headers);
+    tip(r.list.length
+      ? '请求头已保存（' + r.list.length + ' 条），对所有上游请求生效。'
+      : '请求头已全部清空。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    setBusy(false);
+  }
+}
+
+/** 全部清除：二次确认后走 saveHeaders 的同一条路 */
+async function clearAllHeaders() {
+  if (!hdrRows.length) { tip('本来就没有配置请求头。', 'info'); return; }
+  if (!confirm('清除全部 ' + hdrRows.length + ' 条上游请求头？\n\n清除后立即不再发送，需要重新填写。')) return;
+  hdrRows = [];
+  renderHeaders();
+  await saveHeaders();
+}
+
+const btns = ['save-key', 'save-hdr', 'clear-key', 'clear-hdr', 'hdr-add'];
 function setBusy(b) { btns.forEach(id => { $(id).disabled = b; }); }
 
 /** 保存：只把「填了新内容」的字段带上；没填的不发，避免误清空 */
@@ -87,10 +206,6 @@ async function save() {
   const payload = {};
   const apiKey = $('f-key').value.trim();
   if (apiKey) payload.aihubmix_api_key = apiKey;
-  const hdr = $('f-hdr').value.trim();
-  if (hdr) payload.billing_header = hdr;
-  const init = $('f-initial').value.trim();
-  if (init !== ($('f-initial').dataset.saved || '')) payload.charge_initial = init;
 
   if (!Object.keys(payload).length) {
     tip('还没填新内容，没有要保存的改动。', 'info');
@@ -121,7 +236,6 @@ async function save() {
     last = await res.json();
     renderStatus();
     $('f-key').value = '';
-    $('f-hdr').value = '';
     tip(payload.aihubmix_api_key ? '上游密钥已保存并生效。' : '设置已保存。', 'ok');
   } catch {
     tip('网络错误，稍后再试', 'err');
@@ -159,6 +273,101 @@ async function clearField(field, label) {
   }
 }
 
+
+/* ================= AIHubMix 账单 ================= */
+/*
+ * 2026-12 从 /dashboard 整体搬过来。接口 /api/billing 现在也只剩管理员能调，
+ * 所以这里不用再判角色，页面能渲染出这块就说明是管理员。
+ */
+
+/** 金额显示：两位小数到四位之间 */
+const usd = (n) => n === null || n === undefined ? '—'
+  : '$' + Number(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
+/** 限额显示：两位小数；null / 空 = 不限 */
+const LIM_INF = '不限';
+const usdLim = (n) => n === null || n === undefined || n === '' ? LIM_INF
+  : '$' + Number(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function renderBilling(b) {
+  $('used').textContent = usd(b.used_usd);
+  $('charged').textContent = usd(b.charged_usd);
+  $('remain').textContent = usd(b.remaining_usd);
+
+  const left = b.remaining_usd;
+  $('remain').className = 'val' + (left !== null && left < 0 ? ' neg' : '');
+
+  const notes = [];
+  if (b.usage_source !== 'upstream') notes.push('查不到上游用量：' + (b.usage_error || '未知原因'));
+  if (b.fallback_initial) notes.push('还没有任何充值记录，充值额按 $0 算——先「记一笔」把真实充值登进来');
+  $('billnote').textContent = notes.join('；');
+  $('billnote').style.display = notes.length ? 'block' : 'none';
+
+  $('ledger').innerHTML = b.ledger.length
+    ? '<table><tr><th>时间</th><th>调整</th><th>说明</th><th></th></tr>' +
+      b.ledger.slice().reverse().map(r =>
+        '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="' +
+        (r.amount < 0 ? 'bad' : 'ok') + '">' + (r.amount > 0 ? '+' : '') + usd(r.amount) +
+        '</td><td>' + esc(r.note || '-') + '</td><td><button class="del" data-id="' + r.id + '">撤回</button></td></tr>'
+      ).join('') + '</table>'
+    : '<p class="dim">还没有充值 / 调整记录</p>';
+
+  document.querySelectorAll('#ledger .del').forEach(btn =>
+    btn.addEventListener('click', async () => {
+      if (!confirm('撤回这条调整记录？')) return;
+      const res = await fetch('/api/billing?id=' + encodeURIComponent(btn.dataset.id), { method: 'DELETE' });
+      if (res.ok) renderBilling(await res.json());
+      else $('billnote').textContent = '撤回失败';
+    }));
+}
+
+/** 拉账单。recheck=true 时告诉服务端「现在就问上游」，不用缓存 */
+async function loadBilling(recheck) {
+  const res = await fetch('/api/billing' + (recheck ? '?recheck=1' : ''), { cache: 'no-store' });
+  if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    $('billnote').textContent = '账单加载失败：' + (e.error || res.status);
+    $('billnote').style.display = 'block';
+    return;
+  }
+  renderBilling(await res.json());
+}
+
+/** 「刷新」：强制重查上游，顺带把待定金额结掉 */
+async function refreshBilling() {
+  const btn = $('bill-refresh');
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '刷新中…';
+  try {
+    await loadBilling(true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+/** 记一笔 / 直接调成 */
+async function adjustBilling(payload) {
+  $('billnote').textContent = '保存中…';
+  $('billnote').style.display = 'block';
+  try {
+    const res = await fetch('/api/billing', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      $('billnote').textContent = '保存失败：' + (e.error || res.status);
+      return;
+    }
+    renderBilling(await res.json());
+  } catch {
+    $('billnote').textContent = '网络错误，稍后再试';
+  }
+}
 
 /* ================= 用户管理 ================= */
 
@@ -208,6 +417,50 @@ function fillRandom(inputId, noteEl) {
   tip('已生成随机密码并填入输入框。确认后再点「保存」才会生效。', 'info');
 }
 
+/** 这人有没有真的超限：以服务端 over_limit 为准，没给就按「已用 >= 限额」自己算（跟后端同一口径） */
+function isOver(u) {
+  if (typeof u.over_limit === 'boolean') return u.over_limit;
+  const lim = u.credit_limit_usd;
+  return lim !== null && lim !== undefined && Number(u.spent_usd) >= Number(lim);
+}
+
+/** 表格里的「已用 / 限额」：限额为 null 显示「不限」，超限标红 */
+function limCell(u) {
+  const over = isOver(u);
+  const lim = u.credit_limit_usd;
+  const unlimited = lim === null || lim === undefined;
+  return '<span class="sp">' + usd(u.spent_usd) + '</span>' +
+    '<span class="dim"> / </span>' +
+    '<span class="lim' + (unlimited ? ' none' : '') + (over ? ' over' : '') + '">' +
+    usdLim(lim) + '</span>' +
+    (over ? '<span class="over"> 超限</span>' : '');
+}
+
+/** 「限额」按钮：超限时换个颜色，管理员扫一眼就能发现 */
+function limBtn(u) {
+  return '<button class="link' + (isOver(u) ? ' overlim' : '') + '" data-act="limit" data-id="' + u.id + '">限额</button>';
+}
+
+/**
+ * 用户管理顶部的「已分配 / 剩余余额」汇总。
+ *
+ * 为什么放在这里：给谁设限额之前，管理员得先知道总共还剩多少钱能分
+ * （后端 PATCH 会用这个数字硬拦，这里只是提前让人看见，省得点保存才报错）。
+ * 余额查不到时显示「未知」并说明原因——那是上游接口没回应，不是数据错。
+ */
+function renderQuotaSummary(q) {
+  const box = $('quota-summary');
+  if (!box || !q) return;
+  const alloc = usdLim(q.allocated_usd || 0);
+  const remain = q.remaining_usd === null || q.remaining_usd === undefined ? null : q.remaining_usd;
+  const over = remain !== null && (q.allocated_usd || 0) > remain;
+  box.innerHTML =
+    '<span>已分配限额 <b>' + alloc + '</b></span>' +
+    '<span>剩余估算余额 <b class="' + (over ? 'over' : '') + '">' + (remain === null ? '未知' : usdLim(remain)) + '</b></span>' +
+    (over ? '<span class="over">已分配超过余额，请调低某些人的限额或先充值</span>' : '') +
+    (remain === null && q.error ? '<span class="dim">（' + esc(q.error) + '）</span>' : '');
+}
+
 function renderUsers() {
   const box = $('users');
   if (!box) return;
@@ -226,7 +479,9 @@ function renderUsers() {
       '<td>' + badge + '</td>' +
       '<td class="dim">' + new Date(u.created_at).toLocaleString('zh-CN') + '</td>' +
       '<td>' + (u.key_count ?? 0) + '</td>' +
+      '<td class="ulim">' + limCell(u) + '</td>' +
       '<td class="uacts">' +
+        limBtn(u) +
         '<button class="link" data-act="reset" data-id="' + u.id + '">重置密码</button>' +
         roleBtn +
         '<button class="del" data-act="delete" data-id="' + u.id + '">删除</button>' +
@@ -235,7 +490,7 @@ function renderUsers() {
   }).join('');
 
   box.innerHTML =
-    '<table class="wide-only"><tr><th>用户名</th><th>角色</th><th>创建时间</th><th>密钥数</th><th></th></tr>' + rows + '</table>' +
+    '<table class="wide-only"><tr><th>用户名</th><th>角色</th><th>创建时间</th><th>密钥数</th><th>已用 / 限额</th><th></th></tr>' + rows + '</table>' +
     // 窄屏：一行一个账号，操作按钮换到第二行
     '<div class="recent-list">' + users.map(u => {
       const isMe = ME && u.username === ME;
@@ -245,8 +500,10 @@ function renderUsers() {
       return '<div class="rrow"><div class="umain">' +
         '<div class="uname">' + esc(u.username) + (isMe ? '<span class="me-tag">（你）</span>' : '') +
           (u.role === 'admin' ? '<span class="rolepill admin">管理员</span>' : '') + '</div>' +
-        '<div class="umeta">密钥 ' + (u.key_count ?? 0) + ' 把 · ' + new Date(u.created_at).toLocaleDateString('zh-CN') + '</div>' +
+        '<div class="umeta">密钥 ' + (u.key_count ?? 0) + ' 把 · ' + new Date(u.created_at).toLocaleDateString('zh-CN') +
+          ' · 已用 <span class="ulim">' + limCell(u) + '</span></div>' +
         '<div class="uacts">' +
+          limBtn(u) +
           '<button class="link" data-act="reset" data-id="' + u.id + '">重置密码</button>' + roleBtn +
           '<button class="del" data-act="delete" data-id="' + u.id + '">删除</button>' +
         '</div></div></div>';
@@ -259,6 +516,7 @@ function renderUsers() {
       const act = btn.dataset.act;
       if (act === 'reset') openPwModal(u);
       else if (act === 'delete') removeUser(u);
+      else if (act === 'limit') openLimitModal(u);
       else if (act === 'promote' || act === 'demote') changeRole(u, act === 'promote' ? 'admin' : 'user');
     });
   });
@@ -279,6 +537,7 @@ async function loadUsers() {
     const d = await res.json();
     users = Array.isArray(d.users) ? d.users : [];
     renderUsers();
+    renderQuotaSummary(d.quota);
   } catch (e) {
     box.innerHTML = '<p class="dim">网络错误，稍后刷新页面重试</p>';
   }
@@ -426,19 +685,140 @@ async function savePw() {
   }
 }
 
+/* ---- 限额弹窗 ---- */
+/*
+ * 给某个账号设「累计花费上限」（美元）。跟重置密码弹窗同一套路：
+ *   - 已用金额只读展示，是统计出来的，不是可填字段；
+ *   - 只有限额能改：填正数 = 设成上限，留空 = 取消限额；
+ *   - 走的接口是 PATCH /api/admin/users/<id>，body 里只有 { limit_usd }。
+ * 点遮罩 / Esc 关闭跟 pw-modal 共用底下那组原生监听。
+ */
+
+/** 当前正在改谁 */
+let limTarget = null;
+
+function openLimitModal(u) {
+  limTarget = u;
+  const lim = u.credit_limit_usd;
+  $('limit-who').textContent = u.username;
+  $('limit-spent').textContent = usd(u.spent_usd) + (isOver(u) ? '（已超限）' : '');
+  $('limit-cur').textContent = usdLim(lim);
+  // 预填当前限额，方便在它基础上微调；不限就留空
+  $('limit-input').value = (lim === null || lim === undefined) ? '' : String(lim);
+  $('limit-err').textContent = '';
+  $('limit-modal').style.display = 'flex';
+  setTimeout(() => $('limit-input').focus(), 30);
+}
+
+function closeLimitModal() {
+  limTarget = null;
+  $('limit-modal').style.display = 'none';
+  $('limit-input').value = '';
+  $('limit-err').textContent = '';
+}
+
+/**
+ * 保存限额。输入框留空（或只填空格）= 取消限额，
+ * 因为「把限额清掉」影响不小，走 confirm 二次确认。
+ */
+async function saveLimit() {
+  if (!limTarget) return;
+  const raw = String($('limit-input').value || '').trim();
+  const who = limTarget.username;
+  let limit_usd = null;
+  if (raw !== '') {
+    const v = Number(raw);
+    // 跟后端 parseLimit 同一口径：非有限数、负数都不收；0 是合法的（等于一开始就停）
+    if (!Number.isFinite(v) || v < 0) {
+      $('limit-err').textContent = '限额要填一个大于等于 0 的数字，或者留空表示不限';
+      $('limit-input').focus();
+      return;
+    }
+    limit_usd = Math.round(v * 100) / 100;
+  }
+  if (limit_usd === null &&
+      !confirm('取消「' + who + '」的限额？\n\n取消后他不再受累计花费限制，花多少都不会被暂停。')) {
+    return;
+  }
+
+  $('limit-save').disabled = true;
+  $('limit-err').textContent = '';
+  try {
+    const res = await fetch('/api/admin/users/' + encodeURIComponent(limTarget.id), {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ limit_usd }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (res.status === 403) { $('limit-err').textContent = '没有权限：需要管理员账号'; return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      $('limit-err').textContent = '保存失败：' + (e.error || res.status);
+      return;
+    }
+    const saved = await res.json().catch(() => ({}));
+    closeLimitModal();
+    await loadUsers();
+    if (saved.allocation_warning) {
+      // 后端没拿到余额，放行了但提醒一句：这个限额没做总额校核，管理员自己心里有数
+      tip('已把「' + who + '」的限额设为 ' + usdLim(limit_usd) + '。' + saved.allocation_warning, 'err');
+    } else {
+      tip(limit_usd === null
+        ? '已取消「' + who + '」的限额，现在不限花费。'
+        : '已把「' + who + '」的限额设为 ' + usdLim(limit_usd) + '（统计名下所有密钥的累计总花费，超了暂停服务）。',
+        'ok');
+    }
+  } catch (e) {
+    $('limit-err').textContent = '网络错误，稍后再试';
+  } finally {
+    $('limit-save').disabled = false;
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   loadSettings();
 
-  $('save-key').addEventListener('click', save);
-  $('save-hdr').addEventListener('click', save);
-  $('save-initial').addEventListener('click', save);
-  $('clear-key').addEventListener('click', () => clearField('aihubmix_api_key', '上游密钥'));
-  $('clear-hdr').addEventListener('click', () => clearField('billing_header', '计费请求头'));
+  /* ---- AIHubMix 账单 ---- */
+  loadBilling(false);
+  $('bill-refresh').addEventListener('click', refreshBilling);
+  $('chg-add').addEventListener('click', () => {
+    const v = Number($('chg-input').value);
+    if (!Number.isFinite(v) || v === 0) { alert('请输入一个非 0 的数字'); return; }
+    adjustBilling({ amount: v, note: v > 0 ? '充值' : '扣减' });
+    $('chg-input').value = '';
+  });
+  $('chg-set').addEventListener('click', () => {
+    const v = Number($('chg-input').value);
+    if (!Number.isFinite(v) || v < 0) { alert('请输入一个非负数字'); return; }
+    if (!confirm('把充值额直接调整成 ' + usd(v) + '？')) return;
+    adjustBilling({ set: v, note: '直接调整' });
+    $('chg-input').value = '';
+  });
 
-  // 两个秘密输入框：回车直接保存
-  ['f-key', 'f-hdr'].forEach(id => $(id).addEventListener('keydown', (e) => {
+  $('save-key').addEventListener('click', save);
+  $('clear-key').addEventListener('click', () => clearField('aihubmix_api_key', '上游密钥'));
+
+  /* ---- 请求头 ---- */
+  $('hdr-add').addEventListener('click', () => {
+    if (hdrRows.length >= 20) { tip('最多 20 条', 'err'); return; }
+    hdrRows.push({ id: ++hdrSeq, name: '', preview: '', value: '', saved: false });
+    renderHeaders();
+    // 焦点落到新加那行的头名框
+    const rows = document.querySelectorAll('#hdr-list .hdr-row');
+    const lastRow = rows[rows.length - 1];
+    if (lastRow) lastRow.querySelector('.hdr-name').focus();
+  });
+  $('save-hdr').addEventListener('click', saveHeaders);
+  $('clear-hdr').addEventListener('click', clearAllHeaders);
+  // 请求头列表里回车 = 保存（省得去点按钮）
+  $('hdr-list').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveHeaders(); }
+  });
+
+  // 上游密钥输入框：回车直接保存
+  $('f-key').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); save(); }
-  }));
+  });
 
   /* ---- 用户管理 ---- */
   // 随机生成：只填输入框，不发请求（见 fillRandom 注释）
@@ -461,10 +841,23 @@ document.addEventListener('DOMContentLoaded', () => {
   // 点遮罩空白处 / Esc 关闭（原生监听，不依赖合成事件）
   document.addEventListener('click', (e) => {
     const t = e.target;
-    if (t && t.dataset && t.dataset.close === '1' && t.id === 'pw-modal') closePwModal();
+    if (t && t.dataset && t.dataset.close === '1') {
+      if (t.id === 'pw-modal') closePwModal();
+      else if (t.id === 'limit-modal') closeLimitModal();
+    }
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && $('pw-modal').style.display !== 'none') closePwModal();
+    if (e.key !== 'Escape') return;
+    if ($('pw-modal').style.display !== 'none') closePwModal();
+    else if ($('limit-modal').style.display !== 'none') closeLimitModal();
+  });
+
+  // 限额弹窗
+  $('limit-save').addEventListener('click', saveLimit);
+  $('limit-cancel').addEventListener('click', closeLimitModal);
+  // 回车 = 保存（留空的二次确认会拦住误触）
+  $('limit-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveLimit(); }
   });
 
   loadUsers();

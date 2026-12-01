@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 /**
  * 只改上游密钥的老入口，保留给「只填一把 key」的场景：
  *   POST { aihubmix_api_key } → { settings }
- * 完整设置（额外头、初始充值额）走 /api/admin/settings。
+ * 完整设置（额外头等）走 /api/admin/settings。
  * 两个入口写的是同一行数据，行为一致。
  */
 export async function POST(req: NextRequest) {

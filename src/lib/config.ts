@@ -31,15 +31,6 @@ export const SUPABASE_SERVICE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? ""
  */
 export const BILLING_TARGET = (process.env.BILLING_TARGET ?? "").trim();
 
-/**
- * 上游 billing 接口的额外头。正式值存在数据库（relay_settings.billing_header），
- * 这里只是没进库之前的兜底，历史部署用环境变量配过。
- */
-export const AIHUBMIX_BILLING_HDR = (process.env.AIHUBMIX_BILLING_HEADER ?? "").trim();
-
-/** 还没记账时的初始充值额（美元）。库里有配置就优先用库里的，见 settings.ts */
-export const CHARGE_INITIAL = Number(process.env.AIHUBMIX_CHARGE_INITIAL ?? "20") || 0;
-
 export function relayTarget(): string {
   return RELAY_TARGET.replace(/\/+$/, "");
 }

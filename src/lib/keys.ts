@@ -16,6 +16,23 @@ export const KEY_LIMIT = 5;
 
 const PREFIX = "sk-oly-";
 
+/**
+ * 调用方带 relay 密钥的**唯一**请求头。
+ *
+ * 以前有三条路（Authorization: Bearer / x-relay-token / URL 首段），
+ * 结果 Authorization 被当成两用的：既猜是不是 relay 密钥，又是上游密钥，
+ * 写入方式一错就报「no key provided」，很像密钥坏了。
+ * 现在分工写死：
+ *   - relay 自己的密钥 → 只认这个头；
+ *   - 上游 AIHubMix 的密钥 → **由服务端从数据库读**，调用方不需要、也不应该带
+ *     Authorization（带了也不会转发出去，见 [...path]/route.ts）。
+ *
+ * 名字按 HTTP 头惯例写成这个大小写。头名本身是大小写无关的（HTTP 规范如此，
+ * 运行时也会统一归一化），所以调用方写 x-relay-key / X-RELAY-KEY 都能用——
+ * 但只有这一个头，没有第二条路，见下面 readRelayKey 的说明。
+ */
+export const RELAY_KEY_HEADER = "X-Relay-Key";
+
 export interface ApiKey {
   id: number;
   name: string | null;
@@ -78,9 +95,62 @@ export function generateToken(): string {
   return PREFIX + out;
 }
 
+/** 只要 get 就够；NextRequest.headers / Headers 都满足 */
+type HeaderSource = { get(name: string): string | null };
+
+/**
+ * 读 relay 密钥头（`X-Relay-Key`）。
+ *
+ * ## 关于「头名严格大小写」这件事（2026-12 的结论）
+ *
+ * 需求最初是「只有 `X-Relay-Key` 这个写法算数，小写 / 全大写都不认」。
+ * 实测**在 Next.js 的 Route Handler 里做不到**，原因在运行时不在本代码：
+ *   - `Request.headers` 是标准 `Headers`，它把所有头名归一化成小写，
+ *     并把同名头用 ", " 合并成一个值（实测 `X-Relay-Key: a` + `x-relay-key: b`
+ *     → `[['x-relay-key', 'a, b']]`）；
+ *   - 原始头名只留在 undici 内部的 `HeadersList` 里（它的 inspect 输出还看得见
+ *     `'X-Relay-Key'`），但那是 `#private` 字段，没有公开访问器，
+ *     Next 也没把原始头透出来。想拿到它只能读私有字段，升级一次就可能静默失效。
+ *
+ * 所以改成「**只有一种写法、不会歧义**」，同样解决了原来真正的问题——
+ * 以前 Authorization 身兼两职（既当 relay 令牌又当上游密钥），拼错就报
+ * `no key provided`，看不出是哪个头的错。现在：
+ *   - relay 密钥只从这个头取，**完全不看 Authorization**（那个头整个禁用，见路由）；
+ *   - 头名写什么大小写都认（HTTP 规范本来就如此），但**没有任何第二条路径**，
+ *     把密钥放错头 / 拼错名字就是 401，一眼能看出是头的问题。
+ */
+export function readRelayKey(req: HeaderSource): string | null {
+  const raw = req.get(RELAY_KEY_HEADER);
+  if (!raw) return null;
+  // 理论上只会有一个值；万一真被合并了，取第一段（多值不是我们的用法）
+  const first = raw.split(",")[0]!.trim();
+  return first || null;
+}
+
 /** 看起来像不像我们发的 key。转发路由先用它快速排除，省一次查库 */
 export function looksLikeKey(token: string): boolean {
   return /^sk-oly-[a-z0-9]{32}$/.test(token.trim());
+}
+
+/**
+ * 某个账号名下的密钥 id 列表。
+ *
+ * 归这个文件管是因为「relay_keys 表怎么查」只有这里知道。
+ * 用量可见范围（usage.ts）和额度统计（quota.ts）都要按「这个人的所有密钥」筛，
+ * 以前各自写了一遍 SQL——两边一改就容易只改一处，这种重复正是耦合。
+ *
+ * 一把都没有返回空数组，调用方必须当「什么都看不到 / 花了 0」处理：
+ * 直接拿去 `.in("key_id", [])` 在部分 PostgREST 版本上会变成不过滤。
+ */
+export async function keyIdsOfUser(userId: number): Promise<number[]> {
+  const { data, error } = await adminClient()
+    .from("relay_keys")
+    .select("id")
+    .eq("user_id", userId);
+  if (error) throw new Error(error.message);
+  return (data ?? [])
+    .map((r) => Number(r.id))
+    .filter((n) => Number.isFinite(n));
 }
 
 /** 我的密钥列表，新的在前。永远不带明文 */
@@ -220,6 +290,7 @@ export async function findKeyByToken(token: string): Promise<KeyRowOwned | null>
 /**
  * 转发路由用：验证一个 token。
  * 只有 active 才放行；disabled 跟不存在一样（都回 401），不给探测者区分。
+ * 传进来的 token 来源由调用方决定——转发路由只从 X-Relay-Key 取值。
  */
 export async function authenticateRelayToken(
   token: string,

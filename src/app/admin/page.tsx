@@ -10,6 +10,12 @@
  *    这里对「清除」单独做了二次确认，避免误触）。
  *  - 保存成功后直接用 POST 返回的 settings 刷新页面状态，不额外重查。
  *
+ * AIHubMix 账单（第一块，2026-12 从 /dashboard 搬过来）：
+ *  - 已用 / 充值额 / 估算余额三张卡 + 「记一笔 / 直接调成」+ 充值流水。
+ *  - 这块只对管理员存在：普通用户的 /dashboard 已经不再请求账单。
+ *  - 打开或点「刷新」会真的去问一次上游，顺带把「待定」金额按差值结掉
+ *    （没配单价的调用只有这一步能结算，见 meter.ts 文件头）。
+ *
  * 用户管理（后半页）：
  *  - 密码不可逆，所有接口都不返回明文，管理员也无从查看，忘记密码只能「重置成新密码」。
  *  - 「随机生成」是纯前端分支：只把生成的密码填进输入框，不发任何请求；
@@ -82,9 +88,31 @@ function AdminView({ username }: { username: string }) {
 
         <p id="tip" className="tip info" style={{ display: "none" }}></p>
 
+        <section className="bill">
+          <div className="billhead">
+            <h2>AIHubMix 账单</h2>
+            <button id="bill-refresh" className="ghost" type="button">刷新</button>
+          </div>
+          <div className="cards">
+            <div className="card"><div className="lbl">已用</div><div className="val" id="used">-</div></div>
+            <div className="card"><div className="lbl">充值额</div><div className="val" id="charged">-</div></div>
+            <div className="card"><div className="lbl">估算余额</div><div className="val" id="remain">-</div></div>
+          </div>
+          <p id="billnote" className="note" style={{ display: "none" }}></p>
+
+          <div className="adjust">
+            <input id="chg-input" type="number" step="0.01" placeholder="金额（美元）" />
+            <button id="chg-add" className="primary" type="button">记一笔</button>
+            <button id="chg-set" className="ghost" type="button">直接调成</button>
+          </div>
+          <p className="hint">记一笔：正数=充值、负数=扣减；每条变动都留记录，可以撤回。</p>
+
+          <div id="ledger"><p className="dim">加载中…</p></div>
+        </section>
+
         <section>
           <div className="billhead">
-            <h2>上游 AIHubMix 密钥</h2>
+            <h2>上游密钥</h2>
           </div>
 
           <div className="staterow">
@@ -117,53 +145,26 @@ function AdminView({ username }: { username: string }) {
 
         <section>
           <div className="billhead">
-            <h2>计费请求头</h2>
+            <h2>请求头</h2>
+            <span id="hdr-count" className="hdr-count"></span>
           </div>
-          <div className="staterow">
-            <span className="slbl">当前状态</span>
-            <span id="cur-hdr">
-              <span className="dim">加载中…</span>
-            </span>
-          </div>
-          <p className="hint at" id="cur-hdr-at"></p>
-
-          <div className="adjust">
-            <input
-              id="f-hdr"
-              className="field"
-              type="password"
-              autoComplete="new-password"
-              spellCheck={false}
-              placeholder="查上游用量时额外带的请求头（可选）"
-              style={{ width: 320 }}
-            />
-            <button id="save-hdr" className="primary" type="button">保存</button>
-            <button id="clear-hdr" className="ghost danger" type="button">清除</button>
-          </div>
-          <p className="hint">
-            有些上游在查用量时要求额外的鉴权头，格式 <code>名字: 值</code>，例如
-            <code>X-Relay-Token: sk-…</code>。不用就留空。
+          <p className="hint" style={{ margin: "0 0 12px" }}>
+            这里配的请求头会<b>加进所有发往上游的请求</b>（转发对话、查账单、查模型列表都一样），
+            不按路径区分。上游要求额外鉴权头时填这里；不需要就留空。
           </p>
-        </section>
 
-        <section>
-          <div className="billhead">
-            <h2>初始充值额</h2>
-          </div>
+          {/* 行由脚本渲染：每行「名字 + 值 + 删除」，底下「新增一条」 */}
+          <div id="hdr-list"><p className="dim">加载中…</p></div>
+
           <div className="adjust">
-            <input
-              id="f-initial"
-              className="field"
-              type="text"
-              inputMode="decimal"
-              placeholder="美元，例如 20"
-              style={{ width: 150 }}
-            />
-            <button id="save-initial" className="primary" type="button">保存</button>
+            <button id="hdr-add" className="ghost" type="button">+ 新增一条</button>
+            <button id="save-hdr" className="primary" type="button">保存</button>
+            <button id="clear-hdr" className="ghost danger" type="button">全部清除</button>
           </div>
           <p className="hint">
-            还没记过任何充值流水时，账单里的「充值额」按这个数兜底计算。平常应在用量信息页
-            「记一笔」维护真实充值，这里只是初始值。
+            已保存的值只会显示掩码（前几位…后几位），页面上看不到明文。
+            想保留某条旧值，把那一行<b>原样留着别动</b>即可；改了哪行就整行重填。
+            改名、改值都直接保存，点「保存」后立即生效。
           </p>
         </section>
 
@@ -172,9 +173,18 @@ function AdminView({ username }: { username: string }) {
             <h2>用户管理</h2>
           </div>
 
+          {/* 限额总览：改限额前先看还有多少钱能分（后端会硬拦超额分配） */}
+          <div id="quota-summary" className="qsum"><span className="dim">加载中…</span></div>
+
           <div className="hint" style={{ margin: "0 0 12px" }}>
             给朋友新建账号。密码只保存不可逆的哈希，<b>任何人都查不回来</b>——
             忘记密码只能在这里「重置成新密码」。创建后请把账号和密码发给对方，让对方自己留存。
+          </div>
+
+          <div className="hint" style={{ margin: "0 0 12px" }}>
+            表格里的「已用 / 限额」是这个人<b>名下所有密钥合计</b>的累计花费。
+            点某行的「限额」可以给他设一个月度上限：超了会暂停他的服务，不删任何数据，
+            把限额调高或取消就立刻恢复。
           </div>
 
           <div className="newuser">
@@ -241,6 +251,52 @@ function AdminView({ username }: { username: string }) {
             </div>
           </div>
         </div>
+
+        {/*
+          限额弹窗：给某个账号设累计花费上限（美元）。
+          同样是「放在页面上隐藏、点按钮再显示」的做法，跟 #pw-modal 一个套路。
+          已用金额只读展示（它是统计出来的，不是可填的字段），只有限额能改：
+            - 填正数 = 设成这个上限；
+            - 留空 = 取消限额（不限），保存前会二次确认。
+        */}
+        <div id="limit-modal" className="pwmask" style={{ display: "none" }} data-close="1">
+          <div className="pwbox">
+            <h3>
+              限额：<span id="limit-who" className="mono"></span>
+            </h3>
+            <p className="hint" style={{ margin: "0 0 10px" }}>
+              统计的是这个人<b>名下所有密钥</b>的累计总花费（美元）。累计花费一旦超过限额，
+              就会<b>暂停对他名下密钥的服务</b>（返回限流错误），已经花掉的钱照常记账。
+              为了不把正在跑的一笔请求拦腰截断，<b>允许最后一笔请求超额</b>——
+              所以实际花费会比限额多出最多一笔的量。把限额调高或取消即可立即恢复。
+              填<b>留空</b>保存 = 取消限额，变成不限。
+            </p>
+            <div className="limrow">
+              <span className="limlbl">当前已用</span>
+              <span id="limit-spent" className="mono">-</span>
+            </div>
+            <div className="limrow">
+              <span className="limlbl">当前限额</span>
+              <span id="limit-cur" className="mono">-</span>
+            </div>
+            <label className="limlbl limlbl2" htmlFor="limit-input">新的限额（美元，留空 = 不限）</label>
+            <input
+              id="limit-input"
+              className="field liminput"
+              type="number"
+              min="0"
+              step="0.01"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="如 5（留空表示不限）"
+            />
+            <p id="limit-err" className="err" style={{ minHeight: 18 }}></p>
+            <div className="pwacts">
+              <button id="limit-cancel" className="ghost" type="button">取消</button>
+              <button id="limit-save" className="primary" type="button">保存限额</button>
+            </div>
+          </div>
+        </div>
       </main>
     </>
   );
@@ -265,8 +321,22 @@ const adminCss = `
 .ghost.danger:hover { background: #fff5f5; }
 .primary:disabled, .ghost:disabled { opacity: .5; cursor: default; }
 /* 表单里输入密码类的框：等宽，好核对 */
-#f-key, #f-hdr { font-family: ui-monospace, Menlo, monospace; letter-spacing: .3px; }
-#f-key, #f-hdr, #f-initial { max-width: 100%; }
+#f-key { font-family: ui-monospace, Menlo, monospace; letter-spacing: .3px; max-width: 100%; }
+/* ---- 请求头列表 ---- */
+.hdr-count { font-size: 12px; color: #656d76; margin-left: auto; }
+.hdr-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+.hdr-row input { border: 1px solid #d8dee4; border-radius: 6px; padding: 7px 10px; font-size: 13px;
+                 min-width: 0; }
+.hdr-row input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+.hdr-row .hdr-name { width: 200px; font-family: ui-monospace, Menlo, monospace; }
+.hdr-row .hdr-val { flex: 1 1 240px; font-family: ui-monospace, Menlo, monospace; letter-spacing: .3px; }
+.hdr-row .hdr-del { flex: none; }
+.hdr-row .hdr-tag { font-size: 11px; color: #8b949e; flex: none; }
+@media (max-width: 520px) {
+  .hdr-row { flex-wrap: wrap; }
+  .hdr-row .hdr-name, .hdr-row .hdr-val { width: 100%; flex: 1 1 100%; }
+  .hdr-row .hdr-del { margin-left: auto; }
+}
 /* ---- 用户管理：新建账号表单 ---- */
 .newuser { margin: 0 0 16px; padding: 12px 14px; background: #fafbfc; border: 1px dashed #d8dee4; border-radius: 8px; }
 .newuser .adjust { margin-bottom: 0; }
@@ -277,10 +347,19 @@ const adminCss = `
 /* 表格里的操作按钮排一行，窄屏换行 */
 .uacts { white-space: nowrap; }
 .uacts .link, .uacts .del { font-size: 12px; }
+/* 限额按钮：蓝色 link 统一样式，超限时换成红一点的「限额」提醒管理员 */
+.uacts .link.overlim { color: #cf222e; font-weight: 600; }
 .rolepill { display: inline-block; font-size: 11.5px; border-radius: 999px; padding: 1px 9px; font-weight: 600; }
 .rolepill.admin { background: #fff4e5; color: #9a6700; border: 1px solid #f5d9a8; }
 .rolepill.user { background: #f3f4f6; color: #57606a; border: 1px solid #d8dee4; }
 .me-tag { font-size: 11px; color: #8b949e; margin-left: 6px; }
+
+/* ---- 限额总览 ---- */
+.qsum { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: baseline; font-size: 12.5px;
+        color: #57606a; margin: 0 0 10px; padding: 8px 12px; background: #fafbfc;
+        border: 1px solid #e1e4e8; border-radius: 8px; }
+.qsum b { color: #1f2328; font-variant-numeric: tabular-nums; }
+.qsum .over { color: #cf222e; }
 
 /* ---- 重置密码弹窗 ---- */
 .pwmask { position: fixed; inset: 0; z-index: 1100; background: rgba(15,23,42,.38);
@@ -291,6 +370,22 @@ const adminCss = `
 .pwbox .pwwrap { display: flex; width: 100%; }
 .pwbox .pwwrap input { flex: 1; min-width: 0; }
 .pwacts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+
+/* ---- 限额弹窗（复用 .pwmask/.pwbox 外壳，只补里面几行） ---- */
+.limrow { display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+          padding: 6px 0; border-bottom: 1px dashed #eaeef2; font-size: 13px; }
+.limrow .limlbl { color: #656d76; flex: none; }
+.limlbl2 { display: block; margin: 12px 0 6px; font-size: 12px; color: #656d76; }
+.liminput { width: 100%; box-sizing: border-box; font-family: ui-monospace, Menlo, monospace; }
+.liminput:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+/* 表格里的「已用 / 限额」一列：窄，不折行；超限整格标红 */
+.ulim { white-space: nowrap; font-size: 12.5px; }
+.ulim .sp { font-family: ui-monospace, Menlo, monospace; }
+.ulim .lim { color: #656d76; font-family: ui-monospace, Menlo, monospace; }
+.ulim .lim.none { font-family: inherit; }
+.ulim .over { color: #cf222e; font-weight: 600; }
+/* 窄屏列表里显示同一组数字，换行放 */
+.umeta .ulim { display: inline; white-space: normal; }
 
 @media (max-width: 520px) {
   .pwmask { align-items: flex-end; padding: 0; }

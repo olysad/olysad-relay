@@ -87,12 +87,15 @@ on conflict (id) do nothing;
 -- ============================================================
 
 create table if not exists public.relay_users (
-  id            bigserial primary key,
-  username      text        not null unique,
-  password_hash text        not null,
-  role          text        not null default 'user'
-                constraint relay_users_role_check check (role in ('admin', 'user')),
-  created_at    timestamptz not null default now()
+  id               bigserial primary key,
+  username         text        not null unique,
+  password_hash    text        not null,
+  role             text        not null default 'user'
+                   constraint relay_users_role_check check (role in ('admin', 'user')),
+  -- 累计花费上限（美元）。null = 不限；超了转发接口回 402，见 migrations/20261203_user_limits.sql
+  credit_limit_usd numeric(12, 4)
+                   constraint relay_users_credit_limit_check check (credit_limit_usd is null or credit_limit_usd >= 0),
+  created_at       timestamptz not null default now()
 );
 
 alter table public.relay_users enable row level security;

@@ -1,6 +1,5 @@
 import { adminClient } from "./supabase";
 import { statsEnabled } from "./config";
-import { getChargeInitial } from "./settings";
 
 /**
  * 充值额记账。
@@ -50,13 +49,14 @@ export function sumCharged(rows: ChargeRow[]): number {
 }
 
 /**
- * 当前充值额：有流水就按流水求和；一条都没有时用「初始充值额」兜底。
- * 初始值在库里（relay_settings.charge_initial），管理员能在后台改，
- * 所以这里改成 async —— 别在别处再手写一遍 `ledger.length ? ... : CHARGE_INITIAL`。
+ * 当前充值额 = 所有流水之和。
+ *
+ * 以前一条流水都没有时会拿一个「初始充值额」（库里的设置或环境变量）兜底，
+ * 2026-12 那个设置去掉了：它只会让账单显示一个没人记过账的数字，和真实发出去的流水对不上。
+ * 现在没流水就是 0，页面上会提示「还没有任何充值记录，先记一笔」。
  */
-export async function currentCharged(rows: ChargeRow[]): Promise<number> {
-  if (rows.length) return sumCharged(rows);
-  return Math.round((await getChargeInitial()) * 10000) / 10000;
+export function currentCharged(rows: ChargeRow[]): number {
+  return sumCharged(rows);
 }
 
 /** 追加一条调整流水 */

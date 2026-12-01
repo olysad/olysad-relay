@@ -1,11 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { adminClient } from "./supabase";
-import {
-  AIHUBMIX_BILLING_HDR,
-  CHARGE_INITIAL,
-  SUPABASE_SERVICE_KEY,
-  statsEnabled,
-} from "./config";
+import { SUPABASE_SERVICE_KEY, statsEnabled } from "./config";
 
 /**
  * 站点设置：存在 relay_settings（key/value 两列）。
@@ -22,14 +17,23 @@ import {
 export const SETTING_KEYS = {
   /** 上游 AIHubMix 密钥（加密存储） */
   upstreamKey: "aihubmix_api_key",
-  /** 上游 billing 接口的额外头，如 "X-Relay-Token: xxx"（加密存储） */
-  billingHeader: "aihubmix_billing_header",
-  /** 流水表还没有任何记录时的初始充值额（美元，明文） */
-  chargeInitial: "charge_initial",
 } as const;
+/*
+ * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
+ * 「一组自定义上游请求头」，对所有上游请求生效，不只查账单。键名沿用旧值，老数据原地可读。
+ */
 
-/** 要加密存储的键；其余按明文存 */
-const SECRET_KEYS = new Set<string>([SETTING_KEYS.upstreamKey, SETTING_KEYS.billingHeader]);
+/**
+ * 自定义上游请求头的键（lib/headers.ts 用）。
+ * 放在这里定义是为了依赖方向保持单向：settings → 谁都不依赖，headers → settings。
+ */
+export const CUSTOM_HEADERS_KEY = "aihubmix_billing_header";
+
+/**
+ * 要加密存储的键；其余按明文存。
+ * 自定义请求头也登记在这：它存的是 JSON、里面全是密钥类的值，不登记会被当明文落库。
+ */
+const SECRET_KEYS = new Set<string>([SETTING_KEYS.upstreamKey, CUSTOM_HEADERS_KEY]);
 
 /* ---------------- 加密 ---------------- */
 
@@ -188,23 +192,6 @@ export async function upstreamKeyConfigured(): Promise<boolean> {
   return Boolean(await getUpstreamKey());
 }
 
-/**
- * 上游 billing 接口的额外头。库里有就用库里的，
- * 没有就用环境变量兜底（老部署配过），两处都空就是不需要额外头。
- */
-export async function getBillingHeader(): Promise<string> {
-  const stored = await getSecret(SETTING_KEYS.billingHeader);
-  return stored || AIHUBMIX_BILLING_HDR || "";
-}
-
-/** 初始充值额：库里有就用库里的，否则用环境变量（默认 20） */
-export async function getChargeInitial(): Promise<number> {
-  const stored = await getSetting(SETTING_KEYS.chargeInitial);
-  const n = stored == null ? NaN : Number(stored);
-  if (Number.isFinite(n)) return n;
-  return CHARGE_INITIAL;
-}
-
 /* ---------------- 给后台展示用 ---------------- */
 
 export interface SecretView {
@@ -216,8 +203,6 @@ export interface SecretView {
 
 export interface SettingsSummary {
   upstream_key: SecretView;
-  billing_header: SecretView;
-  charge_initial: { value: string | null };
 }
 
 /** 密钥打码：只露头尾，够辨认是哪把，又没法直接拿去用 */
@@ -247,14 +232,6 @@ async function secretView(key: string): Promise<SecretView> {
 
 /** 后台设置页要的整包状态，永远不含明文 */
 export async function settingsSummary(): Promise<SettingsSummary> {
-  const [upstream, header, charge] = await Promise.all([
-    secretView(SETTING_KEYS.upstreamKey),
-    secretView(SETTING_KEYS.billingHeader),
-    getSetting(SETTING_KEYS.chargeInitial),
-  ]);
-  return {
-    upstream_key: upstream,
-    billing_header: header,
-    charge_initial: { value: charge },
-  };
+  const upstream = await secretView(SETTING_KEYS.upstreamKey);
+  return { upstream_key: upstream };
 }

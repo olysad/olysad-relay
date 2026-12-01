@@ -1,6 +1,6 @@
 import { adminClient } from "./supabase";
 import { statsEnabled } from "./config";
-import { getKeyById } from "./keys";
+import { getKeyById, keyIdsOfUser } from "./keys";
 
 /**
  * 控制台只统计对话请求。
@@ -58,16 +58,6 @@ export async function buildScope(
 }
 
 /**
- * 普通用户可见的调用范围：key_id 必须落在自己名下的密钥里。
- * 这里要先把用户的密钥 id 拉出来——用量记录里只存 key_id，不存 user_id。
- */
-async function ownKeyIds(userId: number): Promise<number[]> {
-  const { data, error } = await adminClient().from("relay_keys").select("id").eq("user_id", userId);
-  if (error) throw new Error(error.message);
-  return (data ?? []).map((r) => Number(r.id));
-}
-
-/**
  * 给查询加上可见范围。
  * 返回 "all" = 管理员看全部（含没有 key_id 的老记录）；
  * 返回数组 = 只允许这些 key_id（普通用户）——空数组就是一条都看不到。
@@ -75,7 +65,9 @@ async function ownKeyIds(userId: number): Promise<number[]> {
 export async function scopeFilterIds(scope: Scope): Promise<number[] | "all"> {
   if (scope.keyId != null) return [scope.keyId];
   if (scope.role === "admin") return "all";
-  return ownKeyIds(scope.userId);
+  // 普通用户可见的调用范围：key_id 必须落在自己名下的密钥里。
+  // 用量记录里只存 key_id、不存 user_id，所以要先回密钥表拿 id 列表（keys.ts 统一管这件事）。
+  return keyIdsOfUser(scope.userId);
 }
 
 /**

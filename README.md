@@ -23,9 +23,10 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 
 ```
 调用方 ──→ https://你的域名/v1/chat/completions
-              │        header: x-relay-token: sk-oly-xxxx
+              │        header: X-Relay-Key: sk-oly-xxxx
               │
               ├─ 校验密钥（查 relay_keys，active 才放行）
+              ├─ 丢掉调用方的 Authorization，换上站点后台配的上游密钥
               ├─ 转发给 api.aihubmix.com
               ├─ 顺手记录：模型名、token 数、耗时、状态码、**是哪把密钥调用的**
               └─ 原样返回（流式响应也是边转边返回）
@@ -44,29 +45,33 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 
 ## 调用方式
 
-用自己的 `sk-oly-*` 密钥（在控制台 `/console` 里创建，明文只显示一次）：
+只要一个头：`X-Relay-Key`，填你在控制台 `/console` 里创建的 `sk-oly-*` 密钥（明文只显示一次）。
 
 ```bash
 curl https://你的域名/v1/chat/completions \
-  -H "x-relay-token: sk-oly-你创建的密钥" \
-  -H "Authorization: Bearer sk-你的AIHubMix密钥" \
+  -H "X-Relay-Key: sk-oly-你创建的密钥" \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-> **两个头各管一件事，别混**：`x-relay-token` 是**本 relay 的密钥**（验你是谁），
-> `Authorization: Bearer sk-...` 是**上游 AIHubMix 的密钥**（照旧由调用方自己带）。
-> 这也是为什么免登录查用量接口只认 `x-relay-token`，绝不碰 `Authorization`。
+> **不要带 `Authorization`。** 上游 AIHubMix 的密钥由本站服务端统一配置（管理员在 `/admin`
+> 里填，加密存数据库）。即使调用方带了 `Authorization`，**也不会转发给上游**——那个头会被整个丢掉。
+> 站点只用自己的那把上游密钥，调用方借不了道，也不必保管别人的密钥。
+>
+> 头名按 HTTP 惯例写成 `X-Relay-Key`，大小写不敏感（`x-relay-key` 也认，这是 HTTP 规范）。
+> 关键不是大小写，而是**只有这一个头**：转发路由完全不看 `Authorization`，
+> 也没有别的路径可以带 relay 密钥。密钥放错头、拼错名字，一律
+> `401 invalid or missing relay key`，一眼能看出是头的问题。
 
-密钥放哪都行，三种带法都认（header 推荐）：
+另外还有一条老用法，URL 第一段带密钥（转发时扣掉）：
 
 ```bash
-# 方式二：URL 第一段（老客户端兼容）
+# 兼容老 curl；新接入一律用上面的头
 curl https://你的域名/sk-oly-xxxx/v1/chat/completions ...
 ```
 
 也就是说，任何 OpenAI 兼容的客户端，把 `baseURL` 换成 `https://你的域名/v1`、
-密钥填进自定义 header `x-relay-token`，就能直接用。
+密钥填进自定义 header `X-Relay-Key`，就能直接用。
 
 **密钥失效的几种情况**：不存在、被停用、被删除 → 一律 `401 {"error":"invalid or missing relay key"}`。
 换钥 / 停用后**立即生效**，不用重启。
@@ -87,8 +92,7 @@ AIHubMix 这层是 OpenAI 兼容接口。如果把 Anthropic 原生写法（`{"t
 IMG_B64=$(base64 -w0 photo.png)
 
 curl https://你的域名/v1/chat/completions \
-  -H "x-relay-token: sk-oly-你创建的密钥" \
-  -H "Authorization: Bearer sk-你的AIHubMix密钥" \
+  -H "X-Relay-Key: sk-oly-你创建的密钥" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "claude-haiku-5-5",
@@ -149,6 +153,7 @@ curl https://你的域名/v1/chat/completions \
 | --- | --- | --- |
 | `20261201_usage_cost.sql` | `relay_usage` 加 `cost_usd / cost_kind / settled_at`；新建 `relay_pricing`、`relay_usage_snapshot` | 2026-12-01 之前建过库的 |
 | `20261202_accounts_keys.sql` | 新建 `relay_users`、`relay_keys`、`relay_settings`；`relay_usage` 加 `key_id` 列 + 索引 | **所有人**（账号体系的地基，不跑就登录不了） |
+| `20261203_user_limits.sql` | `relay_users` 加 `credit_limit_usd`（账号累计花费上限，null=不限） | **所有人**（不跑的话限额功能静默不生效，其余功能正常） |
 
 > ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
 > 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。
@@ -160,7 +165,7 @@ curl https://你的域名/v1/chat/completions \
 > ```sql
 > update relay_usage_snapshot set used_usd = <上游当前已用金额>, seq = seq + 1 where id = 1;
 > ```
-> 上游当前已用金额可以打开控制台账单看，或者 `curl` 一次 `/api/billing`。
+> 上游当前已用金额可以打开 `/admin` 的「AIHubMix 账单」看，或者用管理员身份 `curl` 一次 `/api/billing`。
 
 ### 2. 开第一个管理员
 
@@ -203,8 +208,7 @@ values ('你的用户名', '把上一步整串粘这里', 'admin');
 | `RELAY_TARGET` | 可选 | 上游地址，默认 `https://api.aihubmix.com` |
 | `BILLING_TARGET` | 可选 | 查账单 / 上游用量的地址，默认跟 `RELAY_TARGET` 一样 |
 | `AIHUBMIX_API_KEY` | **仅首次迁移用** | 库里还没有上游密钥时，启动后第一次读设置会把这里的值加密写进数据库，之后**只读数据库**，这个变量可以删 |
-| `AIHUBMIX_CHARGE_INITIAL` | 可选 | 还没记过账时的初始充值额（美元），默认 `20`。后台可改 |
-| `AIHUBMIX_BILLING_HEADER` | 可选 | 上游 billing 要额外头时写 `头名: 值`。后台可改 |
+| `AIHUBMIX_BILLING_HEADER` | 老字段 | 早期「计费请求头」只能配一条时的兜底。现在在 `/admin`「请求头」里配（可多条），库里配过就用库里的 |
 | `RELAY_TOKEN` | 可选 / 老机制 | 全局令牌，一般留空。**留空不会因此放行任何人** |
 
 4. 点 **Deploy**
@@ -225,10 +229,11 @@ values ('你的用户名', '把上一步整串粘这里', 'admin');
 #### ⚠️ 填 baseURL 时必须用「不跳转」的那个域名
 
 Vercel 上同一个项目的根域名和 `www` 只有一个是真的在服务，另一个是 **308 跳转**。
-跳转会把 `Authorization` 头剥掉，上游于是报 **`no key provided`**，
+很多 HTTP 客户端在跨域跳转时会把自定义头（包括 `X-Relay-Key`）一起丢掉，
+于是到了 relay 那边等于没带密钥，回 `401 {"error":"invalid or missing relay key"}`，
 调用方界面上往往显示成「API Key 无效或已过期」，很容易误判成密钥坏了。
 
-> 2026-11-30 实测（真实踩过）：
+> 2026-11-30 实测（真实踩过，那时用的还是 `Authorization`，同样被跳转剥掉）：
 >
 > | 域名 | 结果 |
 > | --- | --- |
@@ -303,7 +308,7 @@ pnpm dev                     # http://localhost:3000
 | --- | --- | --- |
 | `/console` 控制台 | 所有登录用户 | 创建 / 停用 / 删除自己的 API 密钥（最多 5 把） |
 | `/dashboard` 用量信息 | 所有登录用户 | 看自己的用量统计，按密钥筛选 |
-| `/admin` 管理面板 | **仅管理员** | 用户管理、上游密钥、计费设置 |
+| `/admin` 管理面板 | **仅管理员** | **AIHubMix 账单**、用户管理、上游密钥、计费设置 |
 
 未登录访问以上任何一个都会跳 `/login?next=<原地址>`，登录后回到原来那页。
 
@@ -318,7 +323,17 @@ pnpm dev                     # http://localhost:3000
 
 ### `/dashboard` 用量信息 —— 看用量
 
-顶部有一个**密钥筛选器**（模态下拉，手机上从底部滑出）：
+最上面是**额度区**，按角色显示不同内容：
+
+| 角色 | 看到什么 |
+| --- | --- |
+| 普通用户 | **限额 / 已用 / 余额** 三张卡 + 进度条。额度是账号级的（名下所有密钥合计），见下面「用量限额」 |
+| 管理员 | 全站 **AIHubMix 账单**：已用 / 充值额 / 估算余额 + 充值流水（记一笔 / 直接调成 / 撤回） |
+
+普通用户**看不到**充值流水，也看不到别人的额度，只知道自己还剩多少；
+这一块数据走 `/api/me/quota`，接口里只取会话里的用户 id，不接受任何外部参数。
+
+再往下是**密钥筛选器**（模态下拉，手机上从底部滑出）：
 
 - 选「全部密钥」= 自己所有密钥合计
 - 选某一把 = 只看这把
@@ -326,10 +341,6 @@ pnpm dev                     # http://localhost:3000
 
 下面的统计全部跟着筛选走：
 
-- **AIHubMix 账单**：已用金额（上游 `/v1/dashboard/billing/usage`，美分换算）、
-  充值额（数据库流水求和）、估算余额 = 充值额 − 已用。
-  **管理员**能「记一笔」（正数充值 / 负数扣减）或「直接调成」某个数，每次调整留一条流水、可撤回。
-  **普通用户只能看这三张卡，看不到流水明细**——那是管理层和上游之间的账。
 - 调用次数、输入/输出 tokens、平均耗时、**花费（估算）**、失败次数
   （只统计 `/v1/chat/completions`；`/v1/models` 这类辅助路径照样写库，
   但不上面板，免得在「按模型」里多出「未知」柱子）
@@ -341,10 +352,12 @@ pnpm dev                     # http://localhost:3000
 - 最近 **10 条**调用明细（含来源 IP、状态码、耗时、金额、**哪把密钥**）。
   底下「⋯ 查看全部记录」进记录页 `/dashboard/calls`。
 
-**顶部「刷新」按钮**会整页刷新：账单、统计、最近调用一次全部重查。
-顺序是先查账单（顺带推进上游用量快照、把待定金额结算掉），再查统计，
-所以刚结算出来的金额能立刻显示。刷新时按钮显示「刷新中…」并禁用，
+**顶部「刷新」按钮**会重新拉统计和最近调用，刷新时按钮显示「刷新中…」并禁用，
 你选中的统计周期（1/7/30 天）会保持。
+
+> **两种账单别混**：`/dashboard` 顶部给管理员的是全站账，给普通用户的是他自己的额度；
+> `/admin` 顶部也有一份同样的全站账单，两处是同一份数据、同一个接口（`/api/billing`）。
+> 改账单逻辑时两边要一起改。
 
 **记录页 `/dashboard/calls`**：
 
@@ -362,17 +375,32 @@ pnpm dev                     # http://localhost:3000
 
 ### `/admin` 管理面板 —— 仅管理员
 
-三块：
+四块：
 
-1. **用户管理**：列出所有账号（用户名、角色、创建时间、密钥数）。
+1. **AIHubMix 账单**：已用金额（上游 `/v1/dashboard/billing/usage`，美分换算）、
+   充值额（数据库流水求和）、估算余额 = 充值额 − 已用。
+   能「记一笔」（正数充值 / 负数扣减）或「直接调成」某个数，每次调整留一条流水、可撤回。
+   - 「刷新」按钮强制重查上游，**顺带把「待定」金额结掉**：没配单价的调用只能靠
+     「上游累计花费 − 已登记」做差值估算，而这就必须查一次上游。这也是现在唯一会查上游账单的时机
+     （以前每次调用结束都会查一次，基本白跑——上游计费有延迟，当场查不到这一笔）。
+2. **用户管理**：列出所有账号（用户名、角色、创建时间、密钥数、**已用 / 限额**）。
+   - **限额**：每行右侧「限额」按钮，给这个账号设一个美元上限（见下面「用量限额」一节）。
+     超限的行会标红。顶部有「已分配限额 / 剩余估算余额」总览，改限额前先看这里。
+   - **总额硬校验**：保存限额时会算「所有用户限额之和」，超过剩余估算余额就拒绝，
+     并告诉你差多少；余额查不到时放行但弹警告。
    - 新建账号：用户名 + 密码 + 角色。「随机生成」按钮**只把随机密码填进输入框**，
      不提交任何请求；管理员可以手动改，也可以反复点重新生成，**必须再点「保存」才真正创建**。
    - 重置密码：弹框设新密码（同样带随机生成），保存后旧密码立即失效。
    - 改角色 / 删账号：**最后一个管理员不能降级或删除**，否则没人能管理后台。
    - 创建成功后提示「请把账号密码发给对方自己留存」。
    - ⚠️ **密码只存哈希，管理员也看不到别人的密码**。朋友忘了密码 = 重置一个新的给他。
-2. **上游 AIHubMix 密钥**：只显示是否已配置 + 打码预览，不回显明文。填新的保存即生效。
-3. **计费设置**：上游 billing 额外头、初始充值额。
+3. **上游密钥**：只显示是否已配置 + 打码预览，不回显明文。填新的保存即生效。
+4. **请求头**：可配多条自定义请求头（如上游要求的额外鉴权头），**加进所有发往上游的请求**
+   （转发对话、查账单、查模型列表都一样），不按路径区分。支持新增 / 删除多条，
+   已保存的值只显示掩码；改完点「保存」立即生效。
+
+   > 以前这个模块叫「计费请求头」，只能配一条、只用在查账单上。2026-12 改成通用的一组。
+   > 现在 /admin 里的四块是：AIHubMix 账单、上游密钥、请求头、用户管理。
 
 ### 接口一览
 
@@ -384,13 +412,14 @@ pnpm dev                     # http://localhost:3000
 | `POST` | `/api/auth/logout` | 公开 | 退出，清 Cookie |
 | `POST` | `/api/auth/register` | — | **恒返回 403**：注册已关闭 |
 | `GET` | `/api/me` | 登录 | 当前用户 `{user}`；未登录 401 |
+| `GET` | `/api/me/quota` | 登录 | 我的额度 `{limit, spent, remaining, percent, over}`；id 只从会话取 |
 | `GET` | `/api/keys` | 登录 | 我的密钥 `{keys, limit:5}`（不含明文） |
 | `POST` | `/api/keys` | 登录 | `{name?}` → **201** `{key, plaintext}`，**明文只此一次** |
 | `PATCH` | `/api/keys/<id>` | 登录 | `{name?, status?}` 改名 / 停用启用 |
 | `DELETE` | `/api/keys/<id>` | 登录 | 删除 |
 | `GET` | `/api/stats?days=7&key_id=N` | 登录 | 用量聚合（含最近 10 条） |
 | `GET` | `/api/calls?...&key_id=N` | 登录 | 记录页分页 |
-| `GET` | `/api/billing` | 登录 | 账单；**普通用户 `ledger` 恒为空数组** |
+| `GET` | `/api/billing` | **admin** | 账单 + 流水；顺带结算待定金额 |
 | `POST` | `/api/billing` | **admin** | `{"amount":20}` 记一笔；`{"set":30}` 直接调成 |
 | `DELETE` | `/api/billing?id=12` | **admin** | 撤回第 12 条流水 |
 | `GET` | `/api/pricing` | 登录 | 单价表全量 + 没配单价的模型 |
@@ -398,7 +427,7 @@ pnpm dev                     # http://localhost:3000
 | `DELETE` | `/api/pricing?model=...` | **admin** | 删一条单价 |
 | `GET/POST` | `/api/admin/settings` | **admin** | 站点设置（上游密钥等） |
 | `GET/POST` | `/api/admin/users` | **admin** | 账号列表 / 创建账号 |
-| `PATCH/DELETE` | `/api/admin/users/<id>` | **admin** | 重置密码、改角色 / 删账号 |
+| `PATCH/DELETE` | `/api/admin/users/<id>` | **admin** | 重置密码、改角色、设限额（`{limit_usd}`）、删账号 |
 | `GET` | `/api/usage/by-key` | **密钥** | 免登录查用量，见下节 |
 | `GET` | `/api/ping` | 公开 | 健康检查 |
 
@@ -412,11 +441,11 @@ pnpm dev                     # http://localhost:3000
 
 ```bash
 curl "https://你的域名/api/usage/by-key?days=7" \
-  -H "x-relay-token: sk-oly-你的密钥"
+  -H "X-Relay-Key: sk-oly-你的密钥"
 ```
 
-- **凭证只用 `x-relay-token`**，不认 `Authorization`（那个头在转发路由里留给上游 AIHubMix 密钥，
-  两套语义混在一个头里迟早出事）。
+- **凭证只用 `x-relay-token`**（这个免登录接口用的是小写的老头名，和转发路由的
+  `X-Relay-Key` 不是同一个）。它不认 `Authorization`——那个头在转发路由里已经整个禁用了。
 - **只返回这一把密钥自己的数据**：调用次数、tokens、花费、每日分布、按模型分布。
   **绝不返回**：余额、充值流水、同账号其它密钥、账号信息、账号级合计。
   SQL 层硬写 `.eq("key_id", key.id)`，不是靠过滤。
@@ -444,6 +473,61 @@ curl "https://你的域名/api/usage/by-key?days=7" \
 
 > 登录状态下进 `/dashboard` 看用量是「给网站账号看的」；这个接口是「给密钥自己看的」，
 > 两条路互相独立，凭证也不同。
+
+## 用量限额
+
+每个账号可以有一个**累计花费上限**（美元），管理员在 `/admin` →「用户管理」→「限额」里设。
+不设就是不限。
+
+### 规则
+
+- **按账号算**，不按密钥：他名下三把密钥加起来花的钱算一个数。
+  三把 key 各花 $1.5，就是花了 $4.5。
+- **允许最后一笔超额**：判断发生在**调用前**、记账发生在**调用后**。
+  所以卡在 $4.9 / $5 时，下一笔照常放行（可能冲到 $5.1），**再下一笔**才返回 `402` 暂停。
+- **累计口径**：不按时间窗口、不自动清零。累计的是 `relay_usage` 里**已经登记了金额**
+  的记录（`cost_usd not null`）。没配单价的调用在管理员刷新账单前一直是「待定」，
+  这段时间它还没贡献花费，所以限额判断会略微宽松（宁可晚拦，不乱拦）。
+  想让它更及时就配单价——配了单价的调用当场结算，数字立刻进限额。
+- **恢复**：把限额调高、或者取消（留空保存），下一笔立即放行。
+
+### 超额后调用方看到什么
+
+```
+HTTP 402
+{"error":"usage limit exceeded",
+ "detail":"这个账号的已用额度已经用完（已用 $5.10 / 限额 $5.00），已暂停服务。…"}
+```
+
+用 402（Payment Required）而不是 403 / 429：调用方一眼能看出是「额度没了」，
+而且大多数 SDK 不会像 429 那样自动重试、把日志刷满。
+
+### 分配总额不能超过余额
+
+给谁设限额之前，服务端会算「**所有**用户已分配的限额之和 + 这次要设的值」，
+超过**剩余估算余额**（充值额 − 上游已用）就拒绝，并告诉管理员差多少钱。
+
+- 例：余额 $20，别人已分配 $15，你要给这个人设 $6 → `15 + 6 = 21 > 20`，拒绝；
+  设 $5 则可以（恰好等于余额是允许的）。
+- **查不到余额时**（上游接口挂了 / 没配上游密钥）**放行**，但接口会带 `allocation_warning`，
+  界面弹一条红色提醒。这是刻意选的：防手滑的校验不该因为上游一时抽风就让人完全没法调限额。
+- 取消限额永远允许（只会减少分配）。
+
+### 相关代码
+
+| 位置 | 管什么 |
+| --- | --- |
+| `src/lib/quota.ts` | 判定层：`limitOfUser` / `spentByUser` / `isOverLimit` / `totalAllocatedLimit` |
+| `src/lib/budget.ts` | 剩余余额 `remainingBudget()` + 分配校核 `checkAllocation()` |
+| `src/lib/selfUsage.ts` | 展示层：把判定结果整理成 dashboard 要的形状（余额、百分比） |
+| `src/app/[...path]/route.ts` | 转发前的额度闸门（`402`） |
+| `src/app/api/admin/users/[id]/route.ts` | 改限额 + 总额校核 |
+
+> **判定只写一处**：`isOverLimit()` 是唯一实现，转发拦截、后台标红、dashboard 进度条都调它。
+> 以前这类「两边各写一遍」的判断很容易改一处漏一处（项目里踩过鉴权判断错字段的坑）。
+>
+> **金额必须分页拉全**：PostgREST 单次查询有行数上限，不翻页会静默截断。
+> 在限额这种拿钱做判断的地方，少算 = 让人超支，比报错危险。`quota.ts` 里用 `range` 一页页翻。
 
 ## 每次调用的金额
 
@@ -514,7 +598,9 @@ curl "https://你的域名/api/usage/by-key?days=7" \
 AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单次金额，而且**计费有延迟**
 （调用结束那一刻查，往往还查不到这一笔）。所以：
 
-1. 每次调用结束、每次打开账单控制台，都查一次上游累计花费，存进 `relay_usage_snapshot`；
+1. 管理员打开账单（`/api/billing`，含 `/admin` 页的「刷新」）时查一次上游累计花费，
+   存进 `relay_usage_snapshot`。**调用结束后不再查上游**——只用本地单价算，
+   没配单价的就一直是「待定」，等管理员下次看账单再补；
 2. 能分配给调用的额度 = 上游累计花费 − 所有已经登记到记录上的金额之和；
 3. 把这笔额度分给还没结清的记录。
 
@@ -564,6 +650,27 @@ AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单�
 
 **写库失败不能影响转发**。`recordUsage` 全包了 try/catch，Supabase 挂了最多丢统计，不会让请求失败。
 
+**同类查询写两遍 = 迟早漏一处（2026-12 真实踩过）**。给「用量限额」写
+`spentByUser` 时，按用户查密钥 id 的 SQL 又在 `quota.ts` 里写了一版——
+`usage.ts` 的 `buildScope` 早就有一份一模一样的。两份都在就得同步改，
+漏一处就是「用量页看到的是自己的、限额算的是别人的」。现在收归 `keys.ts` 的 `keyIdsOfUser`。
+**判断逻辑同理**：`spent >= limit` 一度在三个地方各写一遍，现在只有 `quota.ts` 的 `isOverLimit`。
+
+**PostgREST 不翻页会静默截断（这个是拿钱做判断，尤其危险）**。`quota.ts` 第一版用
+`.limit(50_000)` 一次取回金额求和——数据一多就少算，少算 = 让人白花超支。
+现在用 `.order("id").range(from, to)` 一页页翻，`.range` 是闭区间所以 `to = from + 页大小 - 1`。
+`pricing.ts` 早就因为同样的原因踩过一次（单价表 500+ 条只读到前 500）。
+
+**自定义请求头曾经明文落库（2026-12 真实踩过）**。`settings.ts` 只对白名单里的键加密，
+新加的「请求头」键没登记进去，JSON 里全是密钥却按明文存了。同一个坑还导致一次奇怪的 bug：
+测试时手工按加密格式写入，读取时却按明文解析，最后上游收到一个叫 `v1` 的头（密文的第一段）。
+**新增设置项时，先想清楚它要不要加密、要不要登记进 `SECRET_KEYS`。**
+
+**别在 Next.js Route Handler 里指望「头名严格区分大小写」**。`Request.headers` 是标准 `Headers`，
+会把头名归一化成小写、同名头合并成 `"a, b"`；原始头名只在 undici 的 `#private` 字段里，
+没有公开访问器。想做「只认一种写法」只能靠「**只有这一条路**」（现在是 `X-Relay-Key`），
+而不是靠大小写比较——后者在运行时根本做不到。
+
 **Supabase 免费项目 7 天不活动会暂停**。只要还在调 relay 就不会触发；长期不用的话被暂停了，要在控制台里点一下恢复。
 
 **免费版 500MB 数据库**。一条记录大概几百字节，够存几百万次调用。`schema.sql` 末尾留了 90 天清理语句，需要的话在 Supabase 里配个定时任务。
@@ -580,20 +687,20 @@ src/
 │   ├── register/page.tsx           # 注册已关闭的说明页
 │   ├── console/page.tsx            # 控制台：管自己的密钥
 │   ├── dashboard/                  # 用量信息
-│   │   ├── page.tsx                # 概览（账单 + 卡片 + 图表 + 最近调用）
+│   │   ├── page.tsx                # 概览（卡片 + 图表 + 最近调用）
 │   │   ├── calls/page.tsx          # 记录页（分页 + 筛选）
 │   │   ├── pricing/page.tsx        # 模型单价管理
 │   │   ├── KeyFilter.tsx           # 密钥筛选器（模态下拉）
 │   │   ├── Charts.tsx              # 每日 / 按模型图表
 │   │   └── styles.ts               # 共用内联样式
-│   ├── admin/page.tsx              # 管理面板（仅 admin）
+│   ├── admin/page.tsx              # 管理面板（仅 admin）：账单 / 密钥 / 用户
 │   ├── _components/                # 站点外壳、侧边栏、登录表单
 │   └── api/
 │       ├── auth/{login,logout,register}/  # 登录 / 退出 / 注册（恒 403）
 │       ├── me/                     # 当前用户
 │       ├── keys/                   # 密钥增删改查
 │       ├── stats/ calls/           # 用量统计与明细（支持 ?key_id=）
-│       ├── billing/ pricing/       # 账单、单价（改操作限 admin）
+│       ├── billing/ pricing/       # 账单（全限 admin）、单价（改操作限 admin）
 │       ├── usage/by-key/           # 免登录查用量（只认 x-relay-token）
 │       ├── admin/{settings,users}/ # 站点设置、用户管理（仅 admin）
 │       └── ping/                   # 自检
@@ -613,6 +720,10 @@ src/
     ├── stream.ts     # 流式响应 usage 嗅探
     ├── supabase.ts   # service_role 客户端
     ├── upstream.ts   # 查上游累计用量（账单和金额结算共用）
+    ├── headers.ts    # 自定义上游请求头（多条，加密存，所有上游请求都带）
+    ├── budget.ts     # 剩余估算余额 + 分配限额的总额校核
+    ├── quota.ts      # 用量限额：判定层（限额、已花、是否超限）
+    ├── selfUsage.ts  # 用量限额：展示层（给 /dashboard 的余额和百分比）
     └── usage.ts      # 记录、聚合、分页查询、按密钥查用量
 supabase/schema.sql             # 建表语句（全量，新库一次建完）
 supabase/migrations/            # 增量迁移，已有项目按文件名顺序执行
@@ -640,6 +751,27 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 - 之前 `auth.ts` 和 `users.ts` 互相 import 过一版，靠 `await import()` 延迟求值「看起来能跑」——
   但那是运行时炸弹：谁先求值决定模块初始化顺序，出问题极难查。现在是真单向。
 
+**用量限额（判定 / 展示分开）**
+
+```
+转发路由 ──→ quota.ts（limitOfUser → spentByUser → isOverLimit）
+                ↑
+                ├── keys.ts（keyIdsOfUser：这个人名下有哪些密钥）
+                │
+/dashboard ──→ selfUsage.ts（只加余额、百分比这些给人看的派生值）
+/admin 改限额 ──→ budget.ts ──→ billing.ts / upstream.ts
+```
+
+- **`quota.ts` 是判定层，`selfUsage.ts` 是展示层**。后者只 import 前者，不反过来——
+  「会不会被拦」永远只有一处定义，页面上看到的不可能和真实行为不一致。
+- **`budget.ts` 只负责算余额和做分配校核**，不 import `quota.ts`；
+  「谁分配、谁校验」是调用方的事，这样它也能被账单页直接复用。
+- **`keys.ts` 是 `relay_keys` 表的唯一入口**：`keyIdsOfUser` 原来在 `quota.ts` 和 `usage.ts`
+  里各写了一遍 SQL，现在收归一处——同一张表两处各写一遍，改的时候必然漏。
+- **`headers.ts` → `settings.ts` 单向，`settings.ts` 不反向依赖**：键名在 `settings.ts` 里定义
+  （它要把这个键登记进「加密存储」的白名单），`headers.ts` 反过来 import 它。
+  一开始写成反向会成环，已经拆掉。
+
 **用量与计费**
 
 ```
@@ -655,7 +787,10 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 - **上游密钥只从 `settings.ts` 读**（数据库 + AES-256-GCM），`upstream.ts` 是唯一的出口。
 
 **API 路由层一律很薄**：解析请求 → 调 `lib/` 里的函数 → 返回。路由里不写 SQL、
-不做业务判断（比如「能不能看这个 key_id」只在 `usage.ts` 的 `buildScope` 一处判断）。
+不做业务判断（比如「能不能看这个 key_id」只在 `usage.ts` 的 `buildScope` 一处判断，
+「已花 >= 限额」只在 `quota.ts` 的 `isOverLimit` 一处判断）。
+
+> 现有例外：`/api/pricing` 还直接在路由里写 SQL（早期遗留）。新代码不要再这么写。
 
 **鉴权结果用判别联合**，从类型上堵死「判断错字段就放行」：
 

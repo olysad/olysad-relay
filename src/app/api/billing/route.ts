@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, requireApiAdmin, requireApiUser, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
 import { relayTarget, statsEnabled } from "@/lib/config";
 import {
   addCharge,
@@ -12,47 +12,33 @@ import {
 // 查上游已用金额走 upstream.ts：控制台账单和调用金额统计（meter.ts）共用同一个
 // 上游接口，两边都只依赖 upstream.ts，互不 import，改坏一边不影响另一边。
 import { fetchUsage } from "@/lib/upstream";
+import { settleOnce } from "@/lib/meter";
 import { upstreamKeyConfigured } from "@/lib/settings";
 
 export const dynamic = "force-dynamic";
 
 /**
- * 账单。
+ * 账单（AIHubMix 上游已用 / 充值额 / 估算余额 / 充值流水）。
  *
- * 读（已用 / 充值额 / 余额）：登录用户都能看；
- * 写（改充值额、撤回流水）：只有管理员——这是全站共用的账，一个人改了所有人看到的都变。
+ * **整组接口都只对管理员开放**（2026-12 改）。
+ * 以前普通用户在 /dashboard 能看三张卡片，现在账单整个搬进了 /admin：
+ * 这是管理层和上游之间的账，跟某个用户自己的用量分开看更清楚，
+ * 也就不必再维护「普通用户给什么、不给什么」的那套裁剪逻辑了。
  *
  * 上游密钥已经从环境变量搬到数据库（管理员在 /api/admin/settings 改），
  * 这里只调 upstream.ts，不再自己碰密钥。
  */
 
-/**
- * 账单汇总。
- *
- * 为什么普通用户也要能看 `charged_usd` / `used_usd` / `remaining_usd`：
- * 余额是全站共用一本账——用户私下给钱、我们再统一充进同一个上游 key，
- * 所以「还剩多少钱」大家都有知情权。
- *
- * 但 `ledger` 是管理层记的账：谁什么时候给了多少、我们自己扣了多少，
- * 那是内部流水，普通用户不该看到别人什么时候充了多少钱。
- * 所以非管理员一律返回 `ledger: []`（**不是删字段**）——前端少一个分支，
- * 直接按空数组渲染就自然什么都不显示。
- */
-async function summarize(
-  ledger: ChargeRow[],
-  used: number | null,
-  err: string | undefined,
-  isAdmin: boolean,
-) {
-  // 一条流水都没有时，用库里的初始充值额兜底，避免显示成 0。
-  // 注意：算 charged_usd 用的是完整流水，收窄只影响返回给前端的那一份。
-  const charged = await currentCharged(ledger);
+/** 账单汇总。调用方已经过 requireApiAdmin，所以流水照给 */
+async function summarize(ledger: ChargeRow[], used: number | null, err: string | undefined) {
+  // 没流水就是 0（不再有「初始充值额」兜底），页面上会提示先记一笔
+  const charged = currentCharged(ledger);
   const remaining = used === null ? null : Math.round((charged - used) * 10000) / 10000;
   return {
     used_usd: used,
     charged_usd: charged,
     remaining_usd: remaining,
-    ledger: isAdmin ? ledger : [],
+    ledger,
     fallback_initial: !ledger.length,
     usage_source: used === null ? "unavailable" : "upstream",
     ...(err ? { usage_error: err } : {}),
@@ -62,22 +48,26 @@ async function summarize(
 }
 
 /**
- * 当前账单（已用 / 充值额 / 估算余额）。
- * 登录即可读；但流水明细 ledger 只对管理员返回（见 summarize 的注释）。
+ * 当前账单（已用 / 充值额 / 估算余额 / 流水）。**仅管理员**。
+ *
+ * 这里同时会把「待定」金额结掉：没配单价的调用只能靠上游累计花费做差值估算，
+ * 而那就必须查一次上游——所以管理员打开账单是这件事唯一的触发点（见 meter.ts 文件头）。
  */
 export async function GET(req: NextRequest) {
   if (!statsEnabled()) return statsDisabled();
-  const { user, error } = await requireApiUser(req);
+  const { error } = await requireApiAdmin(req);
   if (error) return error;
 
   // ?recheck=1 才真的去问上游；默认也查，但前端可以靠 Cache-Control 少打几次
   const recheck = req.nextUrl.searchParams.get("recheck") === "1";
-  const isAdmin = user.role === "admin";
 
   try {
+    // 先结算再读流水：刚按差值结出来的金额要立刻出现在页面上。
+    // 不单独调 fetchUsage：settleOnce 已经查过上游并推进了快照，再查一次是白跑。
+    await settleOnce();
     const ledger = await loadLedger();
     const usage = await fetchUsage();
-    const res = Response.json(await summarize(ledger, usage.used_usd, usage.error, isAdmin));
+    const res = Response.json(await summarize(ledger, usage.used_usd, usage.error));
     // 上游结果放宽缓存，避免每次开控制台都打一次
     res.headers.set("Cache-Control", recheck ? "no-store" : "private, max-age=60");
     return res;
@@ -108,8 +98,7 @@ export async function POST(req: NextRequest) {
   try {
     if (typeof body.set === "number" && Number.isFinite(body.set)) {
       const ledger = await loadLedger();
-      // 一条流水都没有时要拿「初始充值额」做基准，它在库里，所以要 await
-      const current = ledger.length ? sumCharged(ledger) : await currentCharged(ledger);
+      const current = currentCharged(ledger);
       const diff = Math.round((body.set - current) * 10000) / 10000;
       if (Math.abs(diff) < 0.0001) {
         return Response.json({ ok: true, changed: false });
@@ -123,8 +112,7 @@ export async function POST(req: NextRequest) {
 
     const ledger = await loadLedger();
     const usage = await fetchUsage();
-    // 走到这里的都是管理员（上面 requireApiAdmin 拦过），流水照给
-    return Response.json(await summarize(ledger, usage.used_usd, usage.error, true));
+    return Response.json(await summarize(ledger, usage.used_usd, usage.error));
   } catch (e) {
     return jsonError(500, "调整充值额失败", (e as Error).message);
   }
@@ -144,8 +132,7 @@ export async function DELETE(req: NextRequest) {
     await deleteCharge(id);
     const ledger = await loadLedger();
     const usage = await fetchUsage();
-    // 走到这里的都是管理员（上面 requireApiAdmin 拦过），流水照给
-    return Response.json(await summarize(ledger, usage.used_usd, usage.error, true));
+    return Response.json(await summarize(ledger, usage.used_usd, usage.error));
   } catch (e) {
     return jsonError(500, "撤回失败", (e as Error).message);
   }

@@ -196,3 +196,21 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
   .wide-only { display: none; }
 }
 `;
+
+/**
+ * 用量信息页顶部「额度」区块专用的样式。
+ *
+ * 为什么不并进 css：css 是 dashboard / admin / records 三页共用的一份，
+ * 管理页用不着进度条，塞进去只会让那份越滚越大。这里单独导出，只有 dashboard 引用。
+ */
+export const quotaCss = `
+/* ---- 我的额度：进度条 ---- */
+.qbar { position: relative; height: 8px; border-radius: 999px; background: #eef1f4;
+        overflow: hidden; margin: 4px 0 12px; }
+.qbar-fill { height: 100%; width: 0; border-radius: 999px; background: #1a7f37;
+             transition: width .3s ease; }
+/* 到顶 / 超了：变红，和「已用 >= 限额」的拦截状态对上 */
+.qbar-full .qbar-fill { background: #cf222e; }
+.quota .val { font-variant-numeric: tabular-nums; }
+.quota .val.warn { color: #cf222e; }
+`;
