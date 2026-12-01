@@ -140,8 +140,3 @@ export async function priceCost(
 export function round6(n: number): number {
   return Math.round(n * 1_000_000) / 1_000_000;
 }
-
-/** 面板「按模型」用的单价快照，仅供展示参考 */
-export function currentPriceTable(): Map<string, Price> {
-  return cache?.table ?? new Map();
-}

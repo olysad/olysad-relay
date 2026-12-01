@@ -3,11 +3,13 @@ import { dashboardAuthorized, unauthorized } from "@/lib/apiAuth";
 import {
   addCharge,
   deleteCharge,
-  fetchBillingUsage,
   loadLedger,
   sumCharged,
   type ChargeRow,
 } from "@/lib/billing";
+// 查上游已用金额走 upstream.ts：面板账单和调用金额统计（meter.ts）共用同一个
+// 上游接口，两边都只依赖 upstream.ts，互不 import，改坏一边不影响另一边。
+import { fetchUpstreamUsage } from "@/lib/upstream";
 import {
   AIHUBMIX_API_KEY,
   AIHUBMIX_BILLING_HDR,
@@ -53,7 +55,7 @@ export async function GET(req: NextRequest) {
 
   try {
     const ledger = await loadLedger();
-    const usage = await fetchBillingUsage(
+    const usage = await fetchUpstreamUsage(
       billingTarget(),
       AIHUBMIX_API_KEY,
       AIHUBMIX_BILLING_HDR,
@@ -104,7 +106,7 @@ export async function POST(req: NextRequest) {
     }
 
     const ledger = await loadLedger();
-    const usage = await fetchBillingUsage(billingTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
+    const usage = await fetchUpstreamUsage(billingTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
     return Response.json(summarize(ledger, usage.used_usd, usage.error));
   } catch (e) {
     return Response.json({ error: (e as Error).message }, { status: 500 });
@@ -124,7 +126,7 @@ export async function DELETE(req: NextRequest) {
   try {
     await deleteCharge(id);
     const ledger = await loadLedger();
-    const usage = await fetchBillingUsage(billingTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
+    const usage = await fetchUpstreamUsage(billingTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
     return Response.json(summarize(ledger, usage.used_usd, usage.error));
   } catch (e) {
     return Response.json({ error: (e as Error).message }, { status: 500 });

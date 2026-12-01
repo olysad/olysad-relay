@@ -12,11 +12,15 @@ const HOP_BY_HOP = new Set([
   "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
 ]);
 
-function extractToken(req: NextRequest, segs: string[]): { ok: boolean; segs: string[] } {
-  if (!RELAY_TOKEN) return { ok: true, segs };
-  if (req.headers.get("x-relay-token") === RELAY_TOKEN) return { ok: true, segs };
-  if (segs[0] === RELAY_TOKEN) return { ok: true, segs: segs.slice(1) };
-  return { ok: false, segs };
+// 只属于本服务、不该给上游看的 header。跟逐跳头分开列：这里的头语义上能转发，
+// 只是得由我们扣下。
+const RELAY_HEADER_DENY = new Set(["x-relay-token"]);
+
+function extractToken(req: NextRequest, segs: string[]): { authorized: boolean; segs: string[] } {
+  if (!RELAY_TOKEN) return { authorized: true, segs };
+  if (req.headers.get("x-relay-token") === RELAY_TOKEN) return { authorized: true, segs };
+  if (segs[0] === RELAY_TOKEN) return { authorized: true, segs: segs.slice(1) };
+  return { authorized: false, segs };
 }
 
 function clientIp(req: NextRequest): string | null {
@@ -30,17 +34,26 @@ function clientIp(req: NextRequest): string | null {
 async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] }> }) {
   const started = Date.now();
   const { path } = await ctx.params;
-  const { ok, segs } = extractToken(req, path ?? []);
+  const { authorized, segs } = extractToken(req, path ?? []);
 
-  if (!ok) {
+  if (!authorized) {
+    // 浏览器的 CORS 预检故意不带鉴权头（也不该带）。这里直接回空的 204，
+    // 让预检通过；不转发上游、不写库。
+    if (req.method === "OPTIONS") {
+      return new Response(null, { status: 204 });
+    }
     return Response.json({ error: "relay token required" }, { status: 401 });
   }
 
   const upstreamUrl = `${relayTarget()}/${segs.join("/")}${req.nextUrl.search}`;
 
+  // 调用方自带的 header 原样转发，但 relay 自己的口令不离开本服务：
+  // 上游拿到 x-relay-token 既没有用，还会跟着日志/报错散到别处。
   const headers = new Headers();
   req.headers.forEach((v, k) => {
-    if (!HOP_BY_HOP.has(k.toLowerCase())) headers.set(k, v);
+    const key = k.toLowerCase();
+    if (HOP_BY_HOP.has(key) || RELAY_HEADER_DENY.has(key)) return;
+    headers.set(k, v);
   });
 
   const hasBody = !["GET", "HEAD"].includes(req.method);

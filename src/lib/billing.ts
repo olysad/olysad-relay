@@ -70,11 +70,5 @@ export async function deleteCharge(id: number): Promise<void> {
   if (error) throw new Error(error.message);
 }
 
-/* ---------------- 查上游已用金额 ---------------- */
-
-/**
- * 账单面板查上游已用金额。
- * 实现在 upstream.ts —— 调用金额统计（meter.ts）也要用同一个上游接口，
- * 两边都只依赖 upstream.ts，互不 import，改坏一边不影响另一边。
- */
-export { fetchUpstreamUsage as fetchBillingUsage, type UpstreamUsage } from "./upstream";
+// 查上游已用金额不在本文件：实现在 upstream.ts，账单接口和金额统计（meter.ts）
+// 都直接调那里，互不 import，改坏一边不影响另一边。

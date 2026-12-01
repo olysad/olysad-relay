@@ -52,8 +52,13 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
 .dim { color: #8b949e; font-size: 13px; }
 
 /* 账单 */
-.billhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
-.billhead h2 { margin: 0; }
+/* 标题 + 右侧控件的一行。标题永远不许被挤压换行：
+   手机上宽度不够时让右边那块换到下一行，而不是把「已配置」压成两行。 */
+.billhead { display: flex; justify-content: space-between; align-items: center;
+            gap: 10px 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.billhead h2 { margin: 0; white-space: nowrap; flex: none; }
+/* 右侧控件块：能排一排就排一排，放不下整体掉到下一行 */
+.billhead > *:not(h2) { margin-left: auto; }
 .bill .cards { margin-bottom: 12px; }
 .val.neg { color: #cf222e; }
 .note { background: #fff8e1; border: 1px solid #f0d58c; border-radius: 6px;
@@ -119,8 +124,10 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
 .link:hover { text-decoration: underline; }
 
 /* ---- 已配置列表的搜索框 ---- */
-.searchwrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.search { width: 240px; max-width: 60vw; height: 32px; padding: 0 10px;
+.searchwrap { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap;
+              min-width: 0; }
+/* 输入框可以被压窄（150px 起），但不会再撑破标题那一行 */
+.search { flex: 1 1 180px; width: auto; min-width: 150px; max-width: 260px; height: 32px; padding: 0 10px;
           border: 1px solid #d8dee4; border-radius: 6px; background: #fff;
           font-size: 13px; color: #1f2328; }
 .search:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
@@ -129,8 +136,15 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
 .search::-webkit-search-cancel-button { -webkit-appearance: none; }
 .search::-webkit-search-decoration { -webkit-appearance: none; }
 .searchcount { font-size: 12px; color: #8b949e; white-space: nowrap; }
-@media (max-width: 640px) {
-  .search { width: 100%; max-width: none; }
+/* 手机：视口不到 520 时（大致就是竖屏手机），标题和搜索框各占一整行，
+   搜索框铺满。不要用 .searchwrap{width:100%} 那种写法——它在 640 以下也会生效，
+   连 iPad 竖屏这种其实放得下的宽度都硬拆成两行。 */
+@media (max-width: 520px) {
+  body { padding: 20px 12px; }
+  section { padding: 14px 14px; }
+  .billhead { align-items: flex-start; }
+  .billhead > *:not(h2) { margin-left: 0; flex: 1 1 100%; }
+  .search { flex: 1 1 auto; width: 100%; max-width: none; min-width: 0; }
   .searchwrap { width: 100%; }
 }
 

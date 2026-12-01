@@ -113,11 +113,19 @@ export async function settleOnce(knownUsedUsd?: number | null): Promise<SettleRe
     // 上游用量回退（重置或人工调整）：把基准拉回到上游的值，已经登记的金额不动
     if (used + MIN < snap.used_usd) {
       console.warn(`[meter] 上游用量回退 ${snap.used_usd} → ${used}，已重置记账基准（已有记录金额保留）`);
-      await adminClient()
+      // 跟下面推进快照一样要检查结果：并发时 seq 已被别人推进的话这里是 0 行，
+      // 静默吞掉会让人误以为基准已经拉回去了。
+      const { data: reset, error: resetErr } = await adminClient()
         .from(SNAP_TABLE)
         .update({ seq: snap.seq + 1, used_usd: used, sampled_at: new Date().toISOString() })
         .eq("id", 1)
-        .eq("seq", snap.seq);
+        .eq("seq", snap.seq)
+        .select("seq");
+      if (resetErr) {
+        console.error("[meter] 回退时更新快照失败:", resetErr.message);
+      } else if (!reset?.length) {
+        console.warn(`[meter] 回退时快照已被并发结算推进（seq ${snap.seq} 已过时），下一轮会重新判定`);
+      }
       return { budget: 0, settled: pricedSettled, settledUsd: pricedUsd };
     }
 
@@ -125,11 +133,28 @@ export async function settleOnce(knownUsedUsd?: number | null): Promise<SettleRe
     // 余额 = 上游真实花费 − 已经登记过的金额。只给「没单价」的调用估算用。
     const budget = round6(used - allocated);
 
-    // 上一次结算已经把快照推到最新，这次没有新增消耗就不用再动
-    await adminClient()
+    // 推进快照带乐观锁（seq）：并发时如果别人已经推进过，这次受影响 0 行，
+    // 说明我们手里这份快照已经过时，本轮算出的 budget 是拿旧基准算的，
+    // 再按它分配就会和另一路结算把同一笔余额重复登记上去 —— 这一轮只交出
+    // 按单价结掉的结果，余额留给下一次（快照是幂等的，下次读新值会自然收敛）。
+    //
+    // .select() 不能省：Supabase 不 select 时只回 error、拿不到受影响行数，
+    // 被并发抢先时看起来和成功一样，等于乐观锁根本没生效。
+    const { data: advanced, error: advanceErr } = await adminClient()
       .from(SNAP_TABLE)
       .update({ seq: snap.seq + 1, used_usd: used, sampled_at: new Date().toISOString() })
-      .eq("id", 1);
+      .eq("id", 1)
+      .eq("seq", snap.seq)
+      .select("seq");
+    if (advanceErr) {
+      // 写失败（网络 / 权限等）：快照没推进，也不分配，下次重来
+      console.error("[meter] 推进快照失败，本轮不分配余额:", advanceErr.message);
+      return { budget: 0, settled: pricedSettled, settledUsd: pricedUsd };
+    }
+    if (!advanced?.length) {
+      console.warn(`[meter] 快照已被并发结算推进（seq ${snap.seq} 已过时），本轮不分配余额`);
+      return { budget: 0, settled: pricedSettled, settledUsd: pricedUsd };
+    }
 
     let settledN = pricedSettled;
     let settledUsd = pricedUsd;

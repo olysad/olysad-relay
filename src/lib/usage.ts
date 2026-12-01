@@ -73,7 +73,9 @@ export interface StatsSummary {
   total_completion_tokens: number;
   avg_duration_ms: number;
   error_calls: number;
-  /** 周期内已结清金额之和（美元）；有些调用还没结清，见 cost_pending */
+  /** 周期内已结清金额之和（美元）；有些调用还没结清，见 cost_pending。
+   *  面板上的「花费（估算）」卡片就是用这个值，跟着 1/7/30 天周期走，
+   *  口径和同一排的调用次数、tokens 完全一致。 */
   total_cost_usd: number;
   /** 周期内还没结清（金额待定）的调用数 */
   cost_pending: number;
@@ -144,6 +146,10 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
   // 不会因为缺日子把整体挤在一坨
   for (const d of recentDays(days)) byDay.set(d, { calls: 0, total_tokens: 0 });
 
+  // 周期窗口的起止日（东八区）。下面多拉了一天是为了防时区把边缘记录漏掉，
+  // 所以这里要再按天卡一次：夜里多拉的「前一天」不能混进本周期的金额和待定里。
+  const windowDays = new Set(recentDays(days));
+
   let prompt = 0, completion = 0, dur = 0, errors = 0;
   let cost = 0, costPending = 0;
 
@@ -154,12 +160,16 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
     completion += r.completion_tokens ?? 0;
     dur += r.duration_ms ?? 0;
     if ((r.status ?? 200) >= 400) errors++;
-    // 金额：有数字就累加；成功但还没结清的算「待定」（失败请求不算，它没消耗）
-    if (r.cost_usd != null) cost += Number(r.cost_usd);
-    else if (!r.settled_at && (r.status ?? 200) < 400) costPending++;
+    const day = dayKey(r.created_at ?? "");
+    const inWindow = windowDays.has(day);
+    // 金额：有数字就累加；成功但还没结清的算「待定」（失败请求不算，它没消耗）。
+    // 只算落在窗口内的，跟同一排的调用次数「最近 N 天」口径一致。
+    if (inWindow) {
+      if (r.cost_usd != null) cost += Number(r.cost_usd);
+      else if (!r.settled_at && (r.status ?? 200) < 400) costPending++;
+    }
     const m = byModel.get(model) ?? { calls: 0, total_tokens: 0 };
     m.calls++; m.total_tokens += tokens; byModel.set(model, m);
-    const day = dayKey(r.created_at ?? "");
     if (day) {
       const d = byDay.get(day) ?? { calls: 0, total_tokens: 0 };
       d.calls++; d.total_tokens += tokens; byDay.set(day, d);

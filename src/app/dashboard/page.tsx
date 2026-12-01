@@ -37,6 +37,8 @@ const costText = (r) => {
   return r.cost_usd === null || r.cost_usd === undefined ? '—' : money(r.cost_usd);
 };
 const fmt = (n) => n >= 1e6 ? (n/1e6).toFixed(2)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'k' : String(n);
+/** 花费卡片的标题跟着统计周期变：1 天 / 7 天 / 30 天（一个月） */
+const costLabel = (days) => days === 1 ? '今日花费（估算）' : '最近 ' + days + ' 天花费（估算）';
 
 async function load(days) {
   // 记住当前周期，「刷新」按钮按这个周期重新拉
@@ -58,6 +60,9 @@ async function load(days) {
   $('ptok').textContent = fmt(s.total_prompt_tokens);
   $('ctok').textContent = fmt(s.total_completion_tokens);
   $('dur').textContent = fmt(s.avg_duration_ms) + 'ms';
+  // 「花费（估算）」跟着 1/7/30 天周期走，跟同一排的调用次数、tokens 是同一个口径；
+  // 标题里的周期数字和待定计数一起换，免得用户以为数字没变
+  $('cost-lbl').textContent = costLabel(days);
   $('cost').textContent = money(s.total_cost_usd) + (s.cost_pending ? ' +' + s.cost_pending + ' 待定' : '');
   $('errs').textContent = fmt(s.error_calls);
 
@@ -275,7 +280,7 @@ function DataView() {
           <div className="card"><div className="lbl">输入 tokens</div><div className="val" id="ptok">-</div></div>
           <div className="card"><div className="lbl">输出 tokens</div><div className="val" id="ctok">-</div></div>
           <div className="card"><div className="lbl">平均耗时</div><div className="val" id="dur">-</div></div>
-          <div className="card"><div className="lbl">花费（估算）</div><div className="val" id="cost">-</div></div>
+          <div className="card"><div className="lbl" id="cost-lbl">最近 7 天花费（估算）</div><div className="val" id="cost">-</div></div>
           <div className="card"><div className="lbl">失败次数</div><div className="val" id="errs">-</div></div>
         </div>
 
