@@ -1,4 +1,5 @@
 import { NextRequest, after } from "next/server";
+import { notFoundDocument } from "@/app/_components/notFoundPage";
 import { RELAY_TOKEN, relayTarget, statsEnabled } from "@/lib/config";
 import { trackCall } from "@/lib/usage";
 import { teeForUsage } from "@/lib/stream";
@@ -45,6 +46,52 @@ const HOP_BY_HOP = new Set([
 //     顺手带上的东西也挡在门外（它本来也不带密钥了，鉴权不认它）。
 // 按原样拼小写比较，来源是 req.headers.forEach 给出的（它已经统一小写）。
 const REQUEST_HEADER_DENY = new Set(["x-relay-key", "authorization"]);
+
+/**
+ * 这次请求是不是「浏览器在找一个网页」，而不是「程序在调接口」？
+ *
+ * 起因：这个 catch-all 路由几乎吃掉了所有没人认领的路径，以前一律回
+ * `{"error":"invalid or missing relay key"}` 的 401，于是用户手滑打错个网址，
+ * 屏幕上就是一坨白色 JSON——看着像站点挂了。
+ *
+ * 判定只认两个信号，都必须是「一看就是浏览器」的：
+ *   1. Accept 头里明确声明要 HTML（浏览器地址栏直接访问就是这个值），且
+ *      **不**把 JSON 排在前面——OpenAI 兼容客户端一般发 Accept: application/json；
+ *   2. 不带 Authorization 头。带了就说明是程序在调接口，哪怕它 Accept 写了 HTML
+ *      也按接口处理：它期待的是能解析的错误体。
+ *
+ * 注意这里**不**改变鉴权结果的语义：认成网页时也不许放行，只是把 401 换成 404 页面。
+ * 真正的门在下面 extractToken，没变。
+ *
+ * 代价认清楚：探测者从此能靠「回 HTML 还是回 JSON」区分「浏览器在找网页」
+ * 和「API 调用被拒」。但这两种请求本来就长得不一样（Accept / Authorization 就摆在头上），
+ * 区分它们不泄露任何密钥或内部路径，是值得的取舍。
+ */
+function wantsHtml(req: NextRequest): boolean {
+  if (req.headers.get("authorization")) return false;
+  const accept = (req.headers.get("accept") ?? "").toLowerCase();
+  if (!accept.includes("text/html")) return false;
+  // "application/json, text/html" 这种 JSON 优先的仍按接口处理
+  const jsonAt = accept.indexOf("application/json");
+  const htmlAt = accept.indexOf("text/html");
+  return jsonAt === -1 || jsonAt > htmlAt;
+}
+
+/**
+ * 渲染 404 页面（浏览器找网页时用）。
+ *
+ * 直接拿 _components/notFoundPage.ts 里的完整 HTML 文档回出去——
+ * 和 app/not-found.tsx 是同一份内容，改一处两边一起变。
+ *
+ * 为什么不用 React 渲染：route handler 里引用 react-dom/server 会被
+ * Next 直接拒绝构建，那边的报错写得明白。纯字符串这条路没有这个限制。
+ */
+function htmlNotFound(): Response {
+  return new Response(notFoundDocument(), {
+    status: 404,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
 
 /** 鉴权结果：keyId / userId 是命中库里的哪把密钥、属于谁（全局令牌时为 null） */
 interface Authz {
@@ -188,6 +235,14 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     // 其余一律记一笔。超了就 429——文案还是那句 401 的，免得给探测者额外信号。
     const bad = hitRateLimit("relay:invalid-key", INVALID_KEY_RATE_PER_MINUTE);
     if (!bad.allowed) return tooManyRequests(bad.resetInSeconds);
+
+    // 浏览器在找网页（地址栏直接访问 / 打错网址）：给 404 页面，
+    // 别再甩一坨 JSON 出去。接口调用方仍然走下面原来的 401。
+    // 状态码用 404 而不是 401：「这个地址没有东西」对浏览器是准确的说法。
+    // （顺带一提：本路由的 401 不带 WWW-Authenticate，所以其实不会触发
+    //   浏览器的登录弹窗；真正的问题是纯 JSON 在浏览器里没法看。）
+    if (wantsHtml(req)) return htmlNotFound();
+
     return Response.json({ error: "invalid or missing relay key" }, { status: 401 });
   }
 

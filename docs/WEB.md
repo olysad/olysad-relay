@@ -18,8 +18,52 @@
 > 补缺清单也是同一件事，分两个页面纯属来回跳；② 缺价清单是**跨全站**的
 > （别人在用哪些模型、调用多频繁），能反推业务量，不该让普通用户看到。
 >
-> 现在访问 `/dashboard/pricing` 会落到 LLM 转发路由 `[...path]`，
-> 回 `401 {"error":"invalid or missing relay key"}`——**页面没了，不是 bug**。
+> 现在在浏览器里访问 `/dashboard/pricing` 会看到 **404 页面**（「这个页面不存在」）；
+> 用 `curl` 之类不带 `Accept: text/html` 的方式访问才会落到 LLM 转发路由
+> `[...path]`，回 `401 {"error":"invalid or missing relay key"}`——**页面没了，不是 bug**。
+> 分流规则见下面「404 与错误页」。
+
+## 404 与错误页
+
+**页面找不到时，浏览器看到的是 404 页面，接口调用方收到的仍然是 JSON 401。**
+
+起因：`[...path]` 这个 catch-all 路由几乎吃掉所有没人认领的路径。以前它一律回
+`{"error":"invalid or missing relay key"}`，于是用户在地址栏打错一个网址，
+屏幕上就是一坨白色 JSON，看着像站点挂了。
+
+现在的判定在 `[...path]/route.ts` 的 `wantsHtml()`：
+
+| 请求长什么样 | 回什么 |
+| --- | --- |
+| 带 `Accept: text/html`，**不**带 `Authorization`，且 JSON 没排在 HTML 前面 | `404` + 404 页面（`text/html`） |
+| 带 `Authorization`（不管 Accept 写啥） | `401` JSON，和以前一致 |
+| `Accept` 里 `application/json` 排在 `text/html` 前面 | `401` JSON |
+| 不带 Accept、只有 `*/*`（多数 CLI / SDK） | `401` JSON |
+
+**鉴权语义没有变**：认成「网页」也绝不放行，只是把 401 换成 404 页面。
+真正的门在 `extractToken`，没动。
+
+404 页面的内容只有一份来源：`src/app/_components/notFoundPage.ts`。
+- `src/app/not-found.tsx` 把同一份 HTML 装进 React，给 Next 自己匹配不到的**页面级**路径用
+  （这类响应走根布局，顶栏会正常显示）；
+- `[...path]/route.ts` 里的 `notFoundDocument()` 直接回完整 HTML 文档
+  （走这条路的响应不经过根布局，所以那份文档自带 `<html>` 和样式）。
+
+> 为什么不做成 React 组件统一渲染：route handler 里引用 `react-dom/server`
+> 会被 Next 直接拒绝构建。两处各写一份又迟早走样，所以退化成一个共享的字符串。
+
+站点图标和 `robots.txt`：
+
+| 文件 | 生成的路径 | 说明 |
+| --- | --- | --- |
+| `src/app/icon.png` | `/icon.png` | 512px 主图标，Next 自动注入 `<link rel="icon">` |
+| `src/app/apple-icon.png` | `/apple-icon.png` | 180px，iOS 添加到主屏用 |
+| `src/app/favicon.ico` | `/favicon.ico` | 16/32/48 三尺寸兜底 |
+| `src/app/robots.ts` | `/robots.txt` | 放行 `/`，屏蔽 `/admin` `/console` `/dashboard` `/api/` `/v1/` `/v1beta/` |
+
+> `robots.txt` 里的 disallow **只是「请别爬」，不是访问控制**——
+> 真正的门仍然是网关鉴权。它存在的意义是：以前没有这个文件，
+> 爬虫打过来会落到 `[...path]` 拿到 401 JSON，被当成站点坏了。
 
 ## `/console` 控制台 —— 管自己的密钥
 

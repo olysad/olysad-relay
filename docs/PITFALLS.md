@@ -68,6 +68,22 @@
 要真正掐时间，得**同时**把超时传进 `fetch` 和在外面 race 一个硬时限。
 另外 `Promise.race` 里那个 `setTimeout` 用完记得 `clearTimeout`，不然请求一多就攒一堆待触发定时器。
 
+**Route Handler 里不能引用 `react-dom/server`（2026-12 真实踩过）**。想在 `[...path]/route.ts`
+里渲染一个 React 组件当 404 页面，写了 `renderToStaticMarkup`，`next build` 直接拒绝：
+
+```
+You're importing a component that imports react-dom/server.
+```
+
+`tsc --noEmit` 不报错，**只有 build 才会拦**——所以改完路由一定要跑一次 `pnpm build`，
+别只看类型检查过了就放心。解决办法：把页面内容抽成纯字符串
+（`src/app/_components/notFoundPage.ts`），组件和 route handler 各取所需。
+
+**重命名路径后记得重新核对相对导入**。`notFoundPage.ts` 建在 `_components/` 里，
+却写了 `from "./_components/styles"`，编译报 `Module not found`。
+移动文件时，`./x` 和 `../x` 这种相对导入最容易出错，而且报错信息指向的是**引用方**不是定义方，
+要按 import trace 往上找。
+
 **别在 Next.js Route Handler 里指望「头名严格区分大小写」**。`Request.headers` 是标准 `Headers`，
 会把头名归一化成小写、同名头合并成 `"a, b"`（`Authorization` 也被归一化成小写 `authorization`）；
 原始头名只在 undici 的 `#private` 字段里，

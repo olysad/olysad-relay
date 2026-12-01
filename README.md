@@ -59,8 +59,7 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 | --- | --- |
 | 调 API、传图片、接入客户端 | 本文「调用方式」「传图片」 |
 | 部署到 Vercel、开管理员、配域名 | 本文「部署」 |
-| 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) |
-| 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
+| 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) || 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
 | 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
 | **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
 | 搞懂代码结构、模块依赖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
@@ -391,6 +390,20 @@ done | sort | uniq -c
 # 8) 安全：公开的 ping 不能泄露上游地址
 curl -s https://你的域名/api/ping
 #   期望只有 {"ok":true,"stats":"...","time":"..."}，绝不能有上游域名
+
+# 9) 站点图标与 robots.txt：必须可达（以前会被 catch-all 网关拦成 401）
+for p in /robots.txt /icon.png /apple-icon.png /favicon.ico; do
+  curl -s -o /dev/null -w "$p %{http_code}\n" https://你的域名$p
+done
+#   期望四条全是 200
+
+# 10) 浏览器打错网址应当看到 404 页面，而不是一坨 JSON
+curl -s -H 'Accept: text/html' -o /dev/null -w '%{http_code} %{content_type}\n' https://你的域名/随便一个不存在的路径
+#   期望：404 text/html
+
+# 11) 但接口路径的鉴权行为不能变：仍然必须是 JSON 401
+curl -s https://你的域名/v1/models
+#   期望：{"error":"invalid or missing relay key"}，且是 application/json
 ```
 
 > 限流是**进程内计数**（见「[安全与限流](docs/SECURITY.md)」），多实例部署时实际放行量是
