@@ -569,22 +569,46 @@ async function resetFeeTiers() {
  */
 const TAB_KEY = 'olysad-admin-tab';
 
+/**
+ * 切到某个板块。**这个函数绝不能抛错、也绝不能递归**。
+ *
+ * ⚠️ 2026-12-01 线上事故：这里原来是
+ *     if (!found) return showTab('bill', { writeHash: false });
+ *   名字对不上就递归回落到 'bill'。只要 'bill' 也匹配不到（DOM 还没就绪、
+ *   localStorage 存了个旧名字、hash 被手改），就**无限递归 → RangeError 栈溢出**。
+ *   脚本一挂，init() 后半截（loadSettings / loadPricesPage / 所有 addEventListener）
+ *   全都不执行 —— 表现是「单价模块一直加载中、计算器不自动算、按钮全没反应」。
+ *   一个崩点，两个症状。
+ *
+ * 现在改成：找不到就退到**第一块面板**，纯循环、不递归、出错也只影响切 Tab。
+ */
 function showTab(name, opts) {
-  const tabs = document.querySelectorAll('#adm-tabs .tab');
-  const panels = document.querySelectorAll('[data-panel]');
-  let found = false;
-  tabs.forEach(t => {
-    const on = t.dataset.tab === name;
-    t.classList.toggle('active', on);
-    if (on) found = true;
-  });
-  // 名字不认识（手改了 hash）：回落到第一个，别让页面全空
-  if (!found) return showTab('bill', { writeHash: false });
-  panels.forEach(p => p.classList.toggle('active', p.dataset.panel === name));
-  if (!opts || opts.writeHash !== false) {
-    try { history.replaceState(null, '', '#' + name); } catch (e) { /* 不给写就算了 */ }
+  try {
+    const tabs = document.querySelectorAll('#adm-tabs .tab');
+    const panels = document.querySelectorAll('[data-panel]');
+    // 一个 tab 都没有（DOM 还没就绪 / 被别的东西清了）：什么都不做，别折腾
+    if (!tabs.length) return;
+
+    // 名字不认识：退到第一个 tab 的 data-tab，**不递归**
+    let target = name;
+    let found = false;
+    tabs.forEach(t => { if (t.dataset.tab === target) found = true; });
+    if (!found) target = tabs[0].dataset.tab || 'bill';
+    // 退过去之后还是不认识，也只能作罢（防御，理论上到不了）
+    if (!target) return;
+
+    tabs.forEach(t => t.classList.toggle('active', t.dataset.tab === target));
+    panels.forEach(p => p.classList.toggle('active', p.dataset.panel === target));
+
+    if (!opts || opts.writeHash !== false) {
+      try { history.replaceState(null, '', '#' + target); } catch (e) { /* 不给写就算了 */ }
+    }
+    // 存**真正生效的** target，不是传进来的 name——否则下次读出来还是那个坏名字
+    try { localStorage.setItem(TAB_KEY, target); } catch (e) { /* 无痕模式会拦，忽略 */ }
+  } catch (e) {
+    // 切 Tab 失败不该拖垮整页脚本
+    console.error('[admin] 切换板块失败:', e);
   }
-  try { localStorage.setItem(TAB_KEY, name); } catch (e) { /* 无痕模式会拦，忽略 */ }
 }
 
 function initTabs() {
@@ -1725,25 +1749,44 @@ function boot() {
   init();
 }
 
+/**
+ * 按模块隔离的初始化：**一个模块崩了不能连累别的**。
+ *
+ * ⚠️ 2026-12-01 线上事故的教训：init() 原来是一长串裸调用，
+ *    前面某一句抛错（那次是 showTab 无限递归），后面的服务费计算器、单价明细、
+ *    账单、用户管理**全部不执行**，也没人知道——页面就是「全都加载中、按钮没反应」。
+ *    现在每块包在 safeInit 里，坏一块只坏一块，其余照常，并且控制台能看出是哪块。
+ */
+function safeInit(label, fn) {
+  try {
+    fn();
+  } catch (e) {
+    console.error('[admin] 初始化「' + label + '」失败，其他模块继续:', e);
+  }
+}
+
 function init() {
-  initTabs();
-  loadSettings();
+  safeInit('板块 Tab', initTabs);
+  safeInit('站点设置', loadSettings);
 
   /* ---- 收费管理 ---- */
+  safeInit('模型单价-数据源', () => {
   $('save-src').addEventListener('click', saveSource);
   $('f-src').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); saveSource(); }
   });
   $('sync-refresh').addEventListener('click', refreshPrices);
+  });
 
   /* ---- 模型单价明细 ---- */
+  safeInit('模型单价-明细', () => {
   // 搜索：边打字边筛；Esc 清空恢复全部
   $('search').addEventListener('input', applySearch);
   $('search').addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { $('search').value = ''; applySearch(); }
   });
   $('btn-save').addEventListener('click', savePrice);
-  $('btn-cancel').addEventListener('click', resetForm);
+  $('btn-cancel').addEventListener('click', resetPriceForm);
   ['f-model', 'f-prompt', 'f-completion', 'f-note'].forEach((id) => {
     $(id).addEventListener('input', refreshFieldStates);
     $(id).addEventListener('keydown', (e) => {
@@ -1760,14 +1803,18 @@ function init() {
   });
   setMode('new');
   loadPricesPage();
+  });
 
   /* ---- 服务费计算器 ---- */
+  safeInit('收费管理-服务费计算器', () => {
   $('fee-amount').addEventListener('input', runCalc);
   $('fee-add-tier').addEventListener('click', addFeeTier);
   $('fee-save-tiers').addEventListener('click', saveFeeTiers);
   $('fee-reset-tiers').addEventListener('click', resetFeeTiers);
+  });
 
   /* ---- 上游账单 ---- */
+  safeInit('上游账单', () => {
   loadBilling(false);
   $('bill-refresh').addEventListener('click', refreshBilling);
   $('chg-add').addEventListener('click', () => {
@@ -1784,6 +1831,10 @@ function init() {
     $('chg-input').value = '';
   });
 
+  });
+
+  /* ---- 网站设置：上游密钥 + 请求头 ---- */
+  safeInit('网站设置', () => {
   $('save-key').addEventListener('click', save);
   $('clear-key').addEventListener('click', () => clearField('aihubmix_api_key', '上游密钥'));
 
@@ -1808,8 +1859,10 @@ function init() {
   $('f-key').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); save(); }
   });
+  });
 
   /* ---- 用户管理 ---- */
+  safeInit('用户管理', () => {
   // 用户搜索：边打字边筛（跟 pricing 页的模型搜索一样）。
   // Esc 清空并恢复全部——手机上 type=search 自带的叉在某些浏览器不出现，留个键盘退路。
   //
@@ -1865,6 +1918,7 @@ function init() {
   });
 
   loadUsers();
+  });
 }
 
 if (document.readyState === 'loading') {

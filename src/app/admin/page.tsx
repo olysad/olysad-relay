@@ -99,6 +99,7 @@ function AdminView({ username }: { username: string }) {
         */}
         <nav id="adm-tabs" className="tabs" aria-label="管理板块">
           <button type="button" className="tab active" data-tab="bill">上游账单</button>
+          <button type="button" className="tab" data-tab="pricing">模型单价</button>
           <button type="button" className="tab" data-tab="billing">收费管理</button>
           <button type="button" className="tab" data-tab="site">网站设置</button>
           <button type="button" className="tab" data-tab="users">用户管理</button>
@@ -140,10 +141,17 @@ function AdminView({ username }: { username: string }) {
           这是故意的——价格直接关钱，抓错一次自动写库，用户调一晚上你亏一晚上。
           实现见 lib/priceSync.ts 文件头。
         */}
-        <div className="panel" data-panel="billing">
+        {/*
+          ===== 模型单价 =====
+          2026-12 从「收费管理」拆出来单独一个 Tab：
+          单价明细是一张几百行的表，塞在收费管理里会把下面的计算器压到看不见。
+          拆的原则是「数据源 + 刷新 + 明细」本来就是同一条链路（抓 → 比 → 写进这张表），
+          自然归在一起；收费管理只剩「跟钱有关的服务费计算」。
+        */}
+        <div className="panel" data-panel="pricing">
           <section>
             <div className="billhead">
-              <h2>模型费率</h2>
+              <h2>费率来源与刷新</h2>
             </div>
 
             <p className="hint" style={{ margin: "0 0 12px" }}>
@@ -246,6 +254,9 @@ function AdminView({ username }: { username: string }) {
         </section>
           </section>
 
+        </div>
+
+        <div className="panel" data-panel="billing">
           {/*
             ===== 服务费计算器 =====
             纯粹给人看的：输入本金 → 分段累进算出服务费 / 实付。
