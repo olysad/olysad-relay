@@ -1,0 +1,219 @@
+# 架构与代码组织
+
+> 这份文档讲**代码怎么摆、模块之间什么关系、为什么这么切**。
+> 面向改代码的人。功能说明见 [WEB.md](WEB.md)，计费见 [BILLING.md](BILLING.md)。
+
+## 目录结构
+
+```
+src/
+├── app/
+│   ├── [...path]/route.ts          # 核心：转发 + 鉴权 + 记录（只依赖 trackCall）
+│   ├── page.tsx                    # 首页（调用示例 / 登录引导）
+│   ├── layout.tsx                  # 根布局（套站点外壳）
+│   ├── login/page.tsx              # 登录
+│   ├── register/page.tsx           # 注册已关闭的说明页
+│   ├── console/page.tsx            # 控制台：管自己的密钥
+│   ├── dashboard/                  # 用量信息
+│   │   ├── page.tsx                # 概览（卡片 + 图表 + 最近调用）
+│   │   ├── calls/page.tsx          # 记录页（分页 + 筛选）
+│   │   ├── (pricing 已并入 /admin，2026-12 删除)
+│   │   ├── KeyFilter.tsx           # 密钥筛选器（模态下拉）
+│   │   ├── Charts.tsx              # 每日 / 按模型图表
+│   │   └── styles.ts               # 共用内联样式
+│   ├── admin/page.tsx              # 管理面板（仅 admin）：账单 / 密钥 / 用户
+│   ├── _components/                # 站点外壳、侧边栏、登录表单
+│   └── api/
+│       ├── auth/{login,logout,register}/  # 登录 / 退出 / 注册（恒 403）
+│       ├── me/                     # 当前用户
+│       ├── keys/                   # 密钥增删改查
+│       ├── stats/ calls/           # 用量统计与明细（支持 ?key_id=）
+│       ├── billing/ pricing/       # 账单（全限 admin）、单价（改操作限 admin）
+│       ├── balance/                 # 免登录查账号余额 + 这把 key 的用量（只认 Authorization: Bearer）
+│       ├── admin/{settings,users}/ # 站点设置、用户管理（仅 admin）
+│       └── ping/                   # 自检
+└── lib/
+    ├── types.ts      # 共享类型（User / Role / SessionUser）—— 谁都不依赖谁
+    ├── config.ts     # 部署配置集中读取（上游地址、Supabase）
+    ├── auth.ts       # 密码哈希 + 会话签发校验（只依赖 config/types）
+    ├── users.ts      # relay_users 表读写（依赖 auth 的哈希）
+    ├── session.ts    # 会话 → 用户 编排层（auth + users），与 apiAuth 同层
+    ├── apiAuth.ts    # 接口鉴权（requireApiUser / requireApiAdmin）
+    ├── keys.ts       # relay_keys 表：生成 / 查找 / 停用
+    ├── settings.ts   # relay_settings：上游密钥（加密）、单价数据源、服务费阶梯
+    ├── ratelimit.ts  # 进程内限流（免登录接口用）
+    ├── billing.ts    # 账单流水
+    ├── meter.ts      # 调用金额结算（单价优先，差值兜底）
+    ├── pricing.ts    # 模型单价表 + 按 token 算金额
+    ├── priceSync.ts  # 单价自动刷新：抓数据源、解析、比对差异（从不写库）+ SSRF 校验
+    ├── serviceFee.ts # 充值服务费：阶梯校验 + 分段累进计算（只给人看，不参与扣款）
+    ├── stream.ts     # 流式响应 usage 嗅探
+    ├── supabase.ts   # service_role 客户端
+    ├── upstream.ts   # 查上游累计用量（账单和金额结算共用）
+    ├── headers.ts    # 自定义上游请求头（多条，加密存，所有上游请求都带）
+    ├── budget.ts     # 剩余估算余额 + 分配限额的总额校核
+    ├── quota.ts      # 用量限额：判定层（限额、已花、是否超限）
+    ├── selfUsage.ts  # 用量限额：展示层（给 /dashboard 的余额和百分比）
+    └── usage.ts      # 记录、聚合、分页查询、按密钥查用量
+supabase/schema.sql             # 建表语句（全量，新库一次建完）
+supabase/migrations/            # 增量迁移，已有项目按文件名顺序执行
+scripts/hash-password.mjs       # 给首个管理员手工建号时算密码哈希
+```
+
+### 管理页脚本为什么这么注入（2026-12-01 踩坑）
+
+管理页的交互逻辑（搜索、新建账号、限额弹窗……）是一大段用 `String.raw` 写的原生 JS，
+在 `src/app/admin/pageScript.ts`。注入方式踩过两次坑，**别再改回去**：
+
+| 做法 | 结果 |
+| --- | --- |
+| `<script dangerouslySetInnerHTML>` 直接写在 JSX 里 | React 水合对不上 `<script>` 节点，抛 `Minified React error #418`，整页重渲染，**原生事件监听绑在旧 DOM 上，全被冲掉** |
+| `next/script` 的 `<Script>{code}</Script>` | **压根不执行**。next/script 期待 `src` 外链，children 只当兜底提示 |
+| text/plain 哑标签 + 客户端组件取出后插入 | 见 `src/app/admin/AdminBoot.tsx`，当前做法 |
+
+**症状长什么样**（以后看到别奇怪）：用户列表能正常显示（那是 `fetch` + `innerHTML` 重画的），
+但**搜索框打字不筛、保存按钮点了没反应、弹窗关不掉**——所有 `addEventListener` 绑定的都失效。
+而且 Console 里很难看到报错（打开控制台时水合早完成了）。
+
+这个坑是靠 `olysad-test` 仓库的端到端测试抓出来的（页面加载前就挂 `pageerror` 监听），
+只靠肉眼看和 curl 是发现不了的。
+
+### 界面文案不写死上游名字
+
+界面、报错、提示里一律说「**上游**」，不写具体是哪家（`AIHubMix` 只出现在代码注释、
+`README` 的技术说明里，解释计费特性时用）。
+
+理由：上游是可以换的（`RELAY_TARGET` 一改就是另一家）。名字写进界面，以后换家就得
+把文案翻一遍、还容易漏；界面说「上游」则永远对。
+
+- ✅ 「上游账单」「上游密钥」「上游用量查不到」
+- ❌ 「AIHubMix 账单」「AIHubMix 密钥」
+
+> 配置键名和环境变量（`aihubmix_api_key`、`AIHUBMIX_API_KEY`、`aihubmix_billing_header`）
+> 是**数据契约**，不要跟着改——改了老数据和老部署就读不出来。
+> 它们是字符串标识，不显示给用户，留着不影响。
+
+**地址也一样，不只是名字（2026-12-01 真实漏过）**。首页「调用方式」的 curl 示例
+原来拼的是 `${RELAY_TARGET}`，结果**每个匿名访客都能在源码里看到上游域名**
+（`api.aihubmix.com`）——这等于把「你在哪儿进的货」公开了，比名字漏在文案里更严重。
+现在写死成本站自己的域名，**不读任何环境变量**：
+
+- ❌ `curl ${RELAY_TARGET}/v1/chat/completions`（跟着配置变，换上游就跟着漏）
+- ✅ `curl https://你的域名/v1/chat/completions`（写死自己的域名）
+
+**检查口径：`grep -ri "aihubmix" src/app --include="*.tsx"` 应当只剩配置键名。**
+注意 `.next` 里搜到的不算——服务端 chunk 和 API 路由本来就必须知道上游地址，
+那些不发给浏览器；要看的是 `.next/static`（前端可下载的静态资源）必须干净。
+
+### 模块之间怎么解耦
+
+几个功能互相不 import，避免「改坏一个牵连一片」。**依赖必须单向，不能成环**——
+这是硬约束，现在全图无环（改完可以直接扫 `src/lib` 的 import 关系验证）。
+
+**账号体系（单向一条链）**
+
+```
+types.ts        ← 只放共享类型，谁都能依赖它，它不依赖任何人
+   ↑  ↑
+auth.ts  users.ts        auth 只管哈希/签名，users 只管表，互不认识
+   ↘   ↙
+session.ts       ← 唯一编排层：验签（auth）+ 查库（users）
+      ↑
+apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
+```
+
+- **`auth.ts` 不许 import `users.ts`**，**`users.ts` 不许 import `session.ts`**，方向永远朝上。
+- 之前 `auth.ts` 和 `users.ts` 互相 import 过一版，靠 `await import()` 延迟求值「看起来能跑」——
+  但那是运行时炸弹：谁先求值决定模块初始化顺序，出问题极难查。现在是真单向。
+
+**用量限额（判定 / 展示分开）**
+
+```
+转发路由 ──→ quota.ts（limitOfUser → spentByUser → isOverLimit）
+                ↑
+                ├── keys.ts（keyIdsOfUser：这个人名下有哪些密钥）
+                │
+/dashboard ──→ selfUsage.ts（只加余额、百分比这些给人看的派生值）
+/admin 改限额 ──→ budget.ts ──→ billing.ts / upstream.ts
+```
+
+- **`quota.ts` 是判定层，`selfUsage.ts` 是展示层**。后者只 import 前者，不反过来——
+  「会不会被拦」永远只有一处定义，页面上看到的不可能和真实行为不一致。
+- **`budget.ts` 只负责算余额和做分配校核**，不 import `quota.ts`；
+  「谁分配、谁校验」是调用方的事，这样它也能被账单页直接复用。
+- **`keys.ts` 是 `relay_keys` 表的唯一入口**：`keyIdsOfUser` 原来在 `quota.ts` 和 `usage.ts`
+  里各写了一遍 SQL，现在收归一处——同一张表两处各写一遍，改的时候必然漏。
+- **`headers.ts` → `settings.ts` 单向，`settings.ts` 不反向依赖**：键名在 `settings.ts` 里定义
+  （它要把这个键登记进「加密存储」的白名单），`headers.ts` 反过来 import 它。
+  一开始写成反向会成环，已经拆掉。
+
+**用量与计费**
+
+```
+转发路由 ──→ usage.ts ──(动态 import)──→ meter.ts ──→ pricing.ts / upstream.ts ──→ settings.ts
+账单路由 ──→ billing.ts ───────────────────────────────────────→ upstream.ts
+免登录接口 ──→ usage.ts（只调 loadKeyUsage）+ balance.ts（账号余额）
+```
+
+- **转发路由只调 `trackCall()`**，不直接碰计量模块；计量内部出错只丢金额，不影响转发和记录。
+- **`usage.ts` 用动态 import + catch** 调 meter，meter 挂了也不影响写库。
+- **账单和计量各自依赖 `upstream.ts`**，不互相 import：账单功能坏了不影响金额统计，反之亦然。
+- **单价结算完全不碰上游**：上游账单接口连不上时，配了单价的模型照样精确结算。
+- **上游密钥只从 `settings.ts` 读**（数据库 + AES-256-GCM），`upstream.ts` 是唯一的出口。
+- **`balance.ts` 是 `quota.ts` 的又一个调用方**（免登录余额查询走 `limitOfUser` /
+  `spentByUser` / `isOverLimit`），它**不 import `usage.ts`**：余额和用量是两件事，
+  `/api/balance` 在路由层把两者的结果并起来，任意一边坏了不会拖垮另一边。
+  不直接调 `selfUsage.ts` 是因为那边要传 `role`，而角色和额度无关，配一个假角色回去读太别扭。
+
+**API 路由层一律很薄**：解析请求 → 调 `lib/` 里的函数 → 返回。路由里不写 SQL、
+不做业务判断（比如「能不能看这个 key_id」只在 `usage.ts` 的 `buildScope` 一处判断，
+「已花 >= 限额」只在 `quota.ts` 的 `isOverLimit` 一处判断）。
+
+> 现有例外：`/api/pricing` 还直接在路由里写 SQL（早期遗留）。新代码不要再这么写。
+
+### 已知技术债
+
+> 这里记的是「知道不合规、但还没改」的地方，以及**想做但还没做**的改进。
+> 新代码按上面的规矩来；有空时按下面写的方案逐个清掉。
+
+**想做：管理页加个「未结算记录」自检指标**
+
+- 为什么：2026-12 踩过一次——「成功但没 token」的记录掉进分支缝里，
+  永不结算、一直挂在「待定」，是把数字算歪了才发现的。这类问题从界面上很难看出。
+- 做法：管理页「上游账单」旁边显示一行「最近 7 天未结算 N 条」，
+  N 超过阈值（比如 50）标红。数据直接查 `relay_usage` 里 `settled_at is null` 的行。
+- 更进一步的告警：单个模型连续 N 次都没 token（说明上游这个模型不带 usage），
+  也该提一句——不然每次调用都白算钱。
+
+**`/api/pricing` 在路由层写 SQL**（唯一一处，2026-12 记录）
+
+- 位置：`src/app/api/pricing/route.ts`。`GET` 里直接 `adminClient().from("relay_usage")`
+  查「最近 30 天用过但没配单价的模型」，`POST` / `DELETE` 里直接写 `relay_pricing`。
+- 违反的规矩：「API 路由层一律很薄，不写 SQL、不做业务判断」。
+- 为什么当时这么写：一期一个文件怼出来最快，后来也没被触发修改，就一直留着。
+- **怎么修**（照着做就行，风险很低）：
+  1. `GET` 里那段「缺单价的模型」逻辑搬进 `src/lib/pricing.ts`，导出一个
+     `missingPricedModels(scope, days = 30)`；路由里只剩
+     `const missing = await missingPricedModels(scoped.scope)`。
+     里面要用 `usage.ts` 的 `applyUsageScope` / `scopeFilterIds`——
+     **注意这会引入 pricing → usage 的依赖，要先确认不成环**
+     （现在 usage 只依赖 keys/config/supabase，不会成环，但加之前扫一眼）。
+  2. `POST` / `DELETE` 的插入、更新、删除搬进 `pricing.ts`（`upsertPrice` / `deletePrice`）。
+  3. 改完把这条记录删掉。
+- 不影响功能：这是代码组织问题，不是 bug。绕开它的调用方读到的数据是对的。
+
+**鉴权结果用判别联合**，从类型上堵死「判断错字段就放行」：
+
+```ts
+export type AuthResult =
+  | { user: User; error?: undefined }
+  | { user: null; error: Response };
+
+const { user, error } = await requireApiAdmin(req);
+if (error) return error;   // ← 判 error，绝不能写 if (!user)
+```
+
+> **这条是拿血换来的**：最初 `AuthResult` 是 `{ user: User|null; error?: Response }`，
+> 16 个接口都写 `if (!user) return error!`。非管理员时 `user` 有值、`error` 也有值，
+> 条件不成立 → **403 被静默丢掉 → 管理员接口对普通用户一路放行**。
+> 现在改成判别联合 + 管理员分支返回 `user: null`，写错会直接编译报错。

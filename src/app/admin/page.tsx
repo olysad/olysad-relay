@@ -86,8 +86,27 @@ function AdminView({ username }: { username: string }) {
           </div>
         </div>
 
+        {/*
+          板块 Tab（2026-12 加）。
+          为什么做 Tab 而不是分页面：管理功能全塞在一页会很长，但拆成多个路由
+          就等于多开几个「只有管理员能进」的入口，攻击面反而变大。
+          这里用纯前端切换（隐藏 / 显示 DOM），URL 不变、不新增路由，
+          刷新后靠 location.hash 停在原板块。
+
+          Tab 的显隐由脚本按 data-tab / data-panel 配对控制，见 pageScript.ts 的 initTabs。
+          **没被选中的面板只是 display:none，DOM 还在**——所以面板里别放敏感明文，
+          密钥之类一律走后端打码，这条本来就已经是这个页面的规矩。
+        */}
+        <nav id="adm-tabs" className="tabs" aria-label="管理板块">
+          <button type="button" className="tab active" data-tab="bill">上游账单</button>
+          <button type="button" className="tab" data-tab="billing">收费管理</button>
+          <button type="button" className="tab" data-tab="site">网站设置</button>
+          <button type="button" className="tab" data-tab="users">用户管理</button>
+        </nav>
+
         <p id="tip" className="tip info" style={{ display: "none" }}></p>
 
+        <div className="panel active" data-panel="bill">
         <section className="bill">
           <div className="billhead">
             <h2>上游账单</h2>
@@ -109,7 +128,187 @@ function AdminView({ username }: { username: string }) {
 
           <div id="ledger"><p className="dim">加载中…</p></div>
         </section>
+        </div>
 
+        {/*
+          ===== 收费管理 =====
+          2026-12 新建。目前只放两样：数据源地址 + 刷新按钮。
+          「收费倍率」「充值服务费」等还没定方案，先留空位，不要在这里加半成品。
+
+          刷新是「预览」不是「同步」：点了只抓数据源、算差异、显示出来，
+          **一行都不写库**。要真正写入得在预览结果里再点一次「应用」。
+          这是故意的——价格直接关钱，抓错一次自动写库，用户调一晚上你亏一晚上。
+          实现见 lib/priceSync.ts 文件头。
+        */}
+        <div className="panel" data-panel="billing">
+          <section>
+            <div className="billhead">
+              <h2>模型费率</h2>
+            </div>
+
+            <p className="hint" style={{ margin: "0 0 12px" }}>
+              AIHubMix 的 <code>/v1/models</code> 不返回价格，所以库里的单价是从下面这个
+              数据源页面抓的。<b>刷新</b>只抓下来跟库里对比给你看，不会直接改数据；
+              要真正写入，得在结果里再点「应用」。
+            </p>
+
+            <div className="adjust">
+              <input
+                id="f-src"
+                className="field src"
+                type="url"
+                spellCheck={false}
+                autoComplete="off"
+                placeholder="数据源地址（https://…）"
+                style={{ width: 460 }}
+              />
+              <button id="save-src" className="primary" type="button">保存地址</button>
+            </div>
+            <p className="hint" id="src-note"></p>
+
+            <div className="adjust">
+              <button id="sync-refresh" className="primary" type="button">刷新费率</button>
+              <span className="dim" id="sync-meta"></span>
+            </div>
+
+            <div id="sync-out"></div>
+          </section>
+
+          {/*
+            ===== 单价的明细：新增 / 修改 / 删除 + 全站缺价清单 =====
+            这块是从 /dashboard/pricing 整个搬过来的（2026-12 合并进收费管理）。
+            搬家的理由：「刷新费率」刷出来的差异要落到的就是这张表，
+            补缺的清单也是同一件事，分开两个页面纯属来回跳。
+            原来的 /dashboard/pricing 页面已删除——普通用户本来就不该看到全站缺价清单
+            （别人在用什么模型 + 调用次数，能反推业务量）。
+
+            id 保持原样（f-model / btn-save / list / search ...），
+            下面 pageScript.ts 里的脚本直接用，跟原来一份代码。
+            ⚠️ 这些 id 必须和「费率来源」那块错开，否则脚本互相覆盖：
+               那边是 f-src / sync-refresh，这边是 f-model / f-prompt / search。
+          */}
+          <section>
+            <div className="billhead">
+              <h2>模型单价明细</h2>
+              <span className="dim" id="status"></span>
+            </div>
+
+<section id="form">
+          <div className="billhead">
+            <h2 id="form-title">新增单价</h2>
+            <span className="badge badge-new" id="form-badge">新增</span>
+          </div>
+
+          <div className="adjust">
+            <input id="f-model" className="field" type="text" placeholder="模型名，如 claude-haiku-5-5" style={{ width: 230 }} />
+            <input id="f-prompt" className="field" type="text" inputMode="decimal" placeholder="输入价 $/百万" style={{ width: 120 }} />
+            <input id="f-completion" className="field" type="text" inputMode="decimal" placeholder="输出价 $/百万" style={{ width: 120 }} />
+          </div>
+          <div className="adjust">
+            <input id="f-note" className="field" type="text" placeholder="备注（可选）" style={{ width: 320 }} />
+          </div>
+          <div className="adjust">
+            <button id="btn-save" className="primary" disabled>新增</button>
+            <button id="btn-cancel" className="ghost" style={{ display: "none" }}>取消修改</button>
+          </div>
+
+          <p className="hint">
+            单位是<b>美元 / 百万 tokens</b>（1M = million = 1,000,000 个 token）。
+            比如填「输入 0.1、输出 0.5」，就是每 100 万个输入 token 收 $0.1。
+            灰底虚线框 = 还没填；白底实线 = 已填写。
+            填了单价的模型，每次调用按它自己的 token 数精确算金额；没填的只能用上游差值估算。
+            模型名可以写通配，比如 <code>claude-*</code> 兜底。
+          </p>
+          <p className="err" id="formerr"></p>
+        </section>
+
+        <section>
+          <h2>没配单价的模型</h2>
+          <div id="missing"><p className="dim">加载中…</p></div>
+        </section>
+
+        <section>
+          <div className="billhead">
+            <h2>已配置</h2>
+            <div className="searchwrap">
+              <input
+                id="search"
+                className="search"
+                type="search"
+                placeholder="搜索模型名，支持前缀/中缀/后缀"
+                autoComplete="off"
+                aria-label="按模型名搜索已配置的单价"
+              />
+              <span className="searchcount" id="searchcount"></span>
+            </div>
+          </div>
+          <div id="list"><p className="dim">加载中…</p></div>
+        </section>
+          </section>
+
+          {/*
+            ===== 服务费计算器 =====
+            纯粹给人看的：输入本金 → 分段累进算出服务费 / 实付。
+            **不写库、不参与任何扣款**，只用于「我要是这么收费，别人该付多少」的试算。
+
+            阶梯可以完全自定义（加档 / 删档 / 改费率），存在 relay_settings。
+            计算逻辑在 lib/serviceFee.ts，前端只用它的规则算，界面上的数字不会影响钱。
+          */}
+          <section>
+            <div className="billhead">
+              <h2>服务费计算器</h2>
+            </div>
+            <p className="hint" style={{ margin: "0 0 12px" }}>
+              填一个用户想充的本金，按下面的阶梯算他要付多少服务费。
+              <b>分段累进</b>：每一段各算各的再累加，金额越大、超出部分的费率越低。
+              这里只做试算，<b>不影响任何实际扣费</b>。
+            </p>
+
+            <div className="adjust">
+              <span className="dim">用户想充</span>
+              <input
+                id="fee-amount"
+                className="field"
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                placeholder="本金（美元）"
+                style={{ width: 160 }}
+              />
+              <span id="fee-warn" className="err" style={{ marginLeft: 8 }}></span>
+            </div>
+
+            <div id="fee-result" className="feesum">
+              <p className="dim" style={{ margin: 0 }}>输入金额后自动计算</p>
+            </div>
+
+            <div className="billhead" style={{ marginTop: 22 }}>
+              <h3 style={{ margin: 0, fontSize: 14 }}>服务费阶梯</h3>
+              <span id="fee-tiers-count" className="dim"></span>
+            </div>
+            <p className="hint" style={{ margin: "0 0 10px" }}>
+              每档是「从某个金额开始，按每 10 美元收多少」计费。第一档必须从 0 开始。
+              想回到「每满 10 收 1」的一刀切，删到只剩一档 [0, 1] 即可。
+            </p>
+
+            <div id="fee-tiers"><p className="dim">加载中…</p></div>
+
+            <div className="adjust">
+              <button id="fee-add-tier" className="ghost" type="button">+ 加一档</button>
+              <button id="fee-save-tiers" className="primary" type="button">保存阶梯</button>
+              <button id="fee-reset-tiers" className="ghost" type="button">恢复默认</button>
+            </div>
+            <p className="err" id="fee-tier-err"></p>
+          </section>
+        </div>
+
+        {/*
+          ===== 网站设置 =====
+          上游密钥 + 请求头。这两块原来直接挂在页面上，Tab 化之后挪进来，
+          内容一个字没改。
+        */}
+        <div className="panel" data-panel="site">
         <section>
           <div className="billhead">
             <h2>上游密钥</h2>
@@ -167,7 +366,9 @@ function AdminView({ username }: { username: string }) {
             改名、改值都直接保存，点「保存」后立即生效。
           </p>
         </section>
+        </div>
 
+        <div className="panel" data-panel="users">
         <section>
           <div className="billhead">
             <h2>用户管理</h2>
@@ -259,6 +460,7 @@ function AdminView({ username }: { username: string }) {
           {/* data-me 给脚本用：列表里给自己加「（你）」标记，防止误删自己 */}
           <div id="users" data-me={username}><p className="dim">加载中…</p></div>
         </section>
+        </div>
 
         {/*
           重置密码弹窗：同样是「随机生成只填框、保存才提交」。
@@ -352,6 +554,51 @@ function AdminView({ username }: { username: string }) {
 
 /** 管理页专用样式：全部内联，不动 styles.ts */
 const adminCss = `
+/* ---- 板块 Tab ---- */
+.tabs { display: flex; gap: 4px; margin: 0 0 18px; border-bottom: 1px solid #d8dee4; flex-wrap: wrap; }
+.tabs .tab { appearance: none; background: none; border: none; border-bottom: 2px solid transparent;
+             padding: 9px 14px; font-size: 13.5px; color: #656d76; cursor: pointer; font-weight: 500;
+             margin-bottom: -1px; border-radius: 6px 6px 0 0; }
+.tabs .tab:hover { color: #1f2328; background: #f6f8fa; }
+.tabs .tab.active { color: #0969da; border-bottom-color: #0969da; font-weight: 600; }
+.tabs .tab:focus-visible { outline: 2px solid #4a7dff; outline-offset: -2px; }
+/* 面板：未选中的整块藏起来（DOM 仍在，脚本绑定的监听不会丢） */
+.panel { display: none; }
+.panel.active { display: block; }
+/* ---- 收费管理 ---- */
+#f-src { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; max-width: 100%; }
+.syncbox { border: 1px solid #d8dee4; border-radius: 8px; padding: 14px 16px; margin-top: 14px; background: #fff; }
+.syncbox.warn { border-color: #f0c46b; background: #fffdf5; }
+.syncbox.bad { border-color: #f5c2c0; background: #fff7f7; }
+.syncbox h3 { margin: 0 0 10px; font-size: 14px; }
+.syncstat { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; margin-bottom: 12px; }
+.syncstat b { font-variant-numeric: tabular-nums; }
+.chgtable { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.chgtable th, .chgtable td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eaeef2; }
+.chgtable th { color: #656d76; font-weight: 600; font-size: 11.5px; }
+.chgtable .mono { font-family: ui-monospace, Menlo, monospace; }
+.chgtable .ratio-up { color: #cf222e; font-weight: 600; }
+.chgtable .ratio-down { color: #1a7f37; font-weight: 600; }
+.chgtable .ratio-same { color: #8b949e; }
+.chipmodel { font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: #f6f8fa;
+             border: 1px solid #e1e4e8; border-radius: 5px; padding: 2px 7px; margin: 0 6px 6px 0;
+             display: inline-block; }
+/* ---- 服务费计算器 ---- */
+.feesum { border: 1px solid #d8dee4; border-radius: 8px; padding: 14px 16px; background: #fbfcfd;
+          margin: 12px 0 4px; }
+.feesum .big { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.feesum .row { display: flex; gap: 24px; flex-wrap: wrap; margin-bottom: 10px; align-items: baseline; }
+.feesum .row .item { min-width: 110px; }
+.feesum .row .lbl2 { font-size: 11.5px; color: #656d76; margin-bottom: 2px; }
+.feesum .brk { font-size: 12px; color: #656d76; border-top: 1px dashed #d8dee4; padding-top: 8px; margin-top: 8px; }
+.feesum .brk code { font-family: ui-monospace, Menlo, monospace; }
+.tierrow { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+.tierrow label { font-size: 12px; color: #656d76; }
+.tierrow input { border: 1px solid #d8dee4; border-radius: 6px; padding: 7px 10px; font-size: 13px;
+                 font-family: ui-monospace, Menlo, monospace; width: 110px; }
+.tierrow input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+.tierrow input.bad { border-color: #cf222e; background: #fff7f7; }
+.tierrow .tierdel { flex: none; }
 .staterow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
 .staterow .slbl { font-size: 12px; color: #656d76; flex: none; }
 .badge.ok-badge { background: #e6f6ea; color: #1a7f37; border: 1px solid #b7e1c0; font-size: 11.5px;

@@ -6,10 +6,8 @@
  *
  * 注意：本文件正文里不能出现反引号，也不能出现 "${"（会被当成插值）。
  *
- * 页面顶部有两套互斥的账单块，服务端已经按角色只渲染其中一套（见 page.tsx）：
- *   - 管理员：#bill-* 那一套，上游全站账单，数据来自 /api/billing（仅管理员）；
- *   - 普通用户：#quota-* 那一套，自己的限额 / 已用 / 余额，数据来自 /api/me/quota。
- * 这里靠「DOM 在不在」判断该跑哪一半，不用再问一次角色，也不会误请求没权限的接口。
+ * 页面顶部只有一块：#quota-*，「自己的额度」（限额 / 已用 / 余额），数据来自 /api/me/quota。
+ * 管理员也一样——上游全站账单已整个搬到 /admin，这个页面不再请求 /api/billing。
  */
 export const BODY = String.raw`
 const $ = (id) => document.getElementById(id);
@@ -169,122 +167,15 @@ async function loadQuota() {
   }
 }
 
-/* ---------------- 上游全站账单（管理员） ---------------- */
+/* ---------------- 账单 ---------------- */
 /*
- * 结构和逻辑是从 /admin 复制过来的（那边是同一份账单，接口 /api/billing 只有管理员能调）。
- * 没做成共用模块：两页的脚本各自内联注入，抽公共文件反而要把整个脚本都搬走；
- * 以后账单要改，两边一起改——id 用 bill- 前缀就是为了两边能放在同一份 CSS 下而不打架。
+ * 2026-12 归一化：这个页面**只管自己的额度**，#quota-* 那一套。
+ *
+ * 上游全站账单（#bill-*、/api/billing）从这里整个删掉了，改由 /admin 的
+ * 「上游账单」Tab 负责。以前靠「DOM 在不在」判断跑哪一半，现在只有一半，
+ * 也就不存在「管理员看到别人的钱」这条路了——页面上连请求代码都没有。
  */
-
-function renderBilling(b) {
-  $('bill-used').textContent = usd(b.used_usd);
-  $('bill-charged').textContent = usd(b.charged_usd);
-  $('bill-remain').textContent = usd(b.remaining_usd);
-
-  const left = b.remaining_usd;
-  $('bill-remain').className = 'val' + (left !== null && left < 0 ? ' neg' : '');
-
-  const notes = [];
-  if (b.usage_source !== 'upstream') notes.push('查不到上游用量：' + (b.usage_error || '未知原因'));
-  if (b.fallback_initial) notes.push('还没有任何充值记录，充值额按 $0 算——先「记一笔」把真实充值登进来');
-  $('billnote').textContent = notes.join('；');
-  $('billnote').className = 'note';
-  $('billnote').style.display = notes.length ? 'block' : 'none';
-
-  $('bill-ledger').innerHTML = b.ledger.length
-    ? '<table><tr><th>时间</th><th>调整</th><th>说明</th><th></th></tr>' +
-      b.ledger.slice().reverse().map(r =>
-        '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="' +
-        (r.amount < 0 ? 'bad' : 'ok') + '">' + (r.amount > 0 ? '+' : '') + usd(r.amount) +
-        '</td><td>' + esc(r.note || '-') + '</td><td><button class="del" data-id="' + r.id + '">撤回</button></td></tr>'
-      ).join('') + '</table>'
-    : '<p class="dim">还没有充值 / 调整记录</p>';
-
-  document.querySelectorAll('#bill-ledger .del').forEach(btn =>
-    btn.addEventListener('click', async () => {
-      if (!confirm('撤回这条调整记录？')) return;
-      const res = await fetch('/api/billing?id=' + encodeURIComponent(btn.dataset.id), { method: 'DELETE' });
-      if (res.ok) renderBilling(await res.json());
-      else $('billnote').textContent = '撤回失败';
-    }));
-}
-
-/** 拉全站账单。recheck=true 时告诉服务端「现在就问上游」，不用缓存 */
-async function loadBilling(recheck) {
-  // 普通用户的页面上没有这块 DOM，直接不请求——那个接口对普通用户是 403
-  if (!$('bill-ledger')) return;
-  const res = await fetch('/api/billing' + (recheck ? '?recheck=1' : ''), { cache: 'no-store' });
-  if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); return; }
-  if (!res.ok) {
-    const e = await res.json().catch(() => ({}));
-    $('billnote').textContent = '账单加载失败：' + (e.error || res.status);
-    $('billnote').style.display = 'block';
-    return;
-  }
-  renderBilling(await res.json());
-}
-
-/** 账单区自己的「刷新」：强制重查上游，顺带把待定金额结掉（和 /admin 一致） */
-async function refreshBilling() {
-  const btn = $('bill-refresh');
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '刷新中…';
-  try {
-    await loadBilling(true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = label;
-  }
-}
-
-/** 记一笔 / 直接调成 */
-async function adjustBilling(payload) {
-  $('billnote').textContent = '保存中…';
-  $('billnote').className = 'note';
-  $('billnote').style.display = 'block';
-  try {
-    const res = await fetch('/api/billing', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); return; }
-    if (!res.ok) {
-      const e = await res.json().catch(() => ({}));
-      $('billnote').textContent = '保存失败：' + (e.error || res.status);
-      return;
-    }
-    renderBilling(await res.json());
-  } catch {
-    $('billnote').textContent = '网络错误，稍后再试';
-  }
-}
-
-/** 顶部的账单 / 额度块：按页面上实际存在的 DOM 决定跑哪一半 */
 function initBill() {
-  if ($('bill-ledger')) {
-    loadBilling(false);
-    $('bill-refresh').addEventListener('click', refreshBilling);
-    $('bill-add').addEventListener('click', () => {
-      const v = Number($('bill-input').value);
-      if (!Number.isFinite(v) || v === 0) { alert('请输入一个非 0 的数字'); return; }
-      adjustBilling({ amount: v, note: v > 0 ? '充值' : '扣减' });
-      $('bill-input').value = '';
-    });
-    $('bill-set').addEventListener('click', () => {
-      const v = Number($('bill-input').value);
-      if (!Number.isFinite(v) || v < 0) { alert('请输入一个非负数字'); return; }
-      if (!confirm('把充值额直接调整成 ' + usd(v) + '？')) return;
-      adjustBilling({ set: v, note: '直接调整' });
-      $('bill-input').value = '';
-    });
-    // 金额框里回车 = 记一笔，省得去点按钮
-    $('bill-input').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); $('bill-add').click(); }
-    });
-    return;
-  }
   if ($('quota-limit')) loadQuota();
 }
 
@@ -293,7 +184,7 @@ function initBill() {
 /**
  * 「刷新」按钮：重新拉统计、最近调用和自己的额度（管理员顺便重拉全站账单）。
  *
- * 复用 load / loadQuota / loadBilling 三处各自的逻辑，按钮只管禁用和文案。
+ * 复用 load / loadQuota 两处各自的逻辑，按钮只管禁用和文案。
  */
 async function refreshAll() {
   const btn = $('refresh');
@@ -303,7 +194,6 @@ async function refreshAll() {
   try {
     await load(currentDays);
     if ($('quota-limit')) await loadQuota();
-    if ($('bill-ledger')) await loadBilling(true);
   } finally {
     btn.disabled = false;
     btn.textContent = label;

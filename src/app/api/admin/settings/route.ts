@@ -1,8 +1,16 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
-import { SETTING_KEYS, setSetting, settingsSummary } from "@/lib/settings";
+import {
+  SETTING_KEYS,
+  setSetting,
+  setPricingSourceUrl,
+  setServiceFeeTiersRaw,
+  settingsSummary,
+} from "@/lib/settings";
 import { getCustomHeaders, normalizeHeaders, publicHeaders, setCustomHeaders } from "@/lib/headers";
+import { checkSourceUrl } from "@/lib/priceSync";
+import { parseTiers, serializeTiers } from "@/lib/serviceFee";
 
 export const dynamic = "force-dynamic";
 
@@ -13,10 +21,12 @@ export const dynamic = "force-dynamic";
  *   GET  → { settings, headers }
  *         settings.upstream_key 是打码预览；headers 是自定义请求头的
  *         `[{name, preview, length}]`，值同样只有打码预览。
- *   POST { aihubmix_api_key?, headers? } → { settings, headers }
+ *   POST { aihubmix_api_key?, headers?, pricing_source_url? } → { settings, headers }
  *        - aihubmix_api_key：空串 = 清除，不传 = 不动；
  *        - headers：**整份覆盖**，`[{name, value}]`，传 [] = 全部清掉。
  *          某条 value 留空 = 这条不算数（页面删行用），不想动就别传这个字段。
+ *        - pricing_source_url：模型单价的数据源地址，空串 = 恢复默认值。
+ *          会过 checkSourceUrl（只允许 https、禁私网），挡 SSRF——见 lib/priceSync.ts。
  *
  * 返回里永远只有打码预览，读不回明文。
  *
@@ -52,6 +62,8 @@ export async function POST(req: NextRequest) {
   let body: {
     aihubmix_api_key?: unknown;
     headers?: unknown;
+    pricing_source_url?: unknown;
+    service_fee_tiers?: unknown;
   };
   try {
     body = await req.json();
@@ -77,8 +89,36 @@ export async function POST(req: NextRequest) {
     tasks.push(setCustomHeaders(parsed.headers));
   }
 
-  if (!tasks.length) return badRequest("没有要改的设置");
+  // 单价数据源：**写库前必须过 SSRF 校验**。这个地址之后会被服务端 fetch，
+  // 配成 http://127.0.0.1:5432 就等于拿服务器当内网跳板。空串 = 恢复默认值。
+  if (body.pricing_source_url !== undefined) {
+    if (typeof body.pricing_source_url !== "string") return badRequest("pricing_source_url 必须是字符串");
+    const v = body.pricing_source_url.trim();
+    if (v) {
+      const checked = checkSourceUrl(v);
+      if (!checked.ok) return badRequest(`数据源地址不合法：${checked.error}`);
+      tasks.push(setPricingSourceUrl(checked.url));
+    } else {
+      tasks.push(setPricingSourceUrl(null));
+    }
+  }
 
+  // 充值服务费阶梯：**整份覆盖**，传 [] / 空 表示恢复默认阶梯。
+  // 校验在 lib/serviceFee.ts（起点递增、第一档必须是 0、费率非负…），
+  // 坏数据一律 400 拒绝，不能存进库里——存进去的话读的时候还得再兜一次。
+  if (body.service_fee_tiers !== undefined) {
+    const raw = body.service_fee_tiers;
+    // 空数组 / null = 恢复默认（删掉这一条，读的时候回落 DEFAULT_SERVICE_FEE_TIERS）
+    if (raw === null || (Array.isArray(raw) && raw.length === 0)) {
+      tasks.push(setServiceFeeTiersRaw(null));
+    } else {
+      const parsed = parseTiers(raw);
+      if (!parsed.ok) return badRequest(`服务费阶梯不合法：${parsed.error}`);
+      tasks.push(setServiceFeeTiersRaw(serializeTiers(parsed.tiers)));
+    }
+  }
+
+  if (!tasks.length) return badRequest("没有要改的设置");
   try {
     await Promise.all(tasks);
     return Response.json({

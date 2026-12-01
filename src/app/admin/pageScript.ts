@@ -35,7 +35,800 @@ function renderStatus() {
 
   $('cur-key').innerHTML = stateHtml(uk, '上游用量、账单金额都查不到');
   $('cur-key-at').textContent = atText(uk);
+
+  // 单价数据源地址（收费管理 Tab）。没配过就显示默认值，并标一句「默认」
+  const src = s.pricing_source || {};
+  if ($('f-src') && src.url) {
+    $('f-src').value = src.url;
+    $('src-note').textContent = src.is_default
+      ? '当前用的是默认数据源（库里没单独配过）。改完点「保存地址」才会生效。'
+      : '数据源已自定义。留空保存 = 恢复默认。';
+  }
+
+  // 服务费阶梯（收费管理 Tab）。渲染成可编辑的行，改动只影响计算器，保存才落库
+  const fee = s.service_fee || {};
+  if ($('fee-tiers') && Array.isArray(fee.tiers)) {
+    feeTiers = fee.tiers.map(t => ({ from: Number(t.from), rate: Number(t.rate) }));
+    feeTiersDefault = Boolean(fee.is_default);
+    renderFeeTiers();
+  }
 }
+
+/* ================= 模型单价明细 ================= */
+/*
+ * 2026-12 从 /dashboard/pricing 整个搬过来（那个页面已删）。
+ *
+ * 为什么搬：刷新费率刷出来的差异要落到这张表，补缺清单也是同一件事；
+ * 而且缺价清单是**跨全站**的（别人在用什么模型 + 调用次数，能反推业务量），
+ * 不该给普通用户看，收进管理员面板正好。
+ *
+ * 代码基本原样保留（id 也用原来的），改动只有：
+ *   - 去掉了重复的 $ / esc 定义（本文件头上已有）；
+ *   - 初始化从 DOMContentLoaded 挪进 init()，跟其他模块统一；
+ *   - 少了「管理员才有表单」的分支（整页就只给管理员）。
+ * 改的时候注意：id 不能跟「费率来源」那块撞（f-src / sync-refresh）。
+ */
+
+/** 现有单价表：模型名 -> 价格，用来判断「这次是新增还是修改」 */
+let knownPrices = new Map();
+/** 已配置列表的全量数据；搜索时只改这份数据的过滤结果，不重新请求 */
+let allRows = [];
+/** 当前正在改哪个模型（null = 新增模式） */
+let editing = null;
+
+const numOrNull = (v) => {
+  const s = String(v ?? '').trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0 && s !== '-' ? n : NaN;
+};
+
+async function loadPricesPage() {
+  const res = await fetch('/api/pricing');
+  if (res.status === 401) { location.reload(); return; }
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    $('status').textContent = '加载失败：' + (e.error || res.status);
+    return;
+  }
+  const d = await res.json();
+  known = new Map(d.rows.map((r) => [r.model, r]));
+  allRows = d.rows;
+  $('status').textContent = d.rows.length
+    ? '已配置 ' + d.rows.length + ' 个模型；没在这里的模型按上游差值估算'
+    : '还没有配置单价；所有调用的金额都按上游差值估算（并发多时会算得不满准）';
+  renderMissing(d.missing || []);
+  applySearch();
+  // 如果正在改的条目被删了，退回新增模式
+  if (editing && !knownPrices.has(editing)) resetPriceForm();
+}
+
+/**
+ * 有调用痕迹但没配单价的模型（**跨全站**，见 /api/pricing 的注释）。点一下填进上面的表单。
+ *
+ * 这份数据只有管理员能拿到（接口对非管理员返回空数组），整页也只对管理员开放，
+ * 所以这里不用再按角色分叉。
+ */
+function renderMissing(items) {
+  if (!items.length) {
+    $('missing').innerHTML = '<p class="dim">最近调用过的模型都已配单价</p>';
+    return;
+  }
+  $('missing').innerHTML =
+    '<p class="hint" style="margin:0 0 10px">全站最近调用过、但还没配单价的模型' +
+    '（金额只能靠差值估算）。点一下填进上面的表单：</p>' +
+    items.map(it =>
+      '<button class="mchip" data-fill="' + esc(it.model) + '">' + esc(it.model) +
+      '<span class="mchip-n">' + it.calls + ' 次</span></button>'
+    ).join('');
+
+  document.querySelectorAll('[data-fill]').forEach((btn) =>
+    btn.addEventListener('click', () => startNewPrice(btn.dataset.fill)));
+}
+
+/** 按搜索框里的词过滤，再渲染。空搜索词 = 显示全部 */
+function applySearch() {
+  const q = ($('search').value || '').trim().toLowerCase();
+  const rows = q ? allRows.filter((r) => String(r.model).toLowerCase().includes(q)) : allRows;
+  render(rows, q);
+}
+
+function render(rows, q) {
+  if (!allRows.length) {
+    $('list').innerHTML = '<p class="dim">还没有配单价</p>';
+    $('searchcount').textContent = '';
+    return;
+  }
+  // 搜索时把命中数量写在输入框右边，让人知道筛掉了多少
+  $('searchcount').textContent = q
+    ? '找到 ' + rows.length + ' / ' + allRows.length + ' 个'
+    : '共 ' + allRows.length + ' 个';
+
+  if (!rows.length) {
+    $('list').innerHTML = '<p class="dim">没有模型名包含「' + esc(q) + '」的单价</p>';
+    return;
+  }
+  $('list').innerHTML =
+    '<table class="wide-only"><tr><th>模型</th><th>输入（美元/百万 tokens）</th><th>输出（美元/百万 tokens）</th><th>备注</th><th>更新时间</th><th></th></tr>' +
+    rows.map((r) =>
+      '<tr><td class="mono">' + esc(r.model) + '</td><td class="mono">' + fmtPrice(r.prompt_per_mtok) +
+      '</td><td class="mono">' + fmtPrice(r.completion_per_mtok) +
+      '</td><td>' + esc(r.note || '-') + '</td><td class="dim">' + new Date(r.updated_at).toLocaleString('zh-CN') +
+      '</td><td class="rowacts"><button class="link" data-edit="' + esc(r.model) + '">修改</button>' +
+      '<button class="del" data-del="' + esc(r.model) + '">删除</button></td></tr>'
+    ).join('') + '</table>' +
+    // 窄屏：一行一个模型可点开看
+    '<div class="recent-list">' + rows.map((r) =>
+      '<div class="rrow"><div class="rmain">' +
+        '<div class="rmodel mono">' + esc(r.model) + '</div>' +
+        '<div class="rstat ok">' + fmtPrice(r.prompt_per_mtok) + ' / ' + fmtPrice(r.completion_per_mtok) + '</div>' +
+        '<button class="link" data-edit="' + esc(r.model) + '">修改</button>' +
+        '<button class="del" data-del="' + esc(r.model) + '">删除</button>' +
+      '</div></div>'
+    ).join('') + '</div>';
+
+  document.querySelectorAll('[data-edit]').forEach((btn) =>
+    btn.addEventListener('click', () => startEditPrice(btn.dataset.edit)));
+  document.querySelectorAll('[data-del]').forEach((btn) =>
+    btn.addEventListener('click', () => remove(btn.dataset.del)));
+}
+
+async function remove(model) {
+  if (!confirm('删除 ' + model + ' 的单价？\\n\\n之后这个模型的金额会改成按上游差值估算。')) return;
+  const res = await fetch('/api/pricing?model=' + encodeURIComponent(model), { method: 'DELETE' });
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    alert('删除失败：' + (e.error || res.status));
+    return;
+  }
+  loadPricesPage();
+}
+
+/** 单价最多 6 位小数，$0.15 这种不用显示成 0.150000 */
+const fmtPrice = (n) => {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '-';
+  return '$' + v.toFixed(6).replace(/0+$/, '').replace(/\\.$/, '');
+};
+
+/* ---------------- 新增 / 修改两种模式 ---------------- */
+
+function setMode(mode, model) {
+  // 防御：拿不到表单元素就直接返回，什么都不做。
+  // 正常路径不会走到这，但只要有别的地方误调一次 startNew，
+  // 就会在这一行抛 "Cannot set properties of null"，整页脚本跟着挂掉。
+  if (!$('form-title')) return;
+
+  editing = mode === 'edit' ? model : null;
+
+  const isEdit = mode === 'edit';
+  $('form-title').textContent = isEdit ? '修改单价' : '新增单价';
+  $('form-badge').className = 'badge ' + (isEdit ? 'badge-edit' : 'badge-new');
+  $('form-badge').textContent = isEdit ? '修改已有' : '新增';
+  $('f-model').readOnly = isEdit;
+  $('f-model').classList.toggle('ro', isEdit);
+  $('btn-save').textContent = isEdit ? '保存修改' : '新增';
+  $('btn-cancel').style.display = isEdit ? '' : 'none';
+  $('formerr').textContent = '';
+  refreshFieldStates();
+}
+
+function startNewPrice(model) {
+  if (!$('form-title')) return;
+  setMode('new');
+  clearFields();
+  if (model) {
+    $('f-model').value = model;
+    const existing = knownPrices.get(model);
+    if (existing) {
+      // 这个模型其实配过：直接转成修改模式，别让用户以为是新增
+      startEditPrice(model);
+      return;
+    }
+  }
+  refreshFieldStates();
+  $('f-prompt').focus();
+}
+
+function startEditPrice(model) {
+  const r = knownPrices.get(model);
+  if (!r) return;
+  setMode('edit', model);
+  $('f-model').value = model;
+  $('f-prompt').value = fmtPrice(r.prompt_per_mtok).replace(/^\\$/, '');
+  $('f-completion').value = fmtPrice(r.completion_per_mtok).replace(/^\\$/, '');
+  $('f-note').value = r.note || '';
+  refreshFieldStates();
+  $('form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('f-prompt').focus();
+}
+
+function clearFields() {
+  ['f-model', 'f-prompt', 'f-completion', 'f-note'].forEach((id) => ($(id).value = ''));
+}
+
+function resetPriceForm() {
+  setMode('new');
+  clearFields();
+  refreshFieldStates();
+}
+
+/**
+ * 输入框状态：
+ *   empty  还没填（灰底虚线框）
+ *   filled 填了内容（白底实线，跟没填的一眼能分开）
+ *   error  内容不合法（红框）
+ *   ro     修改模式下的模型名（灰底、不可改）
+ */
+function fieldState(el, invalid) {
+  el.classList.remove('empty', 'filled', 'invalid', 'ro');
+  if (el.readOnly) { el.classList.add('ro'); return; }
+  if (invalid) { el.classList.add('invalid'); return; }
+  el.classList.add(el.value.trim() ? 'filled' : 'empty');
+}
+
+/**
+ * 刷新输入框状态。
+ * 注意：空着不算错，只有「填了但内容不合法」才标红——
+ * 否则一打开页面满屏红框，比不标还让人慌。
+ */
+function refreshFieldStates() {
+  const pv = $('f-prompt').value;
+  const cv = $('f-completion').value;
+  const p = numOrNull(pv);
+  const c = numOrNull(cv);
+  // 空着永远不算错（后台会把空的当 0）。只有填了不合法的内容才标红。
+  // 两个都空着时按钮置灰提示「至少填一个」，靠按钮而不是红框来表达。
+  const promptBad = Number.isNaN(p);
+  const completionBad = Number.isNaN(c);
+
+  fieldState($('f-model'), false);
+  fieldState($('f-prompt'), promptBad);
+  fieldState($('f-completion'), completionBad);
+  fieldState($('f-note'), false);
+  updateSaveState();
+}
+
+/** 条件不满足时按钮置灰，避免点了才报错 */
+function updateSaveState() {
+  const model = $('f-model').value.trim();
+  const p = numOrNull($('f-prompt').value);
+  const c = numOrNull($('f-completion').value);
+  const ok = Boolean(model) && !Number.isNaN(p) && !Number.isNaN(c) && !(p === null && c === null);
+  $('btn-save').disabled = !ok;
+}
+
+async function savePrice() {
+  const model = $('f-model').value.trim();
+  const p = numOrNull($('f-prompt').value);
+  const c = numOrNull($('f-completion').value);
+  const note = $('f-note').value.trim();
+
+  $('formerr').textContent = '';
+  if (!model) return ($('formerr').textContent = '模型名不能为空');
+  if (Number.isNaN(p) || Number.isNaN(c)) return ($('formerr').textContent = '单价必须是非负数字');
+  if (p === null && c === null) return ($('formerr').textContent = '输入和输出单价至少填一个');
+  // 新增模式下撞上已有模型：停下来问，不静默覆盖
+  if (!editing && knownPrices.has(model)) {
+    if (confirm('「' + model + '」已经有单价了。\\n\\n点「确定」进入修改模式（保留你刚填的数），点「取消」放弃。')) {
+      const filledP = $('f-prompt').value;
+      const filledC = $('f-completion').value;
+      const filledNote = $('f-note').value;
+      startEditPrice(model);
+      if (filledP.trim()) $('f-prompt').value = filledP;
+      if (filledC.trim()) $('f-completion').value = filledC;
+      if (filledNote.trim()) $('f-note').value = filledNote;
+      refreshFieldStates();
+    }
+    return;
+  }
+
+  $('btn-save').disabled = true;
+  try {
+    const res = await fetch('/api/pricing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        prompt_per_mtok: p === null ? 0 : p,
+        completion_per_mtok: c === null ? 0 : c,
+        note: note || (editing ? knownPrices.get(model)?.note : '') || '',
+      }),
+    });
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      $('formerr').textContent = '保存失败：' + (e.error || res.status);
+      return;
+    }
+    resetPriceForm();
+    loadPricesPage();
+  } finally {
+    updateSaveState();
+  }
+}
+
+
+/* ================= 服务费计算器 ================= */
+/*
+ * 分段累进：把 [0, 本金] 按阶梯起点切段，每段用自己的费率算，再累加。
+ *     段长 / 10 × 费率
+ * 例：阶梯 [0:1.0, 10:0.8, 30:0.5]，充 35
+ *     [0,10) 10/10×1.0=1.00 + [10,30) 20/10×0.8=1.60 + [30,35) 5/10×0.5=0.25 = 2.85
+ *
+ * 和服务端 lib/serviceFee.ts 是**同一套规则的两份实现**（一份给页面实时算、一份给校验/别的用途）。
+ * 两边必须保持一致——改计算规则时两边一起改，否则计算器显示的和接口算的会对不上。
+ * 这里的实现刻意保持简单：只算给人看，不写库。
+ *
+ * ⚠️ 计算结果**只给人看**：不参与任何扣款、不写 relay_usage。
+ */
+
+/** 当前阶梯（页面上的可编辑副本） */
+let feeTiers = [{ from: 0, rate: 1 }];
+let feeTiersDefault = true;
+
+const MAX_FEE_AMOUNT = 1000000;
+
+/** 分段累进算服务费。返回 { fee, total, fee_percent, breakdown } */
+function calcFee(amount, tiers) {
+  const n = Math.min(Number(amount), MAX_FEE_AMOUNT);
+  if (!Number.isFinite(n) || n <= 0) return { fee: 0, total: 0, fee_percent: 0, breakdown: [] };
+  const sorted = tiers.slice().sort((a, b) => a.from - b.from);
+  const breakdown = [];
+  let fee = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const start = sorted[i].from;
+    if (start >= n) break;
+    const nextStart = i + 1 < sorted.length ? sorted[i + 1].from : Infinity;
+    const end = Math.min(nextStart, n);
+    const width = end - start;
+    if (width <= 0) continue;
+    const seg = (width / 10) * sorted[i].rate;
+    fee += seg;
+    breakdown.push({ from: start, to: end, rate: sorted[i].rate, fee: round4(seg) });
+  }
+  return {
+    fee: round4(fee),
+    total: round4(n + fee),
+    fee_percent: n > 0 ? round4((fee / n) * 100) : 0,
+    breakdown: breakdown,
+  };
+}
+
+function round4(n) {
+  return Math.round(n * 10000) / 10000;
+}
+
+/** 阶梯行渲染：每行「从 $X 起，每 10 美元收 $Y」+ 删除；最后一档到无穷 */
+function renderFeeTiers() {
+  const box = $('fee-tiers');
+  if (!box) return;
+  box.innerHTML = feeTiers.map((t, i) =>
+    '<div class="tierrow" data-i="' + i + '">' +
+      '<label>从 $</label>' +
+      '<input class="tier-from" type="number" min="0" step="0.01" value="' + t.from + '"' +
+        (i === 0 ? ' readonly title="第一档必须是 0"' : '') + '>' +
+      '<label>起，每 10 美元收 $</label>' +
+      '<input class="tier-rate" type="number" min="0" step="0.01" value="' + t.rate + '">' +
+      '<button class="ghost danger tierdel" type="button" data-del="' + i + '"' +
+        (feeTiers.length <= 1 ? ' disabled title="至少要有一档"' : '') + '>删除</button>' +
+    '</div>'
+  ).join('');
+  $('fee-tiers-count').textContent = feeTiers.length + ' 档' + (feeTiersDefault ? '（默认）' : '');
+
+  box.querySelectorAll('.tierrow').forEach(rowEl => {
+    const i = Number(rowEl.dataset.i);
+    const fromInp = rowEl.querySelector('.tier-from');
+    const rateInp = rowEl.querySelector('.tier-rate');
+    const onEdit = () => {
+      feeTiers[i].from = Number(fromInp.value);
+      feeTiers[i].rate = Number(rateInp.value);
+      feeTiersDefault = false;
+      validateTiersUI();
+      runCalc();
+    };
+    fromInp.addEventListener('input', onEdit);
+    rateInp.addEventListener('input', onEdit);
+    const del = rowEl.querySelector('.tierdel');
+    if (del) del.addEventListener('click', () => {
+      if (feeTiers.length <= 1) return;
+      feeTiers.splice(i, 1);
+      // 删掉第一档后，新的第一档起点必须归 0（否则 [0, x) 没有价格）
+      if (feeTiers.length && feeTiers[0].from !== 0) feeTiers[0].from = 0;
+      feeTiersDefault = false;
+      renderFeeTiers();
+      runCalc();
+    });
+  });
+  validateTiersUI();
+}
+
+/** 前端预校验：规则必须跟服务端 lib/serviceFee.ts 的 parseTiers 一致，否则保存时才报错 */
+function validateTiersUI() {
+  const err = [];
+  if (!feeTiers.length) err.push('至少要有一档');
+  if (feeTiers.length && feeTiers[0].from !== 0) err.push('第一档的起点必须是 0');
+  for (let i = 0; i < feeTiers.length; i++) {
+    const t = feeTiers[i];
+    if (!Number.isFinite(t.from) || t.from < 0) err.push('第 ' + (i + 1) + ' 档起点必须是非负数字');
+    if (!Number.isFinite(t.rate) || t.rate < 0) err.push('第 ' + (i + 1) + ' 档费率必须是非负数字');
+    if (t.rate > 10) err.push('第 ' + (i + 1) + ' 档费率太高（每 10 美元最多收 10）');
+    if (i > 0 && t.from <= feeTiers[i - 1].from) err.push('第 ' + (i + 1) + ' 档起点必须比上一档大');
+  }
+  $('fee-tier-err').textContent = err.join('；');
+  $('fee-save-tiers').disabled = err.length > 0;
+  // 标红有问题的行
+  document.querySelectorAll('#fee-tiers .tierrow').forEach(rowEl => {
+    const i = Number(rowEl.dataset.i);
+    const t = feeTiers[i];
+    const badFrom = !Number.isFinite(t.from) || t.from < 0 || (i > 0 && t.from <= feeTiers[i - 1].from);
+    const badRate = !Number.isFinite(t.rate) || t.rate < 0 || t.rate > 10;
+    rowEl.querySelector('.tier-from').classList.toggle('bad', badFrom);
+    rowEl.querySelector('.tier-rate').classList.toggle('bad', badRate);
+  });
+  return err.length === 0;
+}
+
+/** 读输入框金额，重算并渲染结果 */
+function runCalc() {
+  const raw = Number($('fee-amount').value);
+  const out = $('fee-result');
+  if (!$('fee-amount').value.trim() || !Number.isFinite(raw) || raw <= 0) {
+    $('fee-warn').textContent = '';
+    out.innerHTML = '<p class="dim" style="margin:0">输入金额后自动计算</p>';
+    return;
+  }
+  $('fee-warn').textContent = raw > MAX_FEE_AMOUNT ? '超过 $' + MAX_FEE_AMOUNT.toLocaleString() + '，按上限算' : '';
+  const r = calcFee(raw, feeTiers);
+
+  // 先把阶梯排序再算，保证页面上行的顺序不影响结果
+  const brk = r.breakdown.map(b =>
+    '<code>[' + usd(b.from) + ', ' + usd(b.to) + ') × ' + b.rate + '/10 = ' + usd(b.fee) + '</code>'
+  ).join('　+　');
+
+  out.innerHTML =
+    '<div class="row">' +
+      '<div class="item"><div class="lbl2">用户想充</div><div class="big">' + usd(r.total - r.fee) + '</div></div>' +
+      '<div class="item"><div class="lbl2">服务费</div><div class="big" style="color:#cf222e">' + usd(r.fee) + '</div></div>' +
+      '<div class="item"><div class="lbl2">实付</div><div class="big">' + usd(r.total) + '</div></div>' +
+      '<div class="item"><div class="lbl2">平均费率</div><div class="big">' + r.fee_percent.toFixed(2) + '%</div></div>' +
+    '</div>' +
+    (brk ? '<div class="brk">分档：' + brk + '</div>' : '');
+}
+
+/** 加一档：默认接在最后一档后面，费率取最后一档的一半（降档的直觉值，可改） */
+function addFeeTier() {
+  const last = feeTiers[feeTiers.length - 1];
+  const nextFrom = Number(last.from) + 10;
+  feeTiers.push({ from: nextFrom, rate: Math.max(0, round4(Number(last.rate) / 2)) });
+  feeTiersDefault = false;
+  renderFeeTiers();
+  runCalc();
+  // 焦点落到新加那行的「从」框
+  const rows = document.querySelectorAll('#fee-tiers .tierrow');
+  const lastRow = rows[rows.length - 1];
+  if (lastRow) lastRow.querySelector('.tier-from').focus();
+}
+
+async function saveFeeTiers() {
+  if (!validateTiersUI()) { tip('阶梯有错，先改好再保存。', 'err'); return; }
+  $('fee-save-tiers').disabled = true;
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ service_fee_tiers: feeTiers }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip('保存阶梯失败：' + (e.detail || e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderStatus();
+    tip('服务费阶梯已保存。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    $('fee-save-tiers').disabled = false;
+    validateTiersUI();
+  }
+}
+
+async function resetFeeTiers() {
+  if (!confirm('把服务费阶梯恢复成默认值？\\n\\n默认：0 起每 10 收 1.00，满 10 收 0.80，满 30 收 0.50。')) return;
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ service_fee_tiers: [] }),
+    });
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip('恢复默认失败：' + (e.detail || e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderStatus();
+    runCalc();
+    tip('服务费阶梯已恢复默认。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  }
+}
+
+/* ================= 板块 Tab ================= */
+/*
+ * 纯前端切换：点 tab → 对应的 .panel 加 active，其余去掉。
+ * 不新增路由（管理功能多开一个入口就多一份攻击面），
+ * 刷新后靠 location.hash 停在原来那个板块（#billing / #site / #users）。
+ *
+ * 为什么要「切到才加载」：4 个板块的 DOM 都在页面上，但数据各是各的。
+ * 建议这里只做显隐、数据在 init 时统一加载——现在这几个接口都很轻，
+ * 提前加载反而让切 Tab 没有等待感。等以后某个板块变重了再单独做懒加载。
+ */
+const TAB_KEY = 'olysad-admin-tab';
+
+function showTab(name, opts) {
+  const tabs = document.querySelectorAll('#adm-tabs .tab');
+  const panels = document.querySelectorAll('[data-panel]');
+  let found = false;
+  tabs.forEach(t => {
+    const on = t.dataset.tab === name;
+    t.classList.toggle('active', on);
+    if (on) found = true;
+  });
+  // 名字不认识（手改了 hash）：回落到第一个，别让页面全空
+  if (!found) return showTab('bill', { writeHash: false });
+  panels.forEach(p => p.classList.toggle('active', p.dataset.panel === name));
+  if (!opts || opts.writeHash !== false) {
+    try { history.replaceState(null, '', '#' + name); } catch (e) { /* 不给写就算了 */ }
+  }
+  try { localStorage.setItem(TAB_KEY, name); } catch (e) { /* 无痕模式会拦，忽略 */ }
+}
+
+function initTabs() {
+  const nav = $('adm-tabs');
+  if (!nav) return;
+  nav.addEventListener('click', (e) => {
+    const btn = e.target instanceof Element ? e.target.closest('.tab') : null;
+    if (btn && btn.dataset.tab) showTab(btn.dataset.tab);
+  });
+  // 初始板块：hash 优先，其次上次停留，最后「账单」
+  const fromHash = (location.hash || '').replace(/^#/, '');
+  let initial = 'bill';
+  if (fromHash) initial = fromHash;
+  else {
+    try { initial = localStorage.getItem(TAB_KEY) || 'bill'; } catch (e) { initial = 'bill'; }
+  }
+  showTab(initial);
+  // 浏览器前进/后退
+  window.addEventListener('hashchange', () => {
+    showTab((location.hash || '').replace(/^#/, '') || 'bill', { writeHash: false });
+  });
+}
+
+/* ================= 收费管理：数据源 + 刷新费率 ================= */
+/*
+ * 「刷新费率」是**预览**，不是同步：
+ *   点按钮 → 服务端抓数据源、跟库里比 → 把差异显示出来，**一行都不写库**。
+ *   要写入必须在结果里再点「应用」（小幅变动 + 新增一批、大幅变动单独勾一块）。
+ *
+ * 为什么不做成「点一下自动全写」：价格直接关钱。数据源改版 / 抓错一次，
+ * 自动写就是全表价格写歪，用户调一晚上亏一晚上。多一次确认值这个钱。
+ * 服务端实现见 lib/priceSync.ts 和 api/admin/pricing/sync 的文件头。
+ */
+
+/** 最近一次 GET /api/admin/pricing/sync 的结果（应用时要按它回传模型名） */
+let syncResult = null;
+
+const fmtUsd = (n) => {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '-';
+  return '$' + v.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+};
+
+/** 变动比例 → 「+100%」「-50%」「持平」 */
+function ratioText(r) {
+  const v = Number(r);
+  if (!Number.isFinite(v)) return '-';
+  if (Math.abs(v) < 1e-9) return '持平';
+  return (v > 0 ? '+' : '') + Math.round(v * 1000) / 10 + '%';
+}
+
+function ratioClass(r) {
+  const v = Number(r);
+  if (!Number.isFinite(v) || Math.abs(v) < 1e-9) return 'ratio-same';
+  return v > 0 ? 'ratio-up' : 'ratio-down';
+}
+
+async function loadSourceNote() {
+  // 数据源地址在 loadSettings 里跟别的设置一起取，这里不用单独请求
+}
+
+async function saveSource() {
+  const url = $('f-src').value.trim();
+  $('src-note').textContent = '保存中…';
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      // 传空串 = 恢复默认
+      body: JSON.stringify({ pricing_source_url: url }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      $('src-note').textContent = '保存失败：' + (e.detail || e.error || res.status);
+      return;
+    }
+    last = await res.json();
+    renderStatus();
+    tip('数据源地址已保存。', 'ok');
+  } catch {
+    $('src-note').textContent = '网络错误，稍后再试';
+  }
+}
+
+async function refreshPrices() {
+  const btn = $('sync-refresh');
+  const out = $('sync-out');
+  btn.disabled = true;
+  $('sync-meta').textContent = '抓取中…（最多 20 秒）';
+  out.innerHTML = '';
+  try {
+    // 用当前输入框里的地址去试：管理员改完地址还没保存时，也能先「试抓一下」
+    const typed = $('f-src').value.trim();
+    const q = typed ? '?url=' + encodeURIComponent(typed) : '';
+    const res = await fetch('/api/admin/pricing/sync' + q, { cache: 'no-store' });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      $('sync-meta').textContent = '';
+      out.innerHTML = '<div class="syncbox bad"><h3>刷新失败</h3><p class="hint" style="margin:0">' +
+        esc(e.detail || e.error || ('HTTP ' + res.status)) + '</p></div>';
+      return;
+    }
+    syncResult = await res.json();
+    renderSyncResult(syncResult);
+  } catch (e) {
+    $('sync-meta').textContent = '';
+    out.innerHTML = '<div class="syncbox bad"><h3>网络错误</h3><p class="hint" style="margin:0">' +
+      '稍后再试。</p></div>';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderSyncResult(r) {
+  const d = r.diff || {};
+  const changes = d.changes || [];
+  const added = d.added || [];
+  const missing = d.missing || [];
+  const big = changes.filter(c => c.big);
+  const small = changes.filter(c => !c.big);
+
+  $('sync-meta').textContent =
+    '数据源 ' + (r.upstream_count || 0) + ' 个模型 · 抓取用时 ' + (r.fetched_ms || 0) + ' ms · ' +
+    '库里 ' + (d.total || 0) + ' 个';
+
+  let html = '';
+
+  // ---- 汇总 ----
+  html += '<div class="syncstat">' +
+    '<span>未变动 <b>' + (d.unchanged || 0) + '</b></span>' +
+    '<span>小幅变动 <b>' + small.length + '</b></span>' +
+    '<span>大幅变动 <b style="color:#cf222e">' + big.length + '</b></span>' +
+    '<span>新增 <b>' + added.length + '</b></span>' +
+    '<span>数据源未给 <b>' + missing.length + '</b></span>' +
+    '</div>';
+
+  // ---- 一键应用「安全的」那部分 ----
+  const autoCount = small.length + added.length;
+  if (autoCount) {
+    html += '<div class="syncbox">' +
+      '<h3>可自动应用：' + small.length + ' 个变动 + ' + added.length + ' 个新增</h3>' +
+      '<p class="hint" style="margin:0 0 10px">这些变动幅度都在 20% 以内（或者本来就是库里没有的新模型），风险低，可以直接写。</p>' +
+      '<button class="primary" id="sync-apply-auto" type="button">应用这 ' + autoCount + ' 个</button>' +
+      '</div>';
+  } else if (!big.length) {
+    html += '<div class="syncbox"><h3>库里的价格已经是最新的</h3>' +
+      '<p class="hint" style="margin:0">没有需要写入的变动。</p></div>';
+  }
+
+  // ---- 大幅变动：必须人工勾选 ----
+  if (big.length) {
+    html += '<div class="syncbox warn">' +
+      '<h3>变动超过 20%，需要你确认</h3>' +
+      '<p class="hint" style="margin:0 0 10px">价格翻倍或腰斩过猛，可能上游真调价了，' +
+      '也可能数据源抓错了。逐条看过再决定。</p>' +
+      '<table class="chgtable"><tr><th style="width:26px"></th><th>模型</th>' +
+      '<th>输入价（旧 → 新）</th><th>输出价（旧 → 新）</th></tr>' +
+      big.map((c, i) =>
+        '<tr><td><input type="checkbox" class="big-pick" data-model="' + esc(c.model) + '" checked></td>' +
+        '<td class="mono">' + esc(c.model) + '</td>' +
+        '<td class="mono">' + fmtUsd(c.from.prompt) + ' → ' + fmtUsd(c.to.prompt) +
+          ' <span class="' + ratioClass(c.prompt_ratio) + '">' + ratioText(c.prompt_ratio) + '</span></td>' +
+        '<td class="mono">' + fmtUsd(c.from.completion) + ' → ' + fmtUsd(c.to.completion) +
+          ' <span class="' + ratioClass(c.completion_ratio) + '">' + ratioText(c.completion_ratio) + '</span></td>' +
+        '</tr>'
+      ).join('') + '</table>' +
+      '<div class="adjust" style="margin-top:12px">' +
+      '<button class="primary" id="sync-apply-big" type="button">应用勾选的</button>' +
+      '</div></div>';
+  }
+
+  // ---- 小幅变动明细 ----
+  if (small.length) {
+    html += '<div class="syncbox"><h3>小幅变动（≤ 20%）</h3>' +
+      '<table class="chgtable"><tr><th>模型</th><th>输入价</th><th>输出价</th></tr>' +
+      small.map(c =>
+        '<tr><td class="mono">' + esc(c.model) + '</td>' +
+        '<td class="mono">' + fmtUsd(c.from.prompt) + ' → ' + fmtUsd(c.to.prompt) +
+          ' <span class="' + ratioClass(c.prompt_ratio) + '">' + ratioText(c.prompt_ratio) + '</span></td>' +
+        '<td class="mono">' + fmtUsd(c.from.completion) + ' → ' + fmtUsd(c.to.completion) +
+          ' <span class="' + ratioClass(c.completion_ratio) + '">' + ratioText(c.completion_ratio) + '</span></td>' +
+        '</tr>').join('') + '</table></div>';
+  }
+
+  // ---- 新增模型 ----
+  if (added.length) {
+    html += '<div class="syncbox"><h3>新增模型（库里没有，数据源有）</h3>' +
+      '<p style="margin:0">' + added.map(m => '<span class="chipmodel">' + esc(m) + '</span>').join('') + '</p></div>';
+  }
+
+  // ---- 数据源没给的 ----
+  if (missing.length) {
+    html += '<div class="syncbox"><h3>数据源这次没给（库里保留，不删）</h3>' +
+      '<p class="hint" style="margin:0 0 8px">这些模型库里配了但这次抓不到，' +
+      '可能上游下架了，也可能只是这次页面没渲染出来。<b>一律不删</b>——' +
+      '删了会让它的调用退回「差值估算」，金额反而更不准。</p>' +
+      '<p style="margin:0">' + missing.slice(0, 60).map(m => '<span class="chipmodel">' + esc(m) + '</span>').join('') +
+      (missing.length > 60 ? '<span class="dim">（还有 ' + (missing.length - 60) + ' 个）</span>' : '') +
+      '</p></div>';
+  }
+
+  $('sync-out').innerHTML = html || '<div class="syncbox"><p class="dim" style="margin:0">没有差异。</p></div>';
+
+  const autoBtn = $('sync-apply-auto');
+  if (autoBtn) autoBtn.addEventListener('click', () => applySync({ auto: true }, autoBtn));
+  const bigBtn = $('sync-apply-big');
+  if (bigBtn) bigBtn.addEventListener('click', () => {
+    const picked = Array.from(document.querySelectorAll('.big-pick'))
+      .filter(cb => cb.checked).map(cb => cb.dataset.model);
+    if (!picked.length) { alert('一个都没勾，没什么可应用的。'); return; }
+    applySync({ models: picked }, bigBtn);
+  });
+}
+
+/** 真正写库。只传模型名，价格**由服务端重新抓一次决定**，前端改不了价 */
+async function applySync(body, btn) {
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '写入中…';
+  try {
+    const res = await fetch('/api/admin/pricing/sync', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (!res.ok) {
+      tip('写入失败：' + (data.detail || data.error || res.status), 'err');
+      return;
+    }
+    tip('已写入 ' + (data.applied || 0) + ' 个模型的单价，立即生效。', 'ok');
+    // 写完重新抓一次，把最新差异显示出来（刚写进去的会变成「未变动」）
+    refreshPrices();
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
 
 /* ================= 请求头 ================= */
 /*
@@ -933,7 +1726,46 @@ function boot() {
 }
 
 function init() {
+  initTabs();
   loadSettings();
+
+  /* ---- 收费管理 ---- */
+  $('save-src').addEventListener('click', saveSource);
+  $('f-src').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveSource(); }
+  });
+  $('sync-refresh').addEventListener('click', refreshPrices);
+
+  /* ---- 模型单价明细 ---- */
+  // 搜索：边打字边筛；Esc 清空恢复全部
+  $('search').addEventListener('input', applySearch);
+  $('search').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { $('search').value = ''; applySearch(); }
+  });
+  $('btn-save').addEventListener('click', savePrice);
+  $('btn-cancel').addEventListener('click', resetForm);
+  ['f-model', 'f-prompt', 'f-completion', 'f-note'].forEach((id) => {
+    $(id).addEventListener('input', refreshFieldStates);
+    $(id).addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); if (!$('btn-save').disabled) savePrice(); }
+    });
+  });
+  // 新增模式下直接输入一个已有模型名 -> 提示并转成修改模式
+  $('f-model').addEventListener('blur', () => {
+    const m = $('f-model').value.trim();
+    if (!editing && m && knownPrices.has(m)) {
+      if (confirm('「' + m + '」已经有单价了，要修改它吗？')) startEditPrice(m);
+    }
+    refreshFieldStates();
+  });
+  setMode('new');
+  loadPricesPage();
+
+  /* ---- 服务费计算器 ---- */
+  $('fee-amount').addEventListener('input', runCalc);
+  $('fee-add-tier').addEventListener('click', addFeeTier);
+  $('fee-save-tiers').addEventListener('click', saveFeeTiers);
+  $('fee-reset-tiers').addEventListener('click', resetFeeTiers);
 
   /* ---- 上游账单 ---- */
   loadBilling(false);

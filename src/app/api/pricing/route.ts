@@ -1,9 +1,18 @@
 import { NextRequest } from "next/server";
 import { adminClient } from "@/lib/supabase";
 import { statsEnabled } from "@/lib/config";
-import { badRequest, jsonError, notFound, parseKeyId, requireApiAdmin, requireApiUser, statsDisabled } from "@/lib/apiAuth";
+import {
+  badRequest,
+  isAdmin,
+  jsonError,
+  notFound,
+  parseKeyId,
+  requireApiAdmin,
+  requireApiUser,
+  statsDisabled,
+} from "@/lib/apiAuth";
 import { loadPrices, fetchAllPrices } from "@/lib/pricing";
-import { applyUsageScope, buildScope, scopeFilterIds } from "@/lib/usage";
+import { buildScope } from "@/lib/usage";
 
 export const dynamic = "force-dynamic";
 
@@ -39,31 +48,46 @@ export async function GET(req: NextRequest) {
     // 分页逻辑统一在 pricing.ts，别在两处各维护一份
     const data = await fetchAllPrices();
 
-    // 最近 30 天实际调用过、但还没配单价的模型：控制台上主动提示去补，
-    // 免得用了新模型也不知道该填哪儿。范围跟着当前用户走。
-    const ids = await scopeFilterIds(scoped.scope);
-    const since = new Date(Date.now() - 30 * 86400_000).toISOString();
-    const q = adminClient()
-      .from("relay_usage")
-      .select("model")
-      .eq("path", "/v1/chat/completions")
-      .gte("created_at", since);
-    const { data: used } = await applyUsageScope(q, ids)
-      .not("model", "is", null)
-      .limit(5000);
+    /*
+     * 「有调用痕迹、但没配单价」的模型（2026-12 改）。
+     *
+     * 两个关键决定：
+     *
+     * 1. **跨全站，不是只看自己**。以前用 applyUsageScope(q, ids) 只查当前用户名下的密钥，
+     *    结果普通用户 A 调过的模型，用户 B 打开这个页面看不见。可单价是全站共享的一张表，
+     *    缺了就是全站都缺——「谁用过」跟「要不要补价」没关系。现在去掉作用域，查全站。
+     *
+     * 2. **只有管理员能拿到这份数据**。这是别家用户在用什么模型的间接画像
+     *    （模型名 + 调用次数），不该给普通用户看。非管理员一律返回空数组。
+     *
+     * 仍然只看 30 天内的 /v1/chat/completions、按次数倒序、最多 20 个：
+     * 这是个「提醒补价」的清单，不是完整报表，别让它长成第二张用量表。
+     */
+    let missing: { model: string; calls: number }[] = [];
+    if (isAdmin(user.role)) {
+      const since = new Date(Date.now() - 30 * 86400_000).toISOString();
+      const { data: used } = await adminClient()
+        .from("relay_usage")
+        .select("model")
+        .eq("path", "/v1/chat/completions")
+        .gte("created_at", since)
+        .not("model", "is", null)
+        .limit(5000);
 
-    const configured = new Set((data ?? []).map((r) => String(r.model)));
-    const missing = new Map<string, number>();
-    for (const r of used ?? []) {
-      const m = String(r.model);
-      if (!configured.has(m)) missing.set(m, (missing.get(m) ?? 0) + 1);
+      const configured = new Set((data ?? []).map((r) => String(r.model)));
+      const counts = new Map<string, number>();
+      for (const r of used ?? []) {
+        const m = String(r.model);
+        if (!configured.has(m)) counts.set(m, (counts.get(m) ?? 0) + 1);
+      }
+      missing = [...counts]
+        .map(([model, calls]) => ({ model, calls }))
+        .sort((a, b) => b.calls - a.calls)
+        .slice(0, 20);
     }
 
     return Response.json({
-      missing: [...missing]
-        .map(([model, calls]) => ({ model, calls }))
-        .sort((a, b) => b.calls - a.calls)
-        .slice(0, 20),
+      missing,
       rows: (data ?? []).map((r) => ({
         model: String(r.model),
         prompt_per_mtok: Number(r.prompt_per_mtok),

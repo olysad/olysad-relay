@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { adminClient } from "./supabase";
 import { SUPABASE_SERVICE_KEY, statsEnabled } from "./config";
+import { parseTiersFromStorage, type ServiceFeeTier } from "./serviceFee";
 
 /**
  * 站点设置：存在 relay_settings（key/value 两列）。
@@ -17,6 +18,10 @@ import { SUPABASE_SERVICE_KEY, statsEnabled } from "./config";
 export const SETTING_KEYS = {
   /** 上游密钥（加密存储） */
   upstreamKey: "aihubmix_api_key",
+  /** 模型单价的数据源地址（明码存，见下面 pricingSourceUrl） */
+  pricingSourceUrl: "pricing_source_url",
+  /** 充值服务费阶梯表（明码，JSON，见 lib/serviceFee.ts） */
+  serviceFeeTiers: "service_fee_tiers",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -192,6 +197,53 @@ export async function upstreamKeyConfigured(): Promise<boolean> {
   return Boolean(await getUpstreamKey());
 }
 
+/* ---------------- 单价数据源 ---------------- */
+
+/**
+ * 默认数据源：llm24.net 的 AIHubMix 供应商页。
+ *
+ * 为什么不是 AIHubMix 官方：官方 /v1/models **不返回价格**（README 记过），
+ * 现有这 535 条单价本来就是人工从 llm24 抄的，所以自动刷新的来源就是它。
+ * 第三方页面结构会变，所以抓取侧有一堆兜底（见 lib/priceSync.ts）。
+ */
+export const DEFAULT_PRICING_SOURCE = "https://llm24.net/provider/aihubmix";
+
+/**
+ * 单价数据源地址。库里有就用库里的，没配回落到默认值。
+ * **明码存储**：它不是秘密，而且管理员要能看见自己配的是什么。
+ *
+ * 注意：这个值最终会被服务端 `fetch`，所以写入前必须过 priceSync 的 URL 校验
+ * （只允许 https、禁止私网），否则就是一个 SSRF 入口。校验放在价格模块里，
+ * 因为「什么样的地址能抓」跟这个设置项的语义是同一件事。
+ */
+export async function getPricingSourceUrl(): Promise<string> {
+  const stored = (await getSetting(SETTING_KEYS.pricingSourceUrl))?.trim();
+  return stored || DEFAULT_PRICING_SOURCE;
+}
+
+/** 保存数据源地址。传空串 = 回落到默认值（删掉这一行） */
+export async function setPricingSourceUrl(value: string | null): Promise<void> {
+  await setSetting(SETTING_KEYS.pricingSourceUrl, value);
+}
+
+/* ---------------- 充值服务费阶梯 ---------------- */
+
+/**
+ * 服务费阶梯表的**原始字符串**（JSON）。
+ * 解析和默认值都在 lib/serviceFee.ts：那边才是「阶梯长什么样」的定义方，
+ * 这里只负责存取，免得 settings.ts 把计算逻辑也揽进来。
+ *
+ * 明码存：不是秘密，管理员要能看见自己配的是什么。
+ */
+export async function getServiceFeeTiersRaw(): Promise<string | null> {
+  return getSetting(SETTING_KEYS.serviceFeeTiers);
+}
+
+/** 保存阶梯表原始字符串。传空串 = 删掉这一行（回落到默认阶梯） */
+export async function setServiceFeeTiersRaw(value: string | null): Promise<void> {
+  await setSetting(SETTING_KEYS.serviceFeeTiers, value);
+}
+
 /* ---------------- 给后台展示用 ---------------- */
 
 export interface SecretView {
@@ -203,6 +255,18 @@ export interface SecretView {
 
 export interface SettingsSummary {
   upstream_key: SecretView;
+  /** 单价数据源（明码，管理员可见） */
+  pricing_source: {
+    url: string;
+    /** true = 用的是默认值，库里没单独配过 */
+    is_default: boolean;
+  };
+  /** 充值服务费阶梯（明码，管理员可见）。解析和默认值在 lib/serviceFee.ts */
+  service_fee: {
+    tiers: ServiceFeeTier[];
+    /** true = 用的是默认阶梯，库里没单独配过 */
+    is_default: boolean;
+  };
 }
 
 /** 密钥打码：只露头尾，够辨认是哪把，又没法直接拿去用 */
@@ -233,5 +297,15 @@ async function secretView(key: string): Promise<SecretView> {
 /** 后台设置页要的整包状态，永远不含明文 */
 export async function settingsSummary(): Promise<SettingsSummary> {
   const upstream = await secretView(SETTING_KEYS.upstreamKey);
-  return { upstream_key: upstream };
+  const configured = await getSetting(SETTING_KEYS.pricingSourceUrl);
+  const feeRaw = await getSetting(SETTING_KEYS.serviceFeeTiers);
+  const fee = parseTiersFromStorage(feeRaw);
+  return {
+    upstream_key: upstream,
+    pricing_source: {
+      url: configured?.trim() || DEFAULT_PRICING_SOURCE,
+      is_default: !configured?.trim(),
+    },
+    service_fee: { tiers: fee.tiers, is_default: fee.isDefault },
+  };
 }

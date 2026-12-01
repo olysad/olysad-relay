@@ -156,6 +156,9 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
          border-radius: 6px; font-family: ui-monospace, Menlo, monospace; font-size: 12px;
          color: #1f2328; cursor: pointer; }
 .mchip:hover { border-style: solid; border-color: #0969da; background: #f0f7ff; }
+/* 只读版（普通用户看到的）：不可点，故意不做 hover 变化，免得看起来像能点 */
+.mchip.ro { cursor: default; }
+.mchip.ro:hover { border-style: dashed; border-color: #c4ccd4; background: #f6f8fa; }
 .mchip-n { color: #8b949e; margin-left: 6px; font-size: 11px; }
 
 /* 金额：等宽数字，一眼对齐 */
