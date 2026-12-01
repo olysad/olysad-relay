@@ -69,25 +69,54 @@ export interface SettleResult {
 }
 
 /**
- * 把失败请求（HTTP >= 400）标成「已结清、无金额」。
+ * 把**不可能有金额**的记录标成「已结清、无金额」。
  *
- * 它们没有正常产出，不参与金额分配，也不该一直显示「待定」。
- * 结清后控制台上显示「—」，既不占待结名额，也不会被后面的余额「认领」。
+ * 两类：
+ *   1. 失败请求（HTTP >= 400）——没有正常产出，不产生消耗；
+ *   2. **成功但没有 token 的请求**——拿不到用量就算不出钱。
+ *      这类以前两边都不管（settleFailed 只挑 >= 400，loadPending 只挑有 token 的），
+ *      于是永远既不结算也不显示金额，一直挂在「待定」上，
+ *      控制台的「+N 待定」计数也跟着虚高（踩过：上游流式响应有时压根不带 usage）。
+ *
+ * 「没 token」那条要等一会儿再判：流式请求的记录是先写库、usage 由 after() 补的，
+ * 刚插入时 token 就是空的，立刻结清会把真的待结算的记录也标掉。
+ * 所以只处理**插入超过 5 分钟**的。
  */
+const NO_TOKEN_GRACE_MS = 5 * 60_000;
+
 export async function settleFailed(): Promise<number> {
   if (!statsEnabled()) return 0;
   try {
-    const { data, error } = await adminClient()
+    const now = new Date().toISOString();
+    const cutoff = new Date(Date.now() - NO_TOKEN_GRACE_MS).toISOString();
+
+    // 失败请求：没有产出，直接结清
+    const failed = await adminClient()
       .from("relay_usage")
-      .update({ settled_at: new Date().toISOString() })
+      .update({ settled_at: now })
       .is("settled_at", null)
       .gte("status", 400)
       .select("id");
-    if (error) {
-      console.error("[meter] 结算失败请求出错:", error.message);
-      return 0;
+    if (failed.error) {
+      console.error("[meter] 结算失败请求出错:", failed.error.message);
     }
-    return data?.length ?? 0;
+
+    // 成功但一直没有 token：等过了宽限期还是空，就认定算不出钱，结清掉
+    const noTokens = await adminClient()
+      .from("relay_usage")
+      .update({ settled_at: now })
+      .is("settled_at", null)
+      .is("cost_usd", null)
+      .lt("status", 400)
+      .is("prompt_tokens", null)
+      .is("completion_tokens", null)
+      .lt("created_at", cutoff)
+      .select("id");
+    if (noTokens.error) {
+      console.error("[meter] 结算无 token 请求出错:", noTokens.error.message);
+    }
+
+    return (failed.data?.length ?? 0) + (noTokens.data?.length ?? 0);
   } catch (e) {
     console.error("[meter] settleFailed 出错:", (e as Error).message);
     return 0;
