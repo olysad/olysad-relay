@@ -26,6 +26,8 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 
 ## 已知限制
 
+- **管理页的脚本用「哑标签 + 客户端插入」注入**，不能改成直接写 `<script>` 或 `next/script`。
+  见下面「管理页脚本为什么这么注入」。
 - **`vercel.app` 域名在国内会被 DNS 污染**（实测连续三次解析出三个不相关的 IP，
   `108.160.165.147` / `162.125.2.5` / `118.107.180.216`，全部不可达）。
   **必须绑自定义域名才能在国内稳定用。**
@@ -948,6 +950,24 @@ supabase/schema.sql             # 建表语句（全量，新库一次建完）
 supabase/migrations/            # 增量迁移，已有项目按文件名顺序执行
 scripts/hash-password.mjs       # 给首个管理员手工建号时算密码哈希
 ```
+
+### 管理页脚本为什么这么注入（2026-12-01 踩坑）
+
+管理页的交互逻辑（搜索、新建账号、限额弹窗……）是一大段用 `String.raw` 写的原生 JS，
+在 `src/app/admin/pageScript.ts`。注入方式踩过两次坑，**别再改回去**：
+
+| 做法 | 结果 |
+| --- | --- |
+| `<script dangerouslySetInnerHTML>` 直接写在 JSX 里 | React 水合对不上 `<script>` 节点，抛 `Minified React error #418`，整页重渲染，**原生事件监听绑在旧 DOM 上，全被冲掉** |
+| `next/script` 的 `<Script>{code}</Script>` | **压根不执行**。next/script 期待 `src` 外链，children 只当兜底提示 |
+| text/plain 哑标签 + 客户端组件取出后插入 | 见 `src/app/admin/AdminBoot.tsx`，当前做法 |
+
+**症状长什么样**（以后看到别奇怪）：用户列表能正常显示（那是 `fetch` + `innerHTML` 重画的），
+但**搜索框打字不筛、保存按钮点了没反应、弹窗关不掉**——所有 `addEventListener` 绑定的都失效。
+而且 Console 里很难看到报错（打开控制台时水合早完成了）。
+
+这个坑是靠 `olysad-test` 仓库的端到端测试抓出来的（页面加载前就挂 `pageerror` 监听），
+只靠肉眼看和 curl 是发现不了的。
 
 ### 界面文案不写死上游名字
 

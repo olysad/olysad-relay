@@ -27,6 +27,7 @@ import { redirect } from "next/navigation";
 import { requireUser } from "@/lib/session";
 import { css } from "../dashboard/styles";
 import { BODY as ADMIN_SCRIPT } from "./pageScript";
+import { AdminBoot } from "./AdminBoot";
 
 export const metadata: Metadata = { title: "管理员设置 · olysad-relay" };
 export const dynamic = "force-dynamic";
@@ -72,7 +73,6 @@ const script = ADMIN_SCRIPT;
 function AdminView({ username }: { username: string }) {
   return (
     <>
-      <script dangerouslySetInnerHTML={{ __html: script }} />
       <main>
         <div className="head">
           <div>
@@ -331,6 +331,21 @@ function AdminView({ username }: { username: string }) {
           </div>
         </div>
       </main>
+      {/*
+        页面脚本：**不能**直接写成 <script dangerouslySetInnerHTML>，
+        也不能用 next/script（两条路都被水合搞死，见下面 AdminBoot 的注释）。
+
+        做法：SSR 时把代码放进 `type="text/plain"` 的哑标签——浏览器不会执行它，
+        React 也有一个真实节点可以对上，水合不报 #418；
+        再由客户端组件 AdminBoot 把它取出来、用 <script> 插入、last-of-type 检查防重复。
+      */}
+      <script
+        id="admin-page-src"
+        type="text/plain"
+        suppressHydrationWarning
+        dangerouslySetInnerHTML={{ __html: script }}
+      />
+      <AdminBoot />
     </>
   );
 }
