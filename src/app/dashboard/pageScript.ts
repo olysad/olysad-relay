@@ -41,6 +41,20 @@ const esc = (v) => String(v ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 const usd = (n) => n === null || n === undefined ? '—'
   : '$' + Number(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 const fmt = (n) => n >= 1e6 ? (n/1e6).toFixed(2)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'k' : String(n);
+/**
+ * 耗时显示。**不要拿 fmt() 来做这件事**（2026-12 真实踩过）：
+ * fmt 是给 token / 次数用的千位缩写，拿它格式化毫秒会拼出 "9.1kms" 这种
+ * 根本不存在的单位（9120ms → "9.1k" + "ms"）。
+ *
+ * 规则：不到 1 秒按毫秒显示；1 秒以上换成秒，带一位小数。
+ * 与下面明细表的「耗时」列共用，两处口径必须一致。
+ */
+const dur = (ms) => {
+  if (ms === null || ms === undefined) return '—';
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return '—';
+  return n >= 1000 ? (n / 1000).toFixed(1) + 's' : Math.round(n) + 'ms';
+};
 /** 花费卡片的标题跟着统计周期变：1 天 / 7 天 / 30 天（一个月） */
 const costLabel = (days) => days === 1 ? '今日花费（估算）' : '最近 ' + days + ' 天花费（估算）';
 async function load(days) {
@@ -63,7 +77,8 @@ async function load(days) {
   $('calls').textContent = fmt(s.total_calls);
   $('ptok').textContent = fmt(s.total_prompt_tokens);
   $('ctok').textContent = fmt(s.total_completion_tokens);
-  $('dur').textContent = fmt(s.avg_duration_ms) + 'ms';
+  // 平均耗时用 dur() 而不是 fmt()+ 'ms'：后者会变成 "9.1kms" 这种假单位
+  $('dur').textContent = dur(s.avg_duration_ms);
   // 「花费（估算）」跟着 1/7/30 天周期走，跟同一排的调用次数、tokens 是同一个口径；
   // 标题里的周期数字和待定计数一起换，免得用户以为数字没变
   $('cost-lbl').textContent = costLabel(days);
@@ -74,7 +89,7 @@ async function load(days) {
     ? '<table class="wide-only"><tr><th>时间</th><th>IP</th><th>模型</th><th>密钥</th><th>状态</th><th>tokens</th><th>耗时</th><th>金额</th></tr>' +
       s.recent.map(r => '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="mono">' +
         esc(r.client_ip || '-') + '</td><td>' + esc(r.model || '-') + '</td><td>' + (keyTag(r) || '-') + '</td><td class="' + (r.status >= 400 ? 'bad' : 'ok') + '">' +
-        r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + r.duration_ms + 'ms</td><td class="mono">' +
+        r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + dur(r.duration_ms) + '</td><td class="mono">' +
         costText(r) + '</td></tr>').join('') +
       '</table>' +
       // 窄屏：一行只放时间/模型/状态，其余折叠，点 ⋯ 展开
@@ -93,7 +108,7 @@ async function load(days) {
             '<div><span>IP</span><code>' + esc(r.client_ip || '-') + '</code></div>' +
             '<div><span>密钥</span><code>' + (r.key_prefix ? esc(r.key_prefix) : '-') + '</code></div>' +
             '<div><span>tokens</span><b>' + (r.total_tokens ?? '-') + '</b></div>' +
-            '<div><span>耗时</span><b>' + r.duration_ms + 'ms</b></div>' +
+            '<div><span>耗时</span><b>' + dur(r.duration_ms) + '</b></div>' +
             '<div><span>金额</span><b class="cost">' + costText(r) + '</b></div>' +
           '</div></div>' +
         '</div>';
