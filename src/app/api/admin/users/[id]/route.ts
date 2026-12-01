@@ -131,9 +131,13 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
 
     // 限额放在最后写：前面几步（改密码 / 改角色）失败时就不会把限额先改掉一半。
     //
-    // 写之前先做总额校核：所有人的限额加起来不能超过剩余估算余额，否则超出的部分
+    // 写之前做总额校核：所有人的限额加起来不能超过剩余估算余额，否则超出的部分
     // 是我们垫钱。allocated 要排除本人——他是「改成」这个新值，不是叠加。
-    // 拿不到余额时 checkAllocation 会放行并给 warning，界面上会提示管理员。
+    //
+    // 顺序上「先校核、后写」：校核不过就不该写进库。
+    // 但校核要查上游，慢的时候会拖住保存，所以 remainingBudget 内部有硬时限
+    // （3 秒 fetch 超时 + 5 秒外层兜底）。拿不到余额时放行并给 warning——
+    // 这个取舍有代价，见 README「查不到余额时放行」。
     let allocationWarning: string | undefined;
     if (wantsLimit) {
       const allocated = await totalAllocatedLimit(id);

@@ -1,5 +1,5 @@
 import { loadLedger, currentCharged } from "./billing";
-import { fetchUsage } from "./upstream";
+import { fetchUsage, type UpstreamUsage } from "./upstream";
 import { statsEnabled } from "./config";
 
 /**
@@ -24,19 +24,65 @@ export interface RemainingBudget {
   error?: string;
 }
 
-/** 查一次剩余预算。查上游失败不抛，返回 remaining_usd: null，让调用方自己决定宽严。 */
+/**
+ * 查上游用量的超时（毫秒）。
+ *
+ * 为什么要有：`fetchUsage()` 内部给的是 20 秒超时，而「改限额」是管理员点一下就要有反馈的操作——
+ * 上游慢的时候保存要转 20 秒，看起来就像按钮没反应（踩过）。
+ * 这里再压一道：拿不到就按「未知」处理，交给调用方决定宽严。
+ */
+const USAGE_TIMEOUT_MS = 3000;
+/** 外层硬时限：fetch 那边被 socket 拖住时，到点直接放弃（比 USAGE_TIMEOUT_MS 留一点余量） */
+const HARD_LIMIT_MS = 5000;
+
+/**
+ * 查一次剩余预算。查上游失败 / 超时不抛，返回 remaining_usd: null，让调用方自己决定宽严。
+ *
+ * 关于「超时」：`AbortSignal.timeout` 只保证「我们不再等它」，底层 socket 的收尾
+ * 仍可能拖住事件循环（尤其连不上、建连卡死的时候，实测外面还是慢好几秒）。
+ * 所以这里额外用 `Promise.race` 兜一层**整体时限**：到点就返回「未知」，
+ * 让调用方（改限额）立刻拿到响应，不被上游拖住。丢掉的那个 promise 内部有 try/catch，
+ * 晚些时候 reject 也不会变成未捕获异常。
+ */
 export async function remainingBudget(): Promise<RemainingBudget> {
   if (!statsEnabled()) {
     return { used_usd: null, charged_usd: 0, remaining_usd: null, error: "统计未启用" };
   }
 
-  const ledger = await loadLedger();
-  const charged = currentCharged(ledger);
+  let charged = 0;
+  try {
+    charged = currentCharged(await loadLedger());
+  } catch (e) {
+    return {
+      used_usd: null,
+      charged_usd: 0,
+      remaining_usd: null,
+      error: `读充值流水失败：${(e as Error).message}`,
+    };
+  }
 
   let used: number | null = null;
   let error: string | undefined;
   try {
-    const usage = await fetchUsage();
+    // 两重保险：
+    //  1) 把超时传进 fetch，它按这个时间中断连接；
+    //  2) 外面再 race 一个略长的硬时限，卡在建连 / DNS 时也能提前返回。
+    //
+    // 定时器用完要 clear：上游很快回来时，那个 5 秒的 setTimeout 还挂着，
+    // 会让 Node 多留一个待触发的定时器（请求多了就是泄漏）。
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const hardLimit = new Promise<UpstreamUsage>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ used_usd: null, error: `查上游超过 ${HARD_LIMIT_MS / 1000} 秒没回应` }),
+        HARD_LIMIT_MS,
+      );
+    });
+    let usage: UpstreamUsage;
+    try {
+      usage = await Promise.race([fetchUsage(USAGE_TIMEOUT_MS), hardLimit]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     used = usage.used_usd;
     if (used === null) error = usage.error ?? "上游没给出用量";
   } catch (e) {

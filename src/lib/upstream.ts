@@ -28,6 +28,9 @@ export async function fetchUpstreamUsage(
   base: string,
   key: string,
   extraHeaders: CustomHeader[] = [],
+  /** 可选的调用方超时（毫秒）。不传就用默认 20 秒。
+   *  改限额这类「点了就要有反馈」的操作传个小的，别让上游拖住整个请求。 */
+  timeoutMs = 20_000,
 ): Promise<UpstreamUsage> {
   if (!key) return { used_usd: null, error: "上游密钥未配置（管理员可在后台设置）" };
 
@@ -41,7 +44,8 @@ export async function fetchUpstreamUsage(
   try {
     const res = await fetch(`${base.replace(/\/+$/, "")}/dashboard/billing/usage`, {
       headers,
-      signal: AbortSignal.timeout(20000),
+      // 用调用方给的时间：对外层来说这是"到点就放弃"，并且真的中断连接
+      signal: AbortSignal.timeout(timeoutMs),
       cache: "no-store",
     });
     if (!res.ok) {
@@ -64,7 +68,7 @@ export async function fetchUpstreamUsage(
  * 密钥和额外头都从数据库读（管理员在后台改，见 settings.ts），
  * 环境变量不再参与——除了库里为空时的首次迁移种子。
  */
-export async function fetchUsage(): Promise<UpstreamUsage> {
+export async function fetchUsage(timeoutMs?: number): Promise<UpstreamUsage> {
   const [key, extra] = await Promise.all([getUpstreamKey(), getCustomHeaders()]);
-  return fetchUpstreamUsage(billingTarget(), key ?? "", extra);
+  return fetchUpstreamUsage(billingTarget(), key ?? "", extra, timeoutMs);
 }

@@ -424,21 +424,35 @@ function isOver(u) {
   return lim !== null && lim !== undefined && Number(u.spent_usd) >= Number(lim);
 }
 
-/** 表格里的「已用 / 限额」：限额为 null 显示「不限」，超限标红 */
+/**
+ * 表格里的「已用 / 限额」：一个小进度条 + 数字。
+ *
+ * 为什么不用纯文字：现在一屏要扫好几个人的额度，纯文字「$4.90 / $5.00」得逐个读数字，
+ * 有条形以后「谁快满了」一眼就能看出来。超限变红，不限显示「不限」不画条。
+ */
 function limCell(u) {
-  const over = isOver(u);
   const lim = u.credit_limit_usd;
   const unlimited = lim === null || lim === undefined;
-  return '<span class="sp">' + usd(u.spent_usd) + '</span>' +
-    '<span class="dim"> / </span>' +
-    '<span class="lim' + (unlimited ? ' none' : '') + (over ? ' over' : '') + '">' +
-    usdLim(lim) + '</span>' +
-    (over ? '<span class="over"> 超限</span>' : '');
+  const spent = Number(u.spent_usd) || 0;
+  const over = isOver(u);
+
+  if (unlimited) {
+    return '<div class="uq"><div class="uqn"><span class="uqsp">' + usd(spent) + '</span>' +
+      '<span class="uqinf">不限</span></div></div>';
+  }
+  const pct = lim > 0 ? Math.min((spent / lim) * 100, 100) : 100;
+  return '<div class="uq">' +
+    '<div class="uqn"><span class="uqsp">' + usd(spent) + '</span>' +
+      '<span class="uqsep">/</span><span class="uqlim">' + usdLim(lim) + '</span>' +
+      (over ? '<span class="uqtip">已超限</span>' : '') + '</div>' +
+    '<div class="uqbar"><i class="uqfill' + (over ? ' over' : pct >= 80 ? ' warn' : '') +
+      '" style="width:' + pct.toFixed(1) + '%"></i></div>' +
+    '</div>';
 }
 
-/** 「限额」按钮：超限时换个颜色，管理员扫一眼就能发现 */
+/** 「限额」按钮：这页最常用的操作，样式做成小按钮（超限变红），扫一眼就能发现 */
 function limBtn(u) {
-  return '<button class="link' + (isOver(u) ? ' overlim' : '') + '" data-act="limit" data-id="' + u.id + '">限额</button>';
+  return '<button class="limbtn' + (isOver(u) ? ' overlim' : '') + '" data-act="limit" data-id="' + u.id + '">限额</button>';
 }
 
 /**
@@ -475,7 +489,7 @@ function renderUsers() {
       ? '<button class="link" data-act="demote" data-id="' + u.id + '">降为普通用户</button>'
       : '<button class="link" data-act="promote" data-id="' + u.id + '">设为管理员</button>';
     return '<tr>' +
-      '<td>' + esc(u.username) + (isMe ? '<span class="me-tag">（你）</span>' : '') + '</td>' +
+      '<td class="uname-cell">' + esc(u.username) + (isMe ? '<span class="me-tag">（你）</span>' : '') + '</td>' +
       '<td>' + badge + '</td>' +
       '<td class="dim">' + new Date(u.created_at).toLocaleString('zh-CN') + '</td>' +
       '<td>' + (u.key_count ?? 0) + '</td>' +
@@ -741,8 +755,14 @@ async function saveLimit() {
     return;
   }
 
-  $('limit-save').disabled = true;
+  // 请求期间必须有可见反馈：以前只把按钮置灰，文字不变，
+  // 上游慢的时候（余额校核要查上游）人看着就是「点了没反应」。
+  const btn = $('limit-save');
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '保存中…';
   $('limit-err').textContent = '';
+  $('limit-err').className = 'err';
   try {
     const res = await fetch('/api/admin/users/' + encodeURIComponent(limTarget.id), {
       method: 'PATCH',
@@ -771,7 +791,8 @@ async function saveLimit() {
   } catch (e) {
     $('limit-err').textContent = '网络错误，稍后再试';
   } finally {
-    $('limit-save').disabled = false;
+    btn.disabled = false;
+    btn.textContent = label;
   }
 }
 

@@ -345,8 +345,30 @@ const adminCss = `
 .admin-select { height: 34px; padding: 0 10px; border: 1px solid #d8dee4; border-radius: 6px;
                 background: #fff; font-size: 13px; color: #1f2328; cursor: pointer; }
 /* 表格里的操作按钮排一行，窄屏换行 */
+/* ---- 用户列表：专门的表格样式，比通用 table 精致一点 ---- */
+#users { background: #fff; border: 1px solid #e1e4e8; border-radius: 10px;
+         overflow: hidden; box-shadow: 0 1px 2px rgba(27,31,36,.04); }
+#users table { font-size: 13px; }
+#users th { background: #f6f8fa; font-size: 11.5px; font-weight: 600; color: #57606a;
+            text-transform: uppercase; letter-spacing: .04em; padding: 9px 14px;
+            border-bottom: 1px solid #e1e4e8; white-space: nowrap; }
+#users td { padding: 11px 14px; border-bottom: 1px solid #f0f2f4; vertical-align: middle; }
+#users tr:last-child td { border-bottom: 0; }
+#users tbody tr:hover td, #users tr:hover td { background: #fafbfc; }
+/* 用户名：等宽更好对齐，自己那一行加个浅色底 */
+.uname-cell { font-weight: 600; color: #1f2328; }
 .uacts { white-space: nowrap; }
 .uacts .link, .uacts .del { font-size: 12px; }
+/* 「限额」是这页最常用的操作，做成小实心按钮，跟文字链接拉开主次 */
+.uacts .limbtn { display: inline-flex; align-items: center; height: 26px; padding: 0 11px;
+                 border: 1px solid #d8dee4; border-radius: 6px; background: #fff;
+                 color: #1f2328; font-size: 12px; font-weight: 500; cursor: pointer;
+                 margin-right: 6px; transition: background .12s, border-color .12s; }
+.uacts .limbtn:hover { background: #f6f8fa; border-color: #c9d1d9; }
+.uacts .limbtn.overlim { background: #fff0ef; border-color: #f5c2c0; color: #cf222e; }
+.uacts .limbtn.overlim:hover { background: #ffe9e7; }
+/* 危险操作和普通操作之间留点距离，避免误点 */
+.uacts .del { margin-left: 4px; }
 /* 限额按钮：蓝色 link 统一样式，超限时换成红一点的「限额」提醒管理员 */
 .uacts .link.overlim { color: #cf222e; font-weight: 600; }
 .rolepill { display: inline-block; font-size: 11.5px; border-radius: 999px; padding: 1px 9px; font-weight: 600; }
@@ -379,13 +401,25 @@ const adminCss = `
 .liminput { width: 100%; box-sizing: border-box; font-family: ui-monospace, Menlo, monospace; }
 .liminput:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
 /* 表格里的「已用 / 限额」一列：窄，不折行；超限整格标红 */
-.ulim { white-space: nowrap; font-size: 12.5px; }
-.ulim .sp { font-family: ui-monospace, Menlo, monospace; }
-.ulim .lim { color: #656d76; font-family: ui-monospace, Menlo, monospace; }
-.ulim .lim.none { font-family: inherit; }
-.ulim .over { color: #cf222e; font-weight: 600; }
+/* 额度单元格：数字一行 + 进度条一行 */
+.uq { min-width: 132px; }
+.uqn { display: flex; align-items: baseline; gap: 4px; white-space: nowrap;
+       font-variant-numeric: tabular-nums; line-height: 1.3; }
+.uqsp { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; color: #1f2328; font-weight: 600; }
+.uqsep { color: #d0d7de; font-size: 11px; }
+.uqlim { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: #656d76; }
+.uqinf { font-size: 12px; color: #8b949e; }
+.uqtip { font-size: 10.5px; color: #cf222e; font-weight: 600; margin-left: 2px; }
+.uqbar { height: 4px; border-radius: 2px; background: #eef0f2; margin-top: 4px; overflow: hidden; }
+.uqfill { display: block; height: 100%; border-radius: 2px; background: #2da44e;
+          transition: width .2s ease; }
+.uqfill.warn { background: #d4a72c; }
+.uqfill.over { background: #cf222e; }
 /* 窄屏列表里显示同一组数字，换行放 */
-.umeta .ulim { display: inline; white-space: normal; }
+/* 窄屏：额度放进 .umeta 那一行，进度条压扁成内联条 */
+.umeta .uq { display: inline-flex; align-items: center; gap: 6px; min-width: 0; vertical-align: middle; }
+.umeta .uqn { gap: 3px; }
+.umeta .uqbar { width: 46px; margin-top: 0; flex: none; }
 
 @media (max-width: 520px) {
   .pwmask { align-items: flex-end; padding: 0; }
