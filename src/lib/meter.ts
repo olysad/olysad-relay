@@ -64,7 +64,7 @@ export interface SettleResult {
  * 把失败请求（HTTP >= 400）标成「已结清、无金额」。
  *
  * 它们没有正常产出，不参与金额分配，也不该一直显示「待定」。
- * 结清后面板上显示「—」，既不占待结名额，也不会被后面的余额「认领」。
+ * 结清后控制台上显示「—」，既不占待结名额，也不会被后面的余额「认领」。
  */
 export async function settleFailed(): Promise<number> {
   if (!statsEnabled()) return 0;

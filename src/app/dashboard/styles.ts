@@ -1,5 +1,5 @@
 /**
- * 面板和记录页共用的内联样式。
+ * 控制台和记录页共用的内联样式。
  * 两个页面都要 <style dangerouslySetInnerHTML>，放这里免得抄两份、以后改一处。
  */
 export const css = `

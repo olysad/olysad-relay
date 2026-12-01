@@ -1,6 +1,10 @@
-import { RELAY_TARGET, RELAY_TOKEN } from "@/lib/config";
+import { RELAY_TARGET } from "@/lib/config";
+import HomeActions from "./_components/HomeActions";
+import { currentUser } from "./_components/session.server";
 
 export const metadata = { title: "olysad-relay" };
+// 首页要显示「你现在登录的是谁」，得读会话
+export const dynamic = "force-dynamic";
 
 /** 构建时间（next.config.ts 里在构建时注入），用来确认「线上是不是这次的新版本」 */
 function buildStamp(): string {
@@ -13,78 +17,114 @@ function buildStamp(): string {
   return `${cn.getUTCFullYear()}-${pad(cn.getUTCMonth() + 1)}-${pad(cn.getUTCDate())} ${pad(cn.getUTCHours())}:${pad(cn.getUTCMinutes())}`;
 }
 
-export default function Home() {
-  const masked = RELAY_TOKEN
-    ? RELAY_TOKEN.slice(0, 4) + "••••" + RELAY_TOKEN.slice(-2)
-    : "(未设置)";
+export default async function Home() {
+  const user = await currentUser();
 
   return (
-    <main style={{ maxWidth: 720, margin: "0 auto", padding: "48px 20px", lineHeight: 1.7 }}>
+    <main style={pageStyle}>
       <h1 style={{ fontSize: 24, marginBottom: 8 }}>olysad-relay</h1>
       <p style={{ color: "#666", marginTop: 0 }}>AIHubMix 反向代理 · 带用量统计</p>
 
+      {/*
+        原来的「当前 token：xxxx••••xx」删掉了。
+        上线后 RELAY_TOKEN 环境变量会被去掉，页面不该再暗示「token 是一串要抄下来的东西」：
+        调用方现在用的是自己在控制台建的 sk-oly-* 密钥，界面引导到这里就行。
+      */}
+      <h2 style={{ fontSize: 17, marginTop: 32 }}>开始使用</h2>
+      {user ? (
+        <>
+          <p style={{ marginTop: 0, color: "#57606a" }}>
+            当前登录：<b style={{ color: "#1f2328" }}>{user.username}</b>
+            {user.role === "admin" ? "（管理员）" : ""}
+          </p>
+          <p style={ctaRowStyle}>
+            <a href="/console" style={primaryBtnStyle}>去控制台</a>
+            <a href="/dashboard" style={secBtnStyle}>看用量信息</a>
+          </p>
+        </>
+      ) : (
+        <>
+          <p style={{ marginTop: 0, color: "#57606a" }}>
+            本服务不开放自助注册，账号由管理员开通。
+            登录后在控制台建一把自己的 API 密钥，就能开始调用。
+          </p>
+          <p style={ctaRowStyle}>
+            <a href="/login" style={primaryBtnStyle}>去登录</a>
+          </p>
+          <p style={{ margin: "10px 0 0", fontSize: 13, color: "#8b949e" }}>
+            还没有账号？请联系管理员开通。
+          </p>
+        </>
+      )}
+
       <h2 style={{ fontSize: 17, marginTop: 32 }}>调用方式</h2>
       <pre style={boxStyle}>
-{`# token 写在 header（推荐）
+{`# 密钥写在 header
 curl ${RELAY_TARGET}/v1/chat/completions \\
-  -H "x-relay-token: <RELAY_TOKEN>" \\
-  -H "Authorization: Bearer sk-xxx" \\
+  -H "Authorization: Bearer sk-oly-你的密钥" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"...","messages":[...]}'
-
-# 或 token 写在路径第一段
-curl ${RELAY_TARGET}/<RELAY_TOKEN>/v1/chat/completions ...`}
+  -d '{"model":"...","messages":[...]}'`}
       </pre>
 
       <h2 style={{ fontSize: 17, marginTop: 32 }}>自检</h2>
-      <div>
-        <p style={{ display: "flex", alignItems: "center", gap: 10, margin: 0 }}>
-          <button id="ping-btn" style={pingBtnStyle}>测试连通性</button>
-          <a href="/dashboard" style={pingBtnStyle}>面板</a>
-        </p>
-        <span id="ping-out" style={{ fontSize: 13, color: "#656d76", display: "block", marginTop: 8 }}></span>
-      </div>
+      {/* 首页只保留「测试连通性」+ 跳控制台；超链接塞进服务端组件里，
+          按钮里的脚本挪到 HomeActions（客户端组件），不再用 document 拼字符串 */}
+      <HomeActions target={user ? "/console" : "/dashboard"} targetLabel={user ? "控制台" : "用量信息"} />
 
-      <p style={{ color: "#888", fontSize: 13, marginTop: 32 }}>
-        当前 token：{masked}
-      </p>
-      <p style={{ color: "#888", fontSize: 13, marginTop: 4 }}>
+      <p style={{ color: "#888", fontSize: 13, marginTop: 32, marginBottom: 4 }}>
         最后更新：{buildStamp() || "未知"}
       </p>
-
-      <script
-        dangerouslySetInnerHTML={{
-          __html: `
-document.addEventListener('DOMContentLoaded', () => {
-  const btn = document.getElementById('ping-btn');
-  const out = document.getElementById('ping-out');
-  btn.addEventListener('click', async () => {
-    btn.disabled = true;
-    out.style.color = '#656d76';
-    out.textContent = '检测中…';
-    try {
-      const res = await fetch('/api/ping', { cache: 'no-store' });
-      const j = await res.json();
-      if (res.ok && j.ok) {
-        out.style.color = '#1a7f37';
-        out.textContent = 'OK · 上游 ' + j.target + ' · 统计 ' + j.stats;
-      } else {
-        out.style.color = '#cf222e';
-        out.textContent = '异常 · HTTP ' + res.status;
-      }
-    } catch (e) {
-      out.style.color = '#cf222e';
-      out.textContent = '请求失败：' + e.message;
-    }
-    btn.disabled = false;
-  });
-});
-`,
-        }}
-      />
+      <p style={{ color: "#a5adb6", fontSize: 12, marginTop: 0 }}>
+        界面与在线统计由本站提供，不显示任何服务端密钥。
+      </p>
     </main>
   );
 }
+
+const pageStyle: React.CSSProperties = {
+  // 手机上左右留 16px，桌面上居中限宽 720；配合全局 box-sizing 不会横向溢出
+  maxWidth: 720,
+  margin: "0 auto",
+  padding: "clamp(24px, 6vw, 48px) clamp(16px, 4vw, 20px) 48px",
+  lineHeight: 1.7,
+};
+
+const ctaRowStyle: React.CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  gap: 10,
+  margin: "14px 0 0",
+};
+
+// 手机上拇指点得准：高 44px、字 15px
+const primaryBtnStyle: React.CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  minHeight: 44,
+  padding: "0 18px",
+  borderRadius: 10,
+  background: "#1f2328",
+  color: "#fff",
+  fontSize: 15,
+  fontWeight: 500,
+  textDecoration: "none",
+};
+
+const secBtnStyle: React.CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  minHeight: 44,
+  padding: "0 18px",
+  borderRadius: 10,
+  background: "#fff",
+  border: "1px solid #d8dee4",
+  color: "#1f2328",
+  fontSize: 15,
+  fontWeight: 500,
+  textDecoration: "none",
+};
 
 const boxStyle: React.CSSProperties = {
   background: "#f6f8fa",
@@ -95,15 +135,5 @@ const boxStyle: React.CSSProperties = {
   overflowX: "auto",
   whiteSpace: "pre-wrap",
   wordBreak: "break-all",
-};
-
-const pingBtnStyle: React.CSSProperties = {
-  border: "1px solid #d8dee4",
-  background: "#fff",
-  borderRadius: 6,
-  padding: "5px 12px",
-  fontSize: 13,
-  cursor: "pointer",
-  color: "#57606a",
-  textDecoration: "none",
+  margin: 0,
 };

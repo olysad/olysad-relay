@@ -1,0 +1,50 @@
+import { cookies } from "next/headers";
+import { SESSION_COOKIE, verifySession } from "./auth";
+import { findUserById } from "./users";
+import type { SessionUser, User } from "./types";
+
+/**
+ * 会话 → 用户 的编排层。
+ *
+ * 依赖方向只有一条：session → auth（验签）+ users（查库）。
+ * auth.ts 只管签名、users.ts 只管表，谁都不认识对方，这里把它们拼起来。
+ *
+ * 为什么「验签之后还要回库查一次」：签名只能证明「这张签证是我们签的」，
+ * 证明不了「人还该不该有这些权限」。删号 / 降级 / 改名之后，
+ * 旧 Cookie 必须在下一秒就失效——回库一查就知道。
+ */
+
+/**
+ * 服务端读会话。
+ *
+ * 查库失败（Supabase 抖了 / 网络抖了）时退回签名里的信息，
+ * 宁可少拦一次，也不要因为数据库瞬断把所有人踢下线。
+ */
+export async function getSession(): Promise<User | null> {
+  const jar = await cookies();
+  return resolveSession(jar.get(SESSION_COOKIE)?.value);
+}
+
+/** 拿一段原始 Cookie 值换用户；接口层（有 req 对象、没有 cookies() 上下文）用这个 */
+export async function resolveSession(cookieValue: string | undefined): Promise<User | null> {
+  const session = verifySession(cookieValue);
+  if (!session) return null;
+  try {
+    const fresh = await findUserById(session.id);
+    // 查得到库、但用户没了：会话作废
+    return fresh;
+  } catch {
+    return { ...(session as SessionUser), created_at: "" };
+  }
+}
+
+/** 必须已登录，否则 null（调用方回 401 / 跳登录页） */
+export async function requireUser(): Promise<User | null> {
+  return getSession();
+}
+
+/** 必须已登录且是管理员，否则 null（调用方回 401 / 403） */
+export async function requireAdmin(): Promise<User | null> {
+  const user = await getSession();
+  return user && user.role === "admin" ? user : null;
+}

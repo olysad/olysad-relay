@@ -1,10 +1,11 @@
-import { AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR, billingTarget } from "./config";
+import { billingTarget } from "./config";
+import { getBillingHeader, getUpstreamKey } from "./settings";
 
 /**
  * 查 AIHubMix 上游的累计已用金额。
  *
  * 单独拎出来是因为有两个不相干的功能都要用它：
- *   - 面板账单（billing.ts）：显示「已用 / 余额」
+ *   - 控制台账单（billing.ts）：显示「已用 / 余额」
  *   - 调用金额统计（meter.ts）：拿累计花费当基准去分配单次金额
  * 两边都只依赖这个函数，不互相 import —— 任何一边改坏都不影响另一边。
  *
@@ -25,7 +26,7 @@ export async function fetchUpstreamUsage(
   key: string,
   extraHeader: string,
 ): Promise<UpstreamUsage> {
-  if (!key) return { used_usd: null, error: "AIHUBMIX_API_KEY 未配置" };
+  if (!key) return { used_usd: null, error: "上游密钥未配置（管理员可在后台设置）" };
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${key}`,
@@ -57,7 +58,13 @@ export async function fetchUpstreamUsage(
   }
 }
 
-/** 用默认配置查一次；mt/meter 和账单面板都走这个入口 */
-export function fetchUsage(): Promise<UpstreamUsage> {
-  return fetchUpstreamUsage(billingTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
+/**
+ * 用默认配置查一次；meter 和账单控制台都走这个入口。
+ *
+ * 密钥和额外头都从数据库读（管理员在后台改，见 settings.ts），
+ * 环境变量不再参与——除了库里为空时的首次迁移种子。
+ */
+export async function fetchUsage(): Promise<UpstreamUsage> {
+  const [key, header] = await Promise.all([getUpstreamKey(), getBillingHeader()]);
+  return fetchUpstreamUsage(billingTarget(), key ?? "", header);
 }

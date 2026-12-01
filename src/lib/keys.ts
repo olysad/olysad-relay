@@ -1,0 +1,248 @@
+import { createHash, randomBytes } from "node:crypto";
+import { adminClient } from "./supabase";
+import type { Role } from "./types";
+
+/**
+ * 转发密钥（sk-oly-*）。
+ *
+ * 明文只在创建那一刻返回给用户一次，库里存 sha256：
+ *   - 库被拖了也拿不到能用的 key；
+ *   - 转发时把收到的 token 算一次 sha256 就能直接命中唯一索引，不用逐行比对。
+ * 代价是「忘了就找不回」，只能重新发一把——这是对的取舍。
+ */
+
+/** 每用户最多几把。跟数据库触发器里的 5 保持一致 */
+export const KEY_LIMIT = 5;
+
+const PREFIX = "sk-oly-";
+
+export interface ApiKey {
+  id: number;
+  name: string | null;
+  /** sk-oly-xxxxxx，明文开头的一小截 */
+  key_prefix: string;
+  /** 打码后的展示串，形如 sk-oly-a1b2c3…f9z3；列表里直接显示这个 */
+  masked: string;
+  status: "active" | "disabled";
+  created_at: string;
+  last_used_at: string | null;
+}
+
+interface KeyRow {
+  id: number | string;
+  user_id: number | string;
+  name: string | null;
+  key_prefix: string;
+  key_suffix: string | null;
+  status: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+const COLS = "id,user_id,name,key_prefix,key_suffix,status,created_at,last_used_at";
+
+function toApiKey(row: KeyRow): ApiKey {
+  return {
+    id: Number(row.id),
+    name: row.name ?? null,
+    key_prefix: row.key_prefix,
+    masked: maskKey(row.key_prefix, row.key_suffix),
+    status: row.status === "active" ? "active" : "disabled",
+    created_at: String(row.created_at),
+    last_used_at: row.last_used_at ? String(row.last_used_at) : null,
+  };
+}
+
+/**
+ * 打码串：sk-oly-a1b2c3…f9z3。
+ * 只露头 6 位、尾 4 位——够用户在列表里分清哪把是哪把，
+ * 中间缺失的部分（22 位 base36，约 114 bit）依然是猜不出来的。
+ */
+export function maskKey(keyPrefix: string, keySuffix: string | null | undefined): string {
+  return keySuffix ? `${keyPrefix}…${keySuffix}` : `${keyPrefix}…`;
+}
+
+/** 明文 token → 库里的查找哈希。统一转小写再算，免得大小写不同查不到 */
+export function hashToken(token: string): string {
+  return createHash("sha256").update(token.trim(), "utf8").digest("hex");
+}
+
+/** 生成明文：sk-oly- + 32 位 base36 随机（约 165 bit 熵）。只用小写字母数字，复制粘贴不会出错 */
+export function generateToken(): string {
+  const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+  const bytes = randomBytes(32);
+  let out = "";
+  for (let i = 0; i < 32; i++) {
+    out += alphabet[bytes[i]! % 36];
+  }
+  return PREFIX + out;
+}
+
+/** 看起来像不像我们发的 key。转发路由先用它快速排除，省一次查库 */
+export function looksLikeKey(token: string): boolean {
+  return /^sk-oly-[a-z0-9]{32}$/.test(token.trim());
+}
+
+/** 我的密钥列表，新的在前。永远不带明文 */
+export async function listKeys(userId: number): Promise<ApiKey[]> {
+  const { data, error } = await adminClient()
+    .from("relay_keys")
+    .select(COLS)
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data ?? []).map((r) => toApiKey(r as KeyRow));
+}
+
+export type CreateKeyResult =
+  | { ok: true; key: ApiKey; plaintext: string }
+  | { ok: false; reason: "limit" };
+
+/**
+ * 新建密钥。
+ *
+ * 上限先在应用层查一次，给个友好提示；真正的强约束在数据库触发器里
+ * （并发时两边都数到 4，只有一边能插进去）。触发器抛的 exception 'key_limit'
+ * 在这里翻译成同样的「到上限了」。
+ */
+export async function createKey(userId: number, name: string | null): Promise<CreateKeyResult> {
+  const { count, error: countError } = await adminClient()
+    .from("relay_keys")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId);
+  if (countError) throw new Error(countError.message);
+  if ((count ?? 0) >= KEY_LIMIT) return { ok: false, reason: "limit" };
+
+  const plaintext = generateToken();
+  const { data, error } = await adminClient()
+    .from("relay_keys")
+    .insert({
+      user_id: userId,
+      key_hash: hashToken(plaintext),
+      // 头 6 位 + 尾 4 位，拼起来就是列表里的打码串；中间那段永远不落库
+      key_prefix: plaintext.slice(0, PREFIX.length + 6),
+      key_suffix: plaintext.slice(-4),
+      name: name && name.trim() ? name.trim().slice(0, 60) : null,
+    })
+    .select(COLS)
+    .maybeSingle();
+
+  if (error) {
+    // 触发器丢出来的 key_limit（P0001 + message），以及抢跑时的并发插入
+    if (error.message.includes("key_limit")) return { ok: false, reason: "limit" };
+    throw new Error(error.message);
+  }
+  if (!data) return { ok: false, reason: "limit" };
+  return { ok: true, key: toApiKey(data as KeyRow), plaintext };
+}
+
+export interface KeyRowOwned extends ApiKey {
+  user_id: number;
+}
+
+/** 按 id 查（要带 user_id 判断归属，所以单独取原始列） */
+export async function getKeyById(id: number): Promise<KeyRowOwned | null> {
+  const { data, error } = await adminClient()
+    .from("relay_keys")
+    .select(COLS)
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  const row = data as KeyRow;
+  return { ...toApiKey(row), user_id: Number(row.user_id) };
+}
+
+/**
+ * 改名字 / 启停。admin 可以动别人的，普通用户只能动自己的。
+ * 不属于自己（且不是 admin）返回 null，接口层回 404 —— 不泄露「这把存在但不是你的」。
+ */
+export async function updateKey(
+  actor: { id: number; role: Role },
+  id: number,
+  patch: { name?: string | null; status?: "active" | "disabled" },
+): Promise<ApiKey | null> {
+  const existing = await getKeyById(id);
+  if (!existing) return null;
+  const isAdmin = actor.role === "admin";
+  if (!isAdmin && existing.user_id !== actor.id) return null;
+
+  const update: Record<string, unknown> = {};
+  if (patch.name !== undefined) {
+    const n = typeof patch.name === "string" ? patch.name.trim().slice(0, 60) : "";
+    update.name = n || null;
+  }
+  if (patch.status !== undefined) update.status = patch.status;
+  if (!Object.keys(update).length) return existing;
+
+  const { data, error } = await adminClient()
+    .from("relay_keys")
+    .update(update)
+    .eq("id", id)
+    .select(COLS)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? toApiKey(data as KeyRow) : null;
+}
+
+/**
+ * 删密钥。真删，不是禁用：删掉的密钥绝不能再能用，
+ * 已有的调用记录靠 relay_usage.key_id 的 on delete set null 保住，不会丢账。
+ * 想「暂停」用 status=disabled。
+ */
+export async function deleteKey(
+  actor: { id: number; role: Role },
+  id: number,
+): Promise<boolean> {
+  const existing = await getKeyById(id);
+  if (!existing) return false;
+  if (actor.role !== "admin" && existing.user_id !== actor.id) return false;
+  const { error } = await adminClient().from("relay_keys").delete().eq("id", id);
+  if (error) throw new Error(error.message);
+  return true;
+}
+
+/** 按明文 token 找密钥（不区分状态）。找不到返回 null */
+export async function findKeyByToken(token: string): Promise<KeyRowOwned | null> {
+  const clean = token.trim();
+  if (!clean) return null;
+  const { data, error } = await adminClient()
+    .from("relay_keys")
+    .select(COLS)
+    .eq("key_hash", hashToken(clean))
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  const row = data as KeyRow;
+  return { ...toApiKey(row), user_id: Number(row.user_id) };
+}
+
+/**
+ * 转发路由用：验证一个 token。
+ * 只有 active 才放行；disabled 跟不存在一样（都回 401），不给探测者区分。
+ */
+export async function authenticateRelayToken(
+  token: string,
+): Promise<{ userId: number; keyId: number } | null> {
+  const key = await findKeyByToken(token);
+  if (!key || key.status !== "active") return null;
+  return { userId: key.user_id, keyId: key.id };
+}
+
+/**
+ * 记一次使用时间。故意不 await：last_used_at 只是给人看的信息，
+ * 为了它让转发慢一拍不值得，写失败就当没写。
+ */
+export function touchKey(keyId: number): void {
+  void (async () => {
+    try {
+      const { error } = await adminClient()
+        .from("relay_keys")
+        .update({ last_used_at: new Date().toISOString() })
+        .eq("id", keyId);
+      if (error) console.error("[keys] 更新 last_used_at 失败:", error.message);
+    } catch (e) {
+      console.error("[keys] 更新 last_used_at 出错:", (e as Error).message);
+    }
+  })();
+}

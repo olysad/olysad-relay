@@ -1,7 +1,8 @@
 import { NextRequest, after } from "next/server";
-import { RELAY_TOKEN, relayTarget } from "@/lib/config";
+import { RELAY_TOKEN, relayTarget, statsEnabled } from "@/lib/config";
 import { trackCall } from "@/lib/usage";
 import { teeForUsage } from "@/lib/stream";
+import { authenticateRelayToken, looksLikeKey, touchKey } from "@/lib/keys";
 
 // Vercel Hobby 上限 5 分钟
 export const maxDuration = 300;
@@ -16,11 +17,63 @@ const HOP_BY_HOP = new Set([
 // 只是得由我们扣下。
 const RELAY_HEADER_DENY = new Set(["x-relay-token"]);
 
-function extractToken(req: NextRequest, segs: string[]): { authorized: boolean; segs: string[] } {
-  if (!RELAY_TOKEN) return { authorized: true, segs };
-  if (req.headers.get("x-relay-token") === RELAY_TOKEN) return { authorized: true, segs };
-  if (segs[0] === RELAY_TOKEN) return { authorized: true, segs: segs.slice(1) };
-  return { authorized: false, segs };
+/** 鉴权结果：keyId 是命中库里的哪把密钥（全局令牌 / 无密钥时为 null） */
+interface Authz {
+  ok: boolean;
+  segs: string[];
+  keyId: number | null;
+}
+
+/**
+ * 按顺序从三个地方找令牌：
+ *   1. Authorization: Bearer <token>（OpenAI SDK 默认就这么带，最常用）
+ *   2. x-relay-token: <token>（本服务历史约定的头）
+ *   3. URL 首段 <token>/v1/...（老 curl 用法，转发时要把这段扣掉）
+ *
+ * 令牌分两种：
+ *   - sk-oly-* 密钥：查 relay_keys，只有 active 才放行，并记下 key_id 用于记账
+ *   - RELAY_TOKEN（全局令牌）：环境变量里配了才认；线上这个变量会被删掉，
+ *     空串时这里直接跳过，绝不能因此放行任何人
+ */
+async function extractToken(req: NextRequest, segs: string[]): Promise<Authz> {
+  const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+  const headerToken = (req.headers.get("x-relay-token") ?? "").trim();
+  const pathToken = segs[0]?.trim() ?? "";
+
+  const candidates: { token: string; fromPath: boolean }[] = [];
+  if (bearer) candidates.push({ token: bearer, fromPath: false });
+  if (headerToken) candidates.push({ token: headerToken, fromPath: false });
+  // 首段只有当它确实是 sk-oly-* 密钥（或正好是配了的全局令牌）时才当令牌看，
+  // 否则 /v1/models 里的 "v1" 也会被误当成令牌
+  const pathIsKey = pathToken.startsWith("sk-oly-");
+  const pathIsGlobal = RELAY_TOKEN !== "" && pathToken === RELAY_TOKEN;
+  if (pathIsKey || pathIsGlobal) candidates.push({ token: pathToken, fromPath: true });
+
+  for (const { token, fromPath } of candidates) {
+    const cleaned = fromPath ? segs.slice(1) : segs;
+
+    // 全局令牌优先判断：它只认环境变量里的那一把
+    if (RELAY_TOKEN && token === RELAY_TOKEN) {
+      return { ok: true, segs: cleaned, keyId: null };
+    }
+
+    // 用户密钥：长得像才查库，省掉一次无谓的请求
+    if (looksLikeKey(token) && statsEnabled()) {
+      try {
+        const hit = await authenticateRelayToken(token);
+        if (hit) {
+          // last_used_at 不阻塞转发：写失败只是少个时间戳
+          touchKey(hit.keyId);
+          return { ok: true, segs: cleaned, keyId: hit.keyId };
+        }
+      } catch (e) {
+        // 查库失败按「鉴权不通过」处理：宁可拒绝，也不能让一个没验证过的令牌过闸
+        console.error("[relay] 校验密钥失败:", (e as Error).message);
+      }
+    }
+  }
+
+  return { ok: false, segs, keyId: null };
 }
 
 function clientIp(req: NextRequest): string | null {
@@ -34,7 +87,7 @@ function clientIp(req: NextRequest): string | null {
 async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] }> }) {
   const started = Date.now();
   const { path } = await ctx.params;
-  const { authorized, segs } = extractToken(req, path ?? []);
+  const { ok: authorized, segs, keyId } = await extractToken(req, path ?? []);
 
   if (!authorized) {
     // 浏览器的 CORS 预检故意不带鉴权头（也不该带）。这里直接回空的 204，
@@ -42,7 +95,7 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204 });
     }
-    return Response.json({ error: "relay token required" }, { status: 401 });
+    return Response.json({ error: "invalid or missing relay key" }, { status: 401 });
   }
 
   const upstreamUrl = `${relayTarget()}/${segs.join("/")}${req.nextUrl.search}`;
@@ -82,6 +135,8 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     completion_tokens: null,
     total_tokens: null,
     client_ip: clientIp(req),
+    // 记账关联到密钥：用量页按密钥筛选靠这一列
+    key_id: keyId,
   };
 
   let res: Response;
@@ -121,7 +176,7 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
 
   if (streamed) {
     const { response, sniffDone } = teeForUsage(res);
-    // 流式调用无条件记一行：哪怕上游没回 usage，这次调用也要出现在面板上，
+    // 流式调用无条件记一行：哪怕上游没回 usage，这次调用也要出现在控制台上，
     // 只是 token 留空。写库放在 after() 里，保证响应（含流）结束后还能跑完，
     // 不被 Vercel 在响应结束时提前掐掉。
     after(async () => {

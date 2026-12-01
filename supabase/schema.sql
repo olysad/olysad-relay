@@ -16,7 +16,9 @@ create table if not exists public.relay_usage (
   -- 每次调用的估算金额，见 migrations/20261201_usage_cost.sql
   cost_usd    numeric(12,6),
   cost_kind   text,
-  settled_at  timestamptz
+  settled_at  timestamptz,
+  -- 这次调用用的密钥，见 migrations/20261202_accounts_keys.sql
+  key_id      bigint
 );
 
 -- 面板按时间倒序查，这个索引必须有
@@ -79,3 +81,83 @@ values (1, 0, 0)
 on conflict (id) do nothing;
 
 
+-- ============================================================
+-- 账号 / 密钥 / 站点设置
+-- 详细说明见 migrations/20261202_accounts_keys.sql（那份可重复执行，内容与这里一致）
+-- ============================================================
+
+create table if not exists public.relay_users (
+  id            bigserial primary key,
+  username      text        not null unique,
+  password_hash text        not null,
+  role          text        not null default 'user'
+                constraint relay_users_role_check check (role in ('admin', 'user')),
+  created_at    timestamptz not null default now()
+);
+
+alter table public.relay_users enable row level security;
+
+create table if not exists public.relay_keys (
+  id           bigserial primary key,
+  user_id      bigint      not null references public.relay_users (id) on delete cascade,
+  key_hash     text        not null unique,
+  key_prefix   text        not null,
+  key_suffix   text        not null default '',
+  name         text,
+  status       text        not null default 'active'
+               constraint relay_keys_status_check check (status in ('active', 'disabled')),
+  created_at   timestamptz not null default now(),
+  last_used_at timestamptz
+);
+
+create index if not exists relay_keys_user_created_idx
+  on public.relay_keys (user_id, created_at desc);
+
+alter table public.relay_keys enable row level security;
+
+-- 每用户最多 5 把（并发下靠触发器兜底）
+create or replace function public.relay_keys_limit()
+returns trigger
+language plpgsql
+as $$
+begin
+  if (select count(*) from public.relay_keys where user_id = new.user_id) >= 5 then
+    raise exception 'key_limit';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists relay_keys_limit_trg on public.relay_keys;
+create trigger relay_keys_limit_trg
+  before insert on public.relay_keys
+  for each row execute function public.relay_keys_limit();
+
+create table if not exists public.relay_settings (
+  key        text primary key,
+  value      text,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.relay_settings enable row level security;
+
+-- relay_usage.key_id 的外键和索引
+-- 迁移文件里是建列时直接带 references；这里是给老库补外键，
+-- 先用 to_regclass 判断列在不在，免得重复执行时报错
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+     where table_schema = 'public' and table_name = 'relay_usage' and column_name = 'key_id'
+  ) and not exists (
+    select 1 from pg_constraint where conname = 'relay_usage_key_id_fkey'
+  ) then
+    alter table public.relay_usage
+      add constraint relay_usage_key_id_fkey
+      foreign key (key_id) references public.relay_keys (id) on delete set null;
+  end if;
+end;
+$$;
+
+create index if not exists relay_usage_key_created_idx
+  on public.relay_usage (key_id, created_at desc);

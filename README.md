@@ -1,6 +1,10 @@
 # olysad-relay
 
-AIHubMix 反向代理，跑在 Vercel + Next.js 上。带用量统计和管理面板。
+AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用户密钥、用量统计和管理控制台。
+
+> **2026-12-01 脚手架大改**：从「一把全局 token + 一个面板口令」改成了
+> **网站账号 + 每人自己的 `sk-oly-*` 密钥**。账号由管理员开通（不开放自助注册），
+> 用量按密钥统计，管理员能改上游密钥和余额。
 
 > **2026-11-30 状态：这个项目现在是唯一在跑的 relay。** 香港服务器已退订停用，
 > 原来那台机器上的 `main.py` 已经访问不到了。
@@ -12,39 +16,60 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带用量统计和管理�
 > - **`vercel.app` 域名在国内会被 DNS 污染**（实测连续三次解析出三个不相关的 IP，
 >   `108.160.165.147` / `162.125.2.5` / `118.107.180.216`，全部不可达）。
 >   **必须绑自定义域名才能在国内稳定用。**
-> - 面板访问已改成登录页 + Cookie，不用再在 URL 里带口令。
+> - 控制台访问改成了**网站账号登录**（Cookie 会话），不再有面板口令。
+> - 调用方用自己的 `sk-oly-*` 密钥，在控制台自助创建，每人最多 5 把。
 
 ## 它做什么
 
 ```
-调用方 ──→ https://你的域名/<token>/v1/chat/completions
+调用方 ──→ https://你的域名/v1/chat/completions
+              │        header: x-relay-token: sk-oly-xxxx
               │
-              ├─ 校验 token（header 或路径第一段）
+              ├─ 校验密钥（查 relay_keys，active 才放行）
               ├─ 转发给 api.aihubmix.com
-              ├─ 顺手记录：模型名、token 数、耗时、状态码
+              ├─ 顺手记录：模型名、token 数、耗时、状态码、**是哪把密钥调用的**
               └─ 原样返回（流式响应也是边转边返回）
+
+浏览器 ──→ /login → /console（管自己的密钥） / /dashboard（看用量） / /admin（管理员）
 ```
+
+两个身份体系是**分开的**：
+
+| | 网站账号 | API 密钥 |
+| --- | --- | --- |
+| 用途 | 登录控制台看用量、管密钥 | 调 relay 转发接口 |
+| 谁来发 | **管理员**在 `/admin` 创建并分发 | 账号自己登录后在 `/console` 创建 |
+| 数量 | 一人一个 | 每人最多 5 把 |
+| 存储 | scrypt 哈希（不可逆，管理员也看不到明文） | sha256 哈希（明文只在创建时显示一次） |
 
 ## 调用方式
 
-两种都要带 token，选一种：
+用自己的 `sk-oly-*` 密钥（在控制台 `/console` 里创建，明文只显示一次）：
 
 ```bash
-# 方式一：header（推荐）
 curl https://你的域名/v1/chat/completions \
-  -H "x-relay-token: <RELAY_TOKEN>" \
-  -H "Authorization: Bearer sk-你的AIHubMix密钥" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
-
-# 方式二：token 放路径第一段
-curl https://你的域名/<RELAY_TOKEN>/v1/chat/completions \
+  -H "x-relay-token: sk-oly-你创建的密钥" \
   -H "Authorization: Bearer sk-你的AIHubMix密钥" \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-也就是说，任何 OpenAI 兼容的客户端，把 `baseURL` 换成 `https://你的域名/<RELAY_TOKEN>/v1` 就能直接用。
+> **两个头各管一件事，别混**：`x-relay-token` 是**本 relay 的密钥**（验你是谁），
+> `Authorization: Bearer sk-...` 是**上游 AIHubMix 的密钥**（照旧由调用方自己带）。
+> 这也是为什么免登录查用量接口只认 `x-relay-token`，绝不碰 `Authorization`。
+
+密钥放哪都行，三种带法都认（header 推荐）：
+
+```bash
+# 方式二：URL 第一段（老客户端兼容）
+curl https://你的域名/sk-oly-xxxx/v1/chat/completions ...
+```
+
+也就是说，任何 OpenAI 兼容的客户端，把 `baseURL` 换成 `https://你的域名/v1`、
+密钥填进自定义 header `x-relay-token`，就能直接用。
+
+**密钥失效的几种情况**：不存在、被停用、被删除 → 一律 `401 {"error":"invalid or missing relay key"}`。
+换钥 / 停用后**立即生效**，不用重启。
 
 > **注意**：这里的「你的域名」必须是用**不跳转**的那个（带不带 `www` 一字不差）。
 > 如果根域名会 308 跳到 `www`，而你填了根域名，鉴权头会在跳转时丢掉，
@@ -119,7 +144,7 @@ curl https://你的域名/v1/chat/completions \
 > ```sql
 > update relay_usage_snapshot set used_usd = <上游当前已用金额>, seq = seq + 1 where id = 1;
 > ```
-> 上游当前已用金额可以打开面板账单看，或者 `curl` 一次 `/api/billing`。
+> 上游当前已用金额可以打开控制台账单看，或者 `curl` 一次 `/api/billing`。
 
 ### 2. 导入 Vercel
 
@@ -129,17 +154,47 @@ curl https://你的域名/v1/chat/completions \
 
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
-| `RELAY_TOKEN` | 建议 | 调用方要带的口令。不设则不校验，任何人都能用 |
+| `SUPABASE_URL` | 必填 | Supabase 项目地址（账号、密钥、用量都靠它） |
+| `SUPABASE_SERVICE_ROLE_KEY` | 必填 | Supabase service_role 密钥 |
+| `SESSION_SECRET` | 强烈建议 | 登录会话的签名密钥。不配会退回用 service_role 派生，多实例部署**必须**配 |
+| `SETTINGS_SECRET` | 可选 | 加密数据库里上游密钥的密钥。不配从 `SESSION_SECRET` 派生 |
 | `RELAY_TARGET` | 可选 | 上游地址，默认 `https://api.aihubmix.com` |
-| `SUPABASE_URL` | 想用面板就必填 | Supabase 项目地址 |
-| `SUPABASE_SERVICE_ROLE_KEY` | 想用面板就必填 | Supabase service_role 密钥 |
-| `DASHBOARD_PASSWORD` | 建议 | 面板口令。不设则面板公开可看 |
-| `AIHUBMIX_API_KEY` | 想用账单就必填 | 查上游已用金额用的 AIHubMix 密钥。**服务端专用，绝不外传前端** |
-| `AIHUBMIX_CHARGE_INITIAL` | 可选 | 还没有任何调整记录时的初始充值额（美元），默认 `20` |
-| `AIHUBMIX_BILLING_HEADER` | 可选 | 上游 billing 要额外头时写 `头名: 值` |
-| `BILLING_TARGET` | 可选 | 查账单 / 上游用量的地址，默认跟 `RELAY_TARGET` 一样。转发目标换成别的服务时，账单仍然可以查 AIHubMix |
+| `BILLING_TARGET` | 可选 | 查账单 / 上游用量的地址，默认跟 `RELAY_TARGET` 一样 |
+| `AIHUBMIX_API_KEY` | **仅首次迁移用** | 库里还没有上游密钥时，启动后第一次读设置会把这里的值加密写进数据库，之后**只读数据库**，这个变量可以删 |
+| `AIHUBMIX_CHARGE_INITIAL` | 可选 | 还没记过账时的初始充值额（美元），默认 `20`。后台可改 |
+| `AIHUBMIX_BILLING_HEADER` | 可选 | 上游 billing 要额外头时写 `头名: 值`。后台可改 |
+| `RELAY_TOKEN` | 可选 / 老机制 | 全局令牌，一般留空。**留空不会因此放行任何人** |
 
 4. 点 **Deploy**
+
+> **上游密钥、单价、充值额都存数据库**（`relay_settings`），登录管理员后在 `/admin` 改，
+> 改完立刻生效，不用重新部署。环境变量 `AIHUBMIX_API_KEY` 只是「第一次把老密钥搬进库」的跳板。
+
+#### 1.5 开第一个管理员
+
+**没有自助注册**（`POST /api/auth/register` 恒返回 403），账号一律由管理员在 `/admin` 创建。
+但「第一个管理员」没法自己开通自己，所以要在 SQL 里手工建一次：
+
+**第 1 步：算密码哈希**（直接用明文密码会被登录接口拒绝，因为库里只认 scrypt 哈希）
+
+```bash
+node scripts/hash-password.mjs '你的密码'
+# → scrypt$16384$8$1$<盐>$<哈希>
+```
+
+**第 2 步：把账号插进库**（Supabase SQL Editor）
+
+```sql
+insert into public.relay_users (username, password_hash, role)
+values ('你的用户名', '把上一步整串粘这里', 'admin');
+```
+
+**第 3 步**：去 `/login` 用这个账号登录，之后所有账号都在 `/admin` →「用户管理」里创建，
+**再也不用碰 SQL**。管理员可以给账号设密码、重置密码、改角色、删账号；
+密码只存哈希，**管理员也看不到别人的密码**，朋友忘了密码就给他重置一个新的。
+
+> 密码不可逆是有意的设计：数据库万一泄露，别人的密码不会跟着泄露。
+> 代价是「查看原密码」做不到，只能重置。
 
 ### 3. 绑域名（**这步不能省**）
 
@@ -181,7 +236,7 @@ Vercel 上同一个项目的根域名和 `www` 只有一个是真的在服务，
 # 应该返回 ok:true，且 stats:enabled
 curl https://你的域名/api/ping
 
-# 面板能打开（要登录，输 DASHBOARD_PASSWORD）
+# 控制台能打开（要登录，输的就是 RELAY_TOKEN）
 open https://你的域名/dashboard
 ```
 
@@ -198,77 +253,177 @@ pnpm dev                     # http://localhost:3000
 
 改了 `.env.local` 之后要**重启** dev server，Next 不会热更新环境变量。
 
-## 面板
+本地要能跑起来，`.env.local` 至少要填 `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`，
+并先在 Supabase 执行过 `supabase/schema.sql`（含账号/密钥三张表）。
+`SESSION_SECRET` 不填也能跑（会退回派生），但建议填一个固定值，免得每次重启会话都换。
 
-`/dashboard` 能看：
+**第一个本地管理员**：按「部署 → 1.5 开第一个管理员」那节用 SQL 插一条，
+`node scripts/hash-password.mjs '密码'` 生成 `password_hash`。
 
-- **AIHubMix 账单**：已用金额（上游 `/v1/dashboard/billing/usage`，单位美分换算成美元）、
-  充值额（本地流水求和）、估算余额 = 充值额 − 已用。
-  面板上可以直接「记一笔」（正数充值 / 负数扣减）或「直接调成」某个数，
-  每一次调整都留一条流水，可撤回。
+> ⚠️ **同一个仓库里不要同时跑 `pnpm dev` 和 `next build`**：两者共用 `.next` 目录会互相踩
+> （构建到一半被 dev 改写缓存，报一堆莫名其妙的「找不到模块」「路由不存在」）。
+> 也不要随手 `rm -rf .next`——如果确实要清，先确认没有别的进程在构建。
+> 只想检查类型就 `pnpm -s typecheck`（纯 `tsc --noEmit`，不碰 `.next`）。
+
+## 网站功能
+
+页面只有三个（加一个登录页），左上角「☰ 菜单」展开侧边栏切换：
+
+| 页面 | 谁能进 | 干什么 |
+| --- | --- | --- |
+| `/console` 控制台 | 所有登录用户 | 创建 / 停用 / 删除自己的 API 密钥（最多 5 把） |
+| `/dashboard` 用量信息 | 所有登录用户 | 看自己的用量统计，按密钥筛选 |
+| `/admin` 管理面板 | **仅管理员** | 用户管理、上游密钥、计费设置 |
+
+未登录访问以上任何一个都会跳 `/login?next=<原地址>`，登录后回到原来那页。
+
+### `/console` 控制台 —— 管自己的密钥
+
+- 列表显示名字、掩码（如 `sk-oly-teuk17…710c`）、状态、创建时间、最近使用。
+- **新建**：填个名字，生成后**明文只显示这一次**（弹窗 + 复制按钮 + 黄底警告），
+  关掉弹窗就再也看不到了。丢了只能删掉重新发一把。
+- **停用 / 启用**：停用后立刻不能用，调过来直接 401，但记录和统计还在。
+- **删除**：二次确认，提示「这把密钥立刻失效；之前的调用记录保留，但不再归属到它」。
+- **配额 5 把**：到上限新建按钮变灰。上限由数据库触发器强拦，并发也拦得住。
+
+### `/dashboard` 用量信息 —— 看用量
+
+顶部有一个**密钥筛选器**（模态下拉，手机上从底部滑出）：
+
+- 选「全部密钥」= 自己所有密钥合计
+- 选某一把 = 只看这把
+- 选中后地址栏变成 `?key_id=N`，**可以直接分享 / 收藏 / 刷新保持**
+
+下面的统计全部跟着筛选走：
+
+- **AIHubMix 账单**：已用金额（上游 `/v1/dashboard/billing/usage`，美分换算）、
+  充值额（数据库流水求和）、估算余额 = 充值额 − 已用。
+  **管理员**能「记一笔」（正数充值 / 负数扣减）或「直接调成」某个数，每次调整留一条流水、可撤回。
+  **普通用户只能看这三张卡，看不到流水明细**——那是管理层和上游之间的账。
 - 调用次数、输入/输出 tokens、平均耗时、**花费（估算）**、失败次数
-  （只统计 `/v1/chat/completions` 对话请求；`/v1/models` 这类辅助路径照样写库，
+  （只统计 `/v1/chat/completions`；`/v1/models` 这类辅助路径照样写库，
   但不上面板，免得在「按模型」里多出「未知」柱子）
   - **花费（估算）**：跟着 1 / 7 / 30 天周期走，标题会跟着变
-    （切到 1 天时是「今日花费」、7 天是「最近 7 天花费」、30 天是「最近 30 天花费」），
+    （1 天 =「今日花费」、7 天 =「最近 7 天花费」、30 天 =「最近 30 天花费」），
     跟同一排的调用次数、tokens 是同一个口径。成功但还没结清的调用在数字后面标
     「+N 待定」，指的就是这个周期里的。
-- 每日调用量柱状图（1 天 / 7 天 / 30 天）
-- 按模型聚合
-- 最近 **10 条**调用明细（含来源 IP、状态码、耗时、**金额**）。底下「⋯ 查看全部记录」进记录页。
+- 每日调用量柱状图（1 天 / 7 天 / 30 天）、按模型聚合
+- 最近 **10 条**调用明细（含来源 IP、状态码、耗时、金额、**哪把密钥**）。
+  底下「⋯ 查看全部记录」进记录页 `/dashboard/calls`。
 
-**顶部「刷新」按钮**会**整页刷新**：账单、统计、最近调用一次全部重查。
+**顶部「刷新」按钮**会整页刷新：账单、统计、最近调用一次全部重查。
 顺序是先查账单（顺带推进上游用量快照、把待定金额结算掉），再查统计，
 所以刚结算出来的金额能立刻显示。刷新时按钮显示「刷新中…」并禁用，
-你选中的统计周期（1/7/30 天）会保持，不会被重置回 7 天。
-
-> 早先这个按钮叫「重新查询」，只查账单，调用记录和统计不动——
-> 刚发生的调用要手动刷新整个浏览器页面才看得到，已经改掉了。
+你选中的统计周期（1/7/30 天）会保持。
 
 **记录页 `/dashboard/calls`**：
 
-- 默认列出**所有路径**的调用（包括 `/v1/models` 这类辅助请求），每页 30 条，翻页不整页刷新。
-- 分页控件是「‹ 当前页/总页数 ›」：中间点一下会变成输入框，输页码回车直接跳过去；
+- 默认列出**所有路径**的调用（包括 `/v1/models`），每页 30 条，翻页不整页刷新。
+- 分页控件是「‹ 当前页/总页数 ›」：中间点一下变成输入框，输页码回车直接跳；
   两侧箭头翻页，到首页/末页自动置灰。
-- 筛选：路径「全部 / 对话 / 辅助」、状态「全部 / 只看失败」两个下拉框，筛选在数据库侧做。
-- 每行带**金额**；右上角「刷新」停在当前页重新拉数据，从别的标签切回来也会自动刷新。
-- 面板首屏只给 10 条：明细是排查时才看的，没必要一次渲染几十条把页面撑长；
-  聚合仍然在服务端算，全量明细走单独的分页接口。
+- 筛选：路径「全部 / 对话 / 辅助」、状态「全部 / 只看失败」、**密钥**。
+- 每行带金额和密钥；右上角「刷新」停在当前页重新拉数据，切回来也会自动刷新。
 
 > **账单为什么必须在服务端查**：`api.aihubmix.com` 在部分网络（含国内手机直连）完全连不上，
-> 但 Vercel 的服务端能连通。所以 `/api/billing` 由服务端带 `AIHUBMIX_API_KEY` 去查，
-> 密钥只在 Vercel 环境变量里，不回传前端。
+> 但 Vercel 的服务端能连通。所以 `/api/billing` 由服务端读数据库里的上游密钥去查，密钥不回传前端。
 
-> **充值额为什么存 Supabase 而不是环境变量**：环境变量改一次要重新部署，
+> **充值额为什么存数据库而不是环境变量**：环境变量改一次要重新部署，
 > 手机上点一下就记一笔做不到；而且没法留流水、没法撤回。
 
-`DASHBOARD_PASSWORD` 设了的话，打开面板会先出登录页，登录后种一个 Cookie；
-脚本 / curl 还是可以直接带 `?key=<口令>` 或 `Authorization: Bearer <口令>`。
+### `/admin` 管理面板 —— 仅管理员
 
-接口一览：
+三块：
 
-| 方法 | 路径 | 作用 |
-| --- | --- | --- |
-| `GET` | `/api/stats?days=7` | 面板聚合数据（含最近 10 条明细） |
-| `GET` | `/api/calls` | 记录页分页数据：`?page=1&limit=30&path=all\|chat\|aux&status=all\|failed` |
-| `GET` | `/api/billing` | 查账单（`?recheck=1` 强制重查上游） |
-| `POST` | `/api/billing` | `{"amount":20}` 记一笔；`{"set":30}` 直接调成 30 |
-| `DELETE` | `/api/billing?id=12` | 撤回第 12 条流水 |
-| `GET` | `/api/pricing` | 单价表全量（按页拉全 500+/条）+ 最近调用过但没配单价的模型 |
-| `POST` | `/api/pricing` | `{"model":"...","prompt_per_mtok":0.1,"completion_per_mtok":0.5,"note":"?"}` 新增或修改 |
-| `DELETE` | `/api/pricing?model=...` | 删一条单价，该模型退回按差值估算 |
-| `POST` | `/api/dashboard-login` | 登录：`{"password":"..."}`，成功后种 Cookie |
-| `DELETE` | `/api/dashboard-login` | 退出，清 Cookie |
+1. **用户管理**：列出所有账号（用户名、角色、创建时间、密钥数）。
+   - 新建账号：用户名 + 密码 + 角色。「随机生成」按钮**只把随机密码填进输入框**，
+     不提交任何请求；管理员可以手动改，也可以反复点重新生成，**必须再点「保存」才真正创建**。
+   - 重置密码：弹框设新密码（同样带随机生成），保存后旧密码立即失效。
+   - 改角色 / 删账号：**最后一个管理员不能降级或删除**，否则没人能管理后台。
+   - 创建成功后提示「请把账号密码发给对方自己留存」。
+   - ⚠️ **密码只存哈希，管理员也看不到别人的密码**。朋友忘了密码 = 重置一个新的给他。
+2. **上游 AIHubMix 密钥**：只显示是否已配置 + 打码预览，不回显明文。填新的保存即生效。
+3. **计费设置**：上游 billing 额外头、初始充值额。
+
+### 接口一览
+
+所有接口除非注明，都要求**登录**（Cookie `relay_session`）。错误体统一 `{ error, detail? }`。
+
+| 方法 | 路径 | 权限 | 作用 |
+| --- | --- | --- | --- |
+| `POST` | `/api/auth/login` | 公开 | `{username,password}` 登录，种 Cookie |
+| `POST` | `/api/auth/logout` | 公开 | 退出，清 Cookie |
+| `POST` | `/api/auth/register` | — | **恒返回 403**：注册已关闭 |
+| `GET` | `/api/me` | 登录 | 当前用户 `{user}`；未登录 401 |
+| `GET` | `/api/keys` | 登录 | 我的密钥 `{keys, limit:5}`（不含明文） |
+| `POST` | `/api/keys` | 登录 | `{name?}` → **201** `{key, plaintext}`，**明文只此一次** |
+| `PATCH` | `/api/keys/<id>` | 登录 | `{name?, status?}` 改名 / 停用启用 |
+| `DELETE` | `/api/keys/<id>` | 登录 | 删除 |
+| `GET` | `/api/stats?days=7&key_id=N` | 登录 | 用量聚合（含最近 10 条） |
+| `GET` | `/api/calls?...&key_id=N` | 登录 | 记录页分页 |
+| `GET` | `/api/billing` | 登录 | 账单；**普通用户 `ledger` 恒为空数组** |
+| `POST` | `/api/billing` | **admin** | `{"amount":20}` 记一笔；`{"set":30}` 直接调成 |
+| `DELETE` | `/api/billing?id=12` | **admin** | 撤回第 12 条流水 |
+| `GET` | `/api/pricing` | 登录 | 单价表全量 + 没配单价的模型 |
+| `POST` | `/api/pricing` | **admin** | 新增 / 修改单价 |
+| `DELETE` | `/api/pricing?model=...` | **admin** | 删一条单价 |
+| `GET/POST` | `/api/admin/settings` | **admin** | 站点设置（上游密钥等） |
+| `GET/POST` | `/api/admin/users` | **admin** | 账号列表 / 创建账号 |
+| `PATCH/DELETE` | `/api/admin/users/<id>` | **admin** | 重置密码、改角色 / 删账号 |
+| `GET` | `/api/usage/by-key` | **密钥** | 免登录查用量，见下节 |
+| `GET` | `/api/ping` | 公开 | 健康检查 |
+
+**`key_id` 语义**（stats / calls / pricing 一致）：不传或 `all` = 我的全部；
+不是自己的密钥 → 404（不告诉你「存在但不是你的」）；非法 → 400。
+普通用户即使把别人的 `key_id` 塞进来也只会看到自己的数据，因为范围判断只有 `buildScope` 一处。
+
+### 免登录查用量：`GET /api/usage/by-key`
+
+给「把小监控接到自己的脚本里，不想专门开个网站账号」的场景。
+
+```bash
+curl "https://你的域名/api/usage/by-key?days=7" \
+  -H "x-relay-token: sk-oly-你的密钥"
+```
+
+- **凭证只用 `x-relay-token`**，不认 `Authorization`（那个头在转发路由里留给上游 AIHubMix 密钥，
+  两套语义混在一个头里迟早出事）。
+- **只返回这一把密钥自己的数据**：调用次数、tokens、花费、每日分布、按模型分布。
+  **绝不返回**：余额、充值流水、同账号其它密钥、账号信息、账号级合计。
+  SQL 层硬写 `.eq("key_id", key.id)`，不是靠过滤。
+- `days` 只接受 1 / 7 / 30，其他值 400。
+- 不存在 / 已停用 / 没带 / 格式不对 → 一律 `401 {"error":"invalid or missing relay key"}`，
+  文案完全一致，不给人靠报错猜哪把还在。
+- 限流 **每把密钥每分钟 60 次**，超了 `429` + `Retry-After`。
+  （进程内计数，多实例部署时各数各的，对小圈子够用。）
+
+返回体：
+
+```json
+{
+  "key": { "id": 8, "name": "my-script", "masked": "sk-oly-itua2k…b26y" },
+  "days": 7,
+  "total_calls": 3,
+  "total_prompt_tokens": 600,
+  "total_completion_tokens": 180,
+  "total_tokens": 780,
+  "total_cost_usd": 0.003,
+  "by_day": [{ "day": "2026-12-01", "calls": 3, "total_tokens": 780 }],
+  "by_model": [{ "model": "gpt-4o", "calls": 2, "total_tokens": 410 }]
+}
+```
+
+> 登录状态下进 `/dashboard` 看用量是「给网站账号看的」；这个接口是「给密钥自己看的」，
+> 两条路互相独立，凭证也不同。
 
 ## 每次调用的金额
 
-面板「最近调用」和记录页的每一行，在耗时下面多一行**金额**，就是这次调用大概花了多少钱。
+控制台「最近调用」和记录页的每一行，在耗时下面多一行**金额**，就是这次调用大概花了多少钱。
 
 金额有两条来源，优先级从上到下：
 
 | 来源 | 条件 | 准确度 |
 | --- | --- | --- |
-| **单价** | 在面板「模型单价」里配过这个模型 | 精确：按这次自己的 token 数乘单价 |
+| **单价** | 在控制台「模型单价」里配过这个模型 | 精确：按这次自己的 token 数乘单价 |
 | **差值** | 没配单价 | 估算：按「上游累计花费 − 已登记金额」的余额分摊 |
 
 > **强烈建议配单价**。配了单价的记录当场就能算出来，并发调用也不会串；
@@ -319,21 +474,21 @@ pnpm dev                     # http://localhost:3000
 
 状态码 **>= 400** 的调用没有正常产出，不产生消耗，所以：
 
-- 面板和记录页上金额显示 **`—`**（不是「待定」，也不是 `$0`）
+- 控制台和记录页上金额显示 **`—`**（不是「待定」，也不是 `$0`）
 - 不参与金额分配（`settleFailed` 直接把它们标成已结清、无金额），
   免得占着待结位置、把上游余额算到自己头上
-- 面板「花费（估算）」旁边的「待定」计数也**不含**失败请求
+- 控制台「花费（估算）」旁边的「待定」计数也**不含**失败请求
 
 ### 差值模式怎么算的
 
 AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单次金额，而且**计费有延迟**
 （调用结束那一刻查，往往还查不到这一笔）。所以：
 
-1. 每次调用结束、每次打开账单面板，都查一次上游累计花费，存进 `relay_usage_snapshot`；
+1. 每次调用结束、每次打开账单控制台，都查一次上游累计花费，存进 `relay_usage_snapshot`；
 2. 能分配给调用的额度 = 上游累计花费 − 所有已经登记到记录上的金额之和；
 3. 把这笔额度分给还没结清的记录。
 
-这样上游晚多久都会自动补上：金额还没定下来的记录在面板上显示**「待定」**，
+这样上游晚多久都会自动补上：金额还没定下来的记录在控制台上显示**「待定」**，
 后续任何一次查询碰到它就会结掉，总账最终会收敛到上游的真实花费。
 
 **已知局限**（差值模式）：几条调用挤在一起时，上游延迟计费的钱会落到先结清的那条头上。
@@ -346,6 +501,14 @@ AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单�
 
 ## 一些踩过的坑
 
+**鉴权判断错字段 = 全站放行（2026-12-01 真实踩过）**。`requireApiAdmin` 返回
+`{ user, error }` 时，非管理员分支 `user` 有值；所有接口写 `if (!user) return error!`，
+条件不成立 → 403 被丢掉 → 普通用户能读改管理员设置、能改充值额。16 个接口都是这个写法。
+现在 `AuthResult` 是判别联合，`if (error) return error;` 是唯一正确写法，写错编译不过。
+
+**页面关了不等于功能关了**。关闭注册时先改了 `/register` 页面成提示页，
+但 `POST /api/auth/register` 一行没动，直接 `curl` 还是能自助注册。功能开关要落在接口上。
+
 **Vercel Hobby 函数上限 5 分钟**（官方文档写明 300 秒）。正常 LLM 调用远到不了，但如果接了特别慢的模型要留意。
 
 **流式调用的统计要兜底**。上游 SSE 有时在最后几个分片里带 `usage`，有时压根不带
@@ -355,12 +518,12 @@ AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单�
    让上游把 usage 回出来，token 才统计得到；
 2. `src/lib/stream.ts` 用 `tee()` 复制一条流旁路嗅探，不影响返回给客户端的字节流；
 3. **不管有没有嗅到 usage 都记一行**——拿不到就只留空 token，绝不能整条丢掉，
-   否则那次调用会在面板上凭空消失（这个坑真踩过）；
+   否则那次调用会在控制台上凭空消失（这个坑真踩过）；
 4. 写库放在 Next 的 `after()` 里，响应（含流）结束后还能跑完，不被 Vercel 提前掐掉。
 
 **写库失败不能影响转发**。`recordUsage` 全包了 try/catch，Supabase 挂了最多丢统计，不会让请求失败。
 
-**Supabase 免费项目 7 天不活动会暂停**。只要还在调 relay 就不会触发；长期不用的话被暂停了，要在面板里点一下恢复。
+**Supabase 免费项目 7 天不活动会暂停**。只要还在调 relay 就不会触发；长期不用的话被暂停了，要在控制台里点一下恢复。
 
 **免费版 500MB 数据库**。一条记录大概几百字节，够存几百万次调用。`schema.sql` 末尾留了 90 天清理语句，需要的话在 Supabase 里配个定时任务。
 
@@ -369,46 +532,102 @@ AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单�
 ```
 src/
 ├── app/
-│   ├── [...path]/route.ts      # 核心：转发 + 记录（只依赖 trackCall）
-│   ├── api/ping/route.ts       # 自检
-│   ├── api/stats/route.ts      # 面板聚合数据
-│   ├── api/calls/route.ts      # 记录页分页数据
-│   ├── api/billing/route.ts    # 账单查询与充值流水
-│   ├── api/pricing/route.ts    # 模型单价读写
-│   ├── api/dashboard-login/route.ts # 面板登录 / 退出
-│   ├── dashboard/page.tsx      # 面板页面
-│   ├── dashboard/calls/page.tsx # 记录页（分页 + 筛选）
-│   ├── dashboard/pricing/page.tsx # 模型单价管理
-│   ├── dashboard/Charts.tsx    # 每日 / 按模型图表
-│   ├── dashboard/LoginView.tsx # 登录视图（共用）
-│   ├── dashboard/styles.ts     # 共用的内联样式
-│   ├── page.tsx                # 首页（调用示例）
-│   └── layout.tsx
+│   ├── [...path]/route.ts          # 核心：转发 + 鉴权 + 记录（只依赖 trackCall）
+│   ├── page.tsx                    # 首页（调用示例 / 登录引导）
+│   ├── layout.tsx                  # 根布局（套站点外壳）
+│   ├── login/page.tsx              # 登录
+│   ├── register/page.tsx           # 注册已关闭的说明页
+│   ├── console/page.tsx            # 控制台：管自己的密钥
+│   ├── dashboard/                  # 用量信息
+│   │   ├── page.tsx                # 概览（账单 + 卡片 + 图表 + 最近调用）
+│   │   ├── calls/page.tsx          # 记录页（分页 + 筛选）
+│   │   ├── pricing/page.tsx        # 模型单价管理
+│   │   ├── KeyFilter.tsx           # 密钥筛选器（模态下拉）
+│   │   ├── Charts.tsx              # 每日 / 按模型图表
+│   │   └── styles.ts               # 共用内联样式
+│   ├── admin/page.tsx              # 管理面板（仅 admin）
+│   ├── _components/                # 站点外壳、侧边栏、登录表单
+│   └── api/
+│       ├── auth/{login,logout,register}/  # 登录 / 退出 / 注册（恒 403）
+│       ├── me/                     # 当前用户
+│       ├── keys/                   # 密钥增删改查
+│       ├── stats/ calls/           # 用量统计与明细（支持 ?key_id=）
+│       ├── billing/ pricing/       # 账单、单价（改操作限 admin）
+│       ├── usage/by-key/           # 免登录查用量（只认 x-relay-token）
+│       ├── admin/{settings,users}/ # 站点设置、用户管理（仅 admin）
+│       └── ping/                   # 自检
 └── lib/
-    ├── apiAuth.ts              # 面板接口鉴权（cookie / Bearer / ?key=）
-    ├── billing.ts              # 账单查询与充值流水
-    ├── config.ts               # 环境变量集中读取
-    ├── dashAuth.ts             # 登录 Cookie 的签发与校验
-    ├── meter.ts                # 调用金额结算（单价优先，差值兜底）
-    ├── pricing.ts              # 模型单价表 + 按 token 算金额
-    ├── stream.ts               # 流式响应 usage 嗅探（拿不到就返回空对象）
-    ├── supabase.ts             # service_role 客户端
-    ├── upstream.ts             # 查上游累计用量（账单和金额结算共用）
-    └── usage.ts                # 记录、聚合、分页查询
-supabase/schema.sql             # 建表语句（全量）
+    ├── types.ts      # 共享类型（User / Role / SessionUser）—— 谁都不依赖谁
+    ├── config.ts     # 部署配置集中读取（上游地址、Supabase）
+    ├── auth.ts       # 密码哈希 + 会话签发校验（只依赖 config/types）
+    ├── users.ts      # relay_users 表读写（依赖 auth 的哈希）
+    ├── session.ts    # 会话 → 用户 编排层（auth + users），与 apiAuth 同层
+    ├── apiAuth.ts    # 接口鉴权（requireApiUser / requireApiAdmin）
+    ├── keys.ts       # relay_keys 表：生成 / 查找 / 停用
+    ├── settings.ts   # relay_settings：上游密钥等，AES-256-GCM 加密
+    ├── ratelimit.ts  # 进程内限流（免登录接口用）
+    ├── billing.ts    # 账单流水
+    ├── meter.ts      # 调用金额结算（单价优先，差值兜底）
+    ├── pricing.ts    # 模型单价表 + 按 token 算金额
+    ├── stream.ts     # 流式响应 usage 嗅探
+    ├── supabase.ts   # service_role 客户端
+    ├── upstream.ts   # 查上游累计用量（账单和金额结算共用）
+    └── usage.ts      # 记录、聚合、分页查询、按密钥查用量
+supabase/schema.sql             # 建表语句（全量，新库一次建完）
 supabase/migrations/            # 增量迁移，已有项目按文件名顺序执行
+scripts/hash-password.mjs       # 给首个管理员手工建号时算密码哈希
 ```
 
 ### 模块之间怎么解耦
 
-几个功能互相不 import，避免「改坏一个牵连一片」：
+几个功能互相不 import，避免「改坏一个牵连一片」。**依赖必须单向，不能成环**——
+这是硬约束，现在全图无环（改完可以直接扫 `src/lib` 的 import 关系验证）。
+
+**账号体系（单向一条链）**
 
 ```
-转发路由 ──→ usage.ts ──(动态 import)──→ meter.ts ──→ pricing.ts / upstream.ts
-账单路由 ──→ billing.ts ─────────────────────────→ upstream.ts
+types.ts        ← 只放共享类型，谁都能依赖它，它不依赖任何人
+   ↑  ↑
+auth.ts  users.ts        auth 只管哈希/签名，users 只管表，互不认识
+   ↘   ↙
+session.ts       ← 唯一编排层：验签（auth）+ 查库（users）
+      ↑
+apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
+```
+
+- **`auth.ts` 不许 import `users.ts`**，**`users.ts` 不许 import `session.ts`**，方向永远朝上。
+- 之前 `auth.ts` 和 `users.ts` 互相 import 过一版，靠 `await import()` 延迟求值「看起来能跑」——
+  但那是运行时炸弹：谁先求值决定模块初始化顺序，出问题极难查。现在是真单向。
+
+**用量与计费**
+
+```
+转发路由 ──→ usage.ts ──(动态 import)──→ meter.ts ──→ pricing.ts / upstream.ts ──→ settings.ts
+账单路由 ──→ billing.ts ───────────────────────────────────────→ upstream.ts
+免登录接口 ──→ usage.ts（只调 loadUsageByKey）
 ```
 
 - **转发路由只调 `trackCall()`**，不直接碰计量模块；计量内部出错只丢金额，不影响转发和记录。
 - **`usage.ts` 用动态 import + catch** 调 meter，meter 挂了也不影响写库。
 - **账单和计量各自依赖 `upstream.ts`**，不互相 import：账单功能坏了不影响金额统计，反之亦然。
 - **单价结算完全不碰上游**：上游账单接口连不上时，配了单价的模型照样精确结算。
+- **上游密钥只从 `settings.ts` 读**（数据库 + AES-256-GCM），`upstream.ts` 是唯一的出口。
+
+**API 路由层一律很薄**：解析请求 → 调 `lib/` 里的函数 → 返回。路由里不写 SQL、
+不做业务判断（比如「能不能看这个 key_id」只在 `usage.ts` 的 `buildScope` 一处判断）。
+
+**鉴权结果用判别联合**，从类型上堵死「判断错字段就放行」：
+
+```ts
+export type AuthResult =
+  | { user: User; error?: undefined }
+  | { user: null; error: Response };
+
+const { user, error } = await requireApiAdmin(req);
+if (error) return error;   // ← 判 error，绝不能写 if (!user)
+```
+
+> **这条是拿血换来的**：最初 `AuthResult` 是 `{ user: User|null; error?: Response }`，
+> 16 个接口都写 `if (!user) return error!`。非管理员时 `user` 有值、`error` 也有值，
+> 条件不成立 → **403 被静默丢掉 → 管理员接口对普通用户一路放行**。
+> 现在改成判别联合 + 管理员分支返回 `user: null`，写错会直接编译报错。

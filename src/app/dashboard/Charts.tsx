@@ -179,7 +179,7 @@ function ModelTable({ data }: { data: ModelDatum[] }) {
   );
 }
 
-/** 面板里的两组图：原生脚本 fetch 到数据后派发 relay:stats，这里监听并重绘 */
+/** 控制台里的两组图：原生脚本 fetch 到数据后派发 relay:stats，这里监听并重绘 */
 export function StatsCharts({ kind }: { kind: "daily" | "model" }) {
   const [stats, setStats] = useState<StatsPayload>({});
 

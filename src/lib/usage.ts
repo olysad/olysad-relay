@@ -1,11 +1,12 @@
 import { adminClient } from "./supabase";
 import { statsEnabled } from "./config";
+import { getKeyById } from "./keys";
 
 /**
- * 面板只统计对话请求。
+ * 控制台只统计对话请求。
  * 像 /v1/models 这种辅助请求也会落库，但它们没有 model、没有 usage，
  * 混进来会在「按模型」里多出一根「未知」柱子，所以从页面数据里排掉。
- * 数据库里的原始记录保留，只是不往面板送。
+ * 数据库里的原始记录保留，只是不往控制台送。
  */
 export const CHAT_PATH = "/v1/chat/completions";
 
@@ -19,6 +20,82 @@ export interface UsageRow {
   duration_ms: number;
   streamed: boolean;
   client_ip: string | null;
+  /** 这次调用用的密钥；没带密钥（旧全局令牌时代）就是 null */
+  key_id?: number | null;
+}
+
+/**
+ * 用量查询的可见范围。
+ *
+ * 所有用量接口都必须经过 buildScope：普通用户只能看自己的密钥产生的调用，
+ * 管理员看全部。范围判断只写这一处——以前每处各写一遍 uid 过滤，
+ * 漏一处就是别人的用量被看见。
+ */
+export interface Scope {
+  role: "admin" | "user";
+  userId: number;
+  /** 只看这把密钥；null = 范围内全部 */
+  keyId: number | null;
+}
+
+export type ScopeResult = { ok: true; scope: Scope } | { ok: false; status: 400 | 404 };
+
+/**
+ * 把「登录用户 + 可选的 ?key_id=」翻译成查询范围。
+ *   - key_id 不是自己的 → 404（不告诉对方「存在但不是你的」）
+ *   - key_id 不合法 → 调用方已经用 parseKeyId 挡掉，这里兜底 400
+ */
+export async function buildScope(
+  user: { id: number; role: "admin" | "user" },
+  keyId: number | null,
+): Promise<ScopeResult> {
+  if (keyId == null) return { ok: true, scope: { role: user.role, userId: user.id, keyId: null } };
+  if (!Number.isInteger(keyId) || keyId <= 0) return { ok: false, status: 400 };
+  const key = await getKeyById(keyId);
+  if (!key) return { ok: false, status: 404 };
+  if (user.role !== "admin" && key.user_id !== user.id) return { ok: false, status: 404 };
+  return { ok: true, scope: { role: user.role, userId: user.id, keyId } };
+}
+
+/**
+ * 普通用户可见的调用范围：key_id 必须落在自己名下的密钥里。
+ * 这里要先把用户的密钥 id 拉出来——用量记录里只存 key_id，不存 user_id。
+ */
+async function ownKeyIds(userId: number): Promise<number[]> {
+  const { data, error } = await adminClient().from("relay_keys").select("id").eq("user_id", userId);
+  if (error) throw new Error(error.message);
+  return (data ?? []).map((r) => Number(r.id));
+}
+
+/**
+ * 给查询加上可见范围。
+ * 返回 "all" = 管理员看全部（含没有 key_id 的老记录）；
+ * 返回数组 = 只允许这些 key_id（普通用户）——空数组就是一条都看不到。
+ */
+export async function scopeFilterIds(scope: Scope): Promise<number[] | "all"> {
+  if (scope.keyId != null) return [scope.keyId];
+  if (scope.role === "admin") return "all";
+  return ownKeyIds(scope.userId);
+}
+
+/**
+ * 把范围套到查询上。
+ *
+ * 老记录没有 key_id（全局令牌时代的调用）。管理员看「全部」时要算进去；
+ * 普通用户永远看不到它们——那些记录分不清是谁的。
+ * 按某把具体密钥筛选时，自然只剩 key_id 匹配的。
+ *
+ * 用最小结构描述查询构造器：只要它提供 in / is 并且原样返回自己就够了，
+ * 这样 Supabase 的完整链式类型能一路带到调用点（.order / .range / .limit 都还在）。
+ */
+export function applyUsageScope<Q extends { in(column: "key_id", values: number[]): Q; lt(column: "id", value: number): Q }>(
+  q: Q,
+  ids: number[] | "all",
+): Q {
+  if (ids === "all") return q;
+  // 一把密钥都没有：用恒假条件（id < 0）让查询返回空，而不是不加条件就放行
+  if (!ids.length) return q.lt("id", 0);
+  return q.in("key_id", ids);
 }
 
 /**
@@ -74,14 +151,14 @@ export interface StatsSummary {
   avg_duration_ms: number;
   error_calls: number;
   /** 周期内已结清金额之和（美元）；有些调用还没结清，见 cost_pending。
-   *  面板上的「花费（估算）」卡片就是用这个值，跟着 1/7/30 天周期走，
+   *  控制台上的「花费（估算）」卡片就是用这个值，跟着 1/7/30 天周期走，
    *  口径和同一排的调用次数、tokens 完全一致。 */
   total_cost_usd: number;
   /** 周期内还没结清（金额待定）的调用数 */
   cost_pending: number;
   by_model: { model: string; calls: number; total_tokens: number }[];
   by_day: { day: string; calls: number; total_tokens: number }[];
-  /** 面板首屏只给最近几条，全量明细走 loadCallsPage 的分页接口 */
+  /** 控制台首屏只给最近几条，全量明细走 loadCallsPage 的分页接口 */
   recent: {
     created_at: string;
     path: string;
@@ -96,7 +173,7 @@ export interface StatsSummary {
   }[];
 }
 
-/** 面板「最近调用」显示多少条。再多就进记录页翻页看 */
+/** 控制台「最近调用」显示多少条。再多就进记录页翻页看 */
 export const RECENT_LIMIT = 10;
 
 /** 记录页每页条数 */
@@ -124,16 +201,39 @@ function recentDays(limitDays: number): string[] {
   return days;
 }
 
-/** 面板用：拉最近的调用记录并在服务端聚合，避免前端拿到全量数据 */
-export async function loadStats(limitDays = 7): Promise<StatsSummary> {
+/** 空结果：用户一把密钥都没有 / 筛选范围为空时用，避免为了一个空结果再查库 */
+function emptyStats(days: number): StatsSummary {
+  return {
+    total_calls: 0,
+    total_prompt_tokens: 0,
+    total_completion_tokens: 0,
+    avg_duration_ms: 0,
+    error_calls: 0,
+    total_cost_usd: 0,
+    cost_pending: 0,
+    by_model: [],
+    by_day: recentDays(days).map((day) => ({ day, calls: 0, total_tokens: 0 })),
+    recent: [],
+  };
+}
+
+/**
+ * 控制台用：拉最近的调用记录并在服务端聚合，避免前端拿到全量数据。
+ * scope 决定能看到谁的数据（普通用户=自己的密钥），见 buildScope。
+ */
+export async function loadStats(scope: Scope, limitDays = 7): Promise<StatsSummary> {
   const days = Math.min(Math.max(Math.round(limitDays) || 7, 1), 90);
+  const ids = await scopeFilterIds(scope);
+  if (ids !== "all" && !ids.length) return emptyStats(days);
+
   // 多拉一天，避免时区偏移把窗口边缘的记录漏掉
   const since = new Date(Date.now() - (days + 1) * 86400_000).toISOString();
-  const { data, error } = await adminClient()
+  const q = adminClient()
     .from("relay_usage")
-    .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip,cost_usd,cost_kind,settled_at")
+    .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip,cost_usd,cost_kind,settled_at,key_id")
     .eq("path", CHAT_PATH)
-    .gte("created_at", since)
+    .gte("created_at", since);
+  const { data, error } = await applyUsageScope(q, ids)
     .order("created_at", { ascending: false })
     .limit(5000);
 
@@ -220,8 +320,12 @@ export interface CallRow {
   client_ip: string | null;
   cost_usd: number | null;
   cost_kind: string | null;
-  /** 金额还在等上游计费（面板显示「待定」） */
+  /** 金额还在等上游计费（控制台显示「待定」） */
   cost_pending: boolean;
+  /** 这次调用用的密钥；null = 没带密钥的老记录 */
+  key_id: number | null;
+  /** 密钥展示前缀（sk-oly-xxxx），便于记录页直接看出是哪把 */
+  key_prefix: string | null;
 }
 
 export interface CallsPage {
@@ -237,6 +341,7 @@ export type CallPathFilter = "all" | "chat" | "aux";
 export type CallStatusFilter = "all" | "failed";
 
 export interface CallsQuery {
+  scope: Scope;
   page?: number;
   limit?: number;
   path?: CallPathFilter;
@@ -244,42 +349,39 @@ export interface CallsQuery {
 }
 
 const CALL_COLUMNS =
-  "id,created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip,cost_usd,cost_kind,settled_at";
+  "id,created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip,cost_usd,cost_kind,settled_at,key_id";
 
 /**
  * 记录页：按时间倒序一页一页取调用明细，只返回当前页。
- * 面板和记录页看的东西不一样——面板只算对话请求，这里默认所有路径都列，
+ * 控制台和记录页看的东西不一样——控制台只算对话请求，这里默认所有路径都列，
  * 想只看对话 / 只看失败的再筛。
  * 页码越界时自动落到最后一页，前端不用自己纠偏。
  */
-export async function loadCallsPage(opts: CallsQuery = {}): Promise<CallsPage> {
+export async function loadCallsPage(opts: CallsQuery): Promise<CallsPage> {
   const lim = Math.min(Math.max(Math.round(Number(opts.limit)) || CALLS_PAGE_SIZE, 1), 100);
   const pathFilter: CallPathFilter = opts.path ?? "all";
   const statusFilter: CallStatusFilter = opts.status ?? "all";
   let p = Math.max(Math.round(Number(opts.page)) || 1, 1);
 
+  const ids = await scopeFilterIds(opts.scope);
+  if (ids !== "all" && !ids.length) {
+    return { rows: [], total: 0, page: 1, pages: 1, limit: lim };
+  }
+
   // 先数总数：Supabase 的 range 越界会直接回 416（range not satisfiable），
   // 所以页码要先按总数夹住，再取那一页。
-  const head = () => {
-    let q = adminClient()
-      .from("relay_usage")
-      .select("id", { count: "exact", head: true });
-    if (pathFilter === "chat") q = q.eq("path", CHAT_PATH);
-    else if (pathFilter === "aux") q = q.neq("path", CHAT_PATH);
-    if (statusFilter === "failed") q = q.gte("status", 400);
-    return q;
-  };
-
-  const { count, error: countError } = await head();
+  const countQ = adminClient()
+    .from("relay_usage")
+    .select("id", { count: "exact", head: true });
+  const { count, error: countError } = await applyUsageScope(countQ, ids);
   if (countError) throw new Error(countError.message);
 
   const total = count ?? 0;
   const pages = Math.max(Math.ceil(total / lim), 1);
   p = Math.min(p, pages);
 
-  let q = adminClient()
-    .from("relay_usage")
-    .select(CALL_COLUMNS);
+  const listQ = adminClient().from("relay_usage").select(CALL_COLUMNS);
+  let q = applyUsageScope(listQ, ids);
   if (pathFilter === "chat") q = q.eq("path", CHAT_PATH);
   else if (pathFilter === "aux") q = q.neq("path", CHAT_PATH);
   if (statusFilter === "failed") q = q.gte("status", 400);
@@ -289,9 +391,13 @@ export async function loadCallsPage(opts: CallsQuery = {}): Promise<CallsPage> {
     .range((p - 1) * lim, p * lim - 1);
   if (error) throw new Error(error.message);
 
+  const rawRows = data ?? [];
+  // 密钥前缀一次性查出来：一页最多 100 行，通常只有几把不同的 key
+  const prefixes = await keyPrefixes(rawRows.map((r) => r.key_id));
+
   return {
-    rows: (data ?? []).map((r) => {
-      const row = r as Record<string, unknown>;
+    rows: rawRows.map((r) => {
+      const row = r as unknown as Record<string, unknown>;
       const cost = row.cost_usd == null ? null : Number(row.cost_usd);
       return {
         id: Number(row.id),
@@ -308,11 +414,144 @@ export async function loadCallsPage(opts: CallsQuery = {}): Promise<CallsPage> {
         cost_kind: (row.cost_kind as string | null) ?? null,
         // 失败请求不算待定：没产生消耗，显示「—」
         cost_pending: cost == null && !row.settled_at && Number(row.status) < 400,
+        key_id: row.key_id == null ? null : Number(row.key_id),
+        key_prefix: prefixes.get(Number(row.key_id)) ?? null,
       } satisfies CallRow;
     }),
     total,
     page: p,
     pages,
     limit: lim,
+  };
+}
+
+/**
+ * 一批 key_id → 前缀。查不到（密钥删了）就返回空表，
+ * 记录页上显示成「已删除的密钥」，不影响其它列。
+ */
+async function keyPrefixes(keyIds: (number | null)[]): Promise<Map<number, string>> {
+  const ids = [...new Set(keyIds.filter((v): v is number => v != null))];
+  if (!ids.length) return new Map();
+  const { data, error } = await adminClient().from("relay_keys").select("id,key_prefix").in("id", ids);
+  if (error) {
+    console.error("[usage] 查密钥前缀失败:", error.message);
+    return new Map();
+  }
+  return new Map((data ?? []).map((r) => [Number(r.id), String(r.key_prefix)]));
+}
+
+/* ---------------- 免登录：单把 key 的用量 ---------------- */
+
+/**
+ * 按一把密钥看用量（给 /api/usage/by-key 用）。
+ *
+ * 这里**没有用户身份**——调用方只拿着一把 sk-oly-* key，不登录、没有会话。
+ * 所以不存在「可见范围」这回事，唯一范围就是**这一把 key 本身**：
+ * 查询里硬写 key_id = <这把>，不碰账号级的数据，也不做任何账号归属判断。
+ * 这也是为什么它不复用 buildScope：buildScope 是「登录用户能看什么」的概念，
+ * 硬套过来会让人误以为这里也有账号级视野。
+ *
+ * 明确不返回的东西：余额、充值流水、同账号其它 key、账号信息、账号级合计。
+ * 拿着 key 的人只该知道自己这把用了多少。
+ */
+export interface ByKeyDay {
+  day: string;
+  calls: number;
+  total_tokens: number;
+}
+
+export interface ByKeyModel {
+  model: string;
+  calls: number;
+  total_tokens: number;
+}
+
+export interface ByKeyUsage {
+  key: { id: number; name: string | null; masked: string };
+  days: number;
+  total_calls: number;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  by_day: ByKeyDay[];
+  by_model: ByKeyModel[];
+}
+
+/** 按 key 查用量的窗口允许的天数。太大就得扫太多行，对免登录接口不合适 */
+export const BY_KEY_DAYS = [1, 7, 30] as const;
+
+/**
+ * 只查这一把 key 的对话用量。
+ *
+ * 口径跟控制台一致：只统计对话请求（CHAT_PATH），按东八区切天，
+ * 所以同一个模型在这里和在控制台上看到的数字是一样的。
+ */
+export async function loadUsageByKey(
+  // 用 ApiKey 的形状：masked 已经算好了，这里不需要（也不该）碰明文尾数
+  key: { id: number; name: string | null; masked: string },
+  limitDays = 7,
+): Promise<ByKeyUsage> {
+  const days = Math.min(Math.max(Math.round(limitDays) || 7, 1), 90);
+  // 先填满窗口内每一天（0 次），没有调用的日子也画成空柱
+  const byDay = new Map<string, ByKeyDay>();
+  for (const d of recentDays(days)) byDay.set(d, { day: d, calls: 0, total_tokens: 0 });
+  const windowDays = new Set(recentDays(days));
+
+  // 多拉一天防时区把窗口边缘漏掉。
+  // 注意：这里必须再按 key_id 卡一次——**范围就只有这一把 key**，
+  // 不能因为调用方手里有 key 就让它看到同账号其它 key 的调用。
+  const since = new Date(Date.now() - (days + 1) * 86400_000).toISOString();
+  const { data, error } = await adminClient()
+    .from("relay_usage")
+    .select("created_at,model,prompt_tokens,completion_tokens,total_tokens,cost_usd,cost_kind,settled_at,status,key_id")
+    .eq("path", CHAT_PATH)
+    .eq("key_id", key.id)
+    .gte("created_at", since)
+    .order("created_at", { ascending: true })
+    .limit(20_000);
+  if (error) throw new Error(error.message);
+
+  const byModel = new Map<string, ByKeyModel>();
+  let calls = 0, prompt = 0, completion = 0, tokens = 0, cost = 0;
+
+  for (const r of data ?? []) {
+    const day = dayKey(r.created_at ?? "");
+    // 多拉的那一天不属于本窗口，丢弃（跟 total_* 口径保持一致）
+    if (!windowDays.has(day)) continue;
+
+    calls++;
+    prompt += r.prompt_tokens ?? 0;
+    completion += r.completion_tokens ?? 0;
+    tokens += r.total_tokens ?? 0;
+    // 只累加已结清的金额。余额分摊（delta）那部分是按全站算的，
+    // 没法拆到单把 key，所以这里只认「按单价算」和已结清的钱，
+    // 宁可少算也不给一把 key 编一个不属于它的数字。
+    if (r.cost_usd != null) cost += Number(r.cost_usd);
+
+    const model = r.model ?? "(未知)";
+    const m = byModel.get(model) ?? { model, calls: 0, total_tokens: 0 };
+    m.calls++;
+    m.total_tokens += r.total_tokens ?? 0;
+    byModel.set(model, m);
+
+    const d = byDay.get(day);
+    if (d) {
+      d.calls++;
+      d.total_tokens += r.total_tokens ?? 0;
+    }
+  }
+
+  return {
+    key: { id: key.id, name: key.name, masked: key.masked },
+    days,
+    total_calls: calls,
+    total_prompt_tokens: prompt,
+    total_completion_tokens: completion,
+    total_tokens: tokens,
+    // 上游计价精度到 $0.000001，统一 6 位
+    total_cost_usd: Math.round(cost * 1_000_000) / 1_000_000,
+    by_day: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)),
+    by_model: [...byModel.values()].sort((a, b) => b.calls - a.calls),
   };
 }

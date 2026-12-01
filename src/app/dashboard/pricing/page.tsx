@@ -1,16 +1,18 @@
-import { isLoggedIn } from "@/lib/dashAuth";
-import { LoginView } from "../LoginView";
+import type { Metadata } from "next";
+import { redirect } from "next/navigation";
+import { requireUser } from "@/lib/session";
 import { css } from "../styles";
 
-export const metadata = { title: "模型单价 · olysad-relay" };
+export const metadata: Metadata = { title: "模型单价 · olysad-relay" };
 export const dynamic = "force-dynamic";
 
 export default async function PricingPage() {
-  const loggedIn = await isLoggedIn();
+  const me = await requireUser();
+  if (!me) redirect("/login?next=%2Fdashboard/pricing");
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: css }} />
-      {loggedIn ? <PricingView /> : <LoginView />}
+      <PricingView />
     </>
   );
 }
@@ -324,7 +326,7 @@ function PricingView() {
           </div>
           <div className="acts">
             <a className="ghost" href="/dashboard/calls">调用记录</a>
-            <a className="ghost" href="/dashboard">← 返回面板</a>
+            <a className="ghost" href="/dashboard">← 返回用量信息</a>
           </div>
         </div>
 

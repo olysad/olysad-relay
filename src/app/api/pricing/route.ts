@@ -1,8 +1,9 @@
 import { NextRequest } from "next/server";
 import { adminClient } from "@/lib/supabase";
 import { statsEnabled } from "@/lib/config";
-import { dashboardAuthorized, unauthorized } from "@/lib/apiAuth";
+import { badRequest, jsonError, notFound, parseKeyId, requireApiAdmin, requireApiUser, statsDisabled } from "@/lib/apiAuth";
 import { loadPrices, fetchAllPrices } from "@/lib/pricing";
+import { applyUsageScope, buildScope, scopeFilterIds } from "@/lib/usage";
 
 export const dynamic = "force-dynamic";
 
@@ -14,29 +15,40 @@ export interface PricingRow {
   updated_at: string;
 }
 
-function disabled() {
-  return Response.json(
-    { error: "stats disabled", detail: "SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY 未配置" },
-    { status: 503 },
-  );
-}
+/**
+ * 单价表。单位是「美元 / 100 万 tokens」。
+ *
+ * 读：登录用户都能看（只能看；「缺单价的模型」按自己的用量算）；
+ * 写：只有管理员——单价直接影响账面金额，不能让普通用户改。
+ */
 
-/** 金额单价表。单位是「美元 / 100 万 tokens」 */
 export async function GET(req: NextRequest) {
-  if (!dashboardAuthorized(req)) return unauthorized();
-  if (!statsEnabled()) return disabled();
+  if (!statsEnabled()) return statsDisabled();
+  const { user, error } = await requireApiUser(req);
+  if (error) return error;
+
+  const sp = req.nextUrl.searchParams;
+  const keyId = parseKeyId(sp.get("key_id"));
+  if (keyId === "invalid") return badRequest("key_id 不合法");
+  const scoped = await buildScope(user, keyId);
+  if (!scoped.ok) {
+    return scoped.status === 404 ? notFound() : badRequest("key_id 不合法");
+  }
+
   try {
     // 分页逻辑统一在 pricing.ts，别在两处各维护一份
     const data = await fetchAllPrices();
 
-    // 最近 30 天实际调用过、但还没配单价的模型：面板上主动提示去补，
-    // 免得用了新模型也不知道该填哪儿
+    // 最近 30 天实际调用过、但还没配单价的模型：控制台上主动提示去补，
+    // 免得用了新模型也不知道该填哪儿。范围跟着当前用户走。
+    const ids = await scopeFilterIds(scoped.scope);
     const since = new Date(Date.now() - 30 * 86400_000).toISOString();
-    const { data: used } = await adminClient()
+    const q = adminClient()
       .from("relay_usage")
       .select("model")
       .eq("path", "/v1/chat/completions")
-      .gte("created_at", since)
+      .gte("created_at", since);
+    const { data: used } = await applyUsageScope(q, ids)
       .not("model", "is", null)
       .limit(5000);
 
@@ -61,24 +73,25 @@ export async function GET(req: NextRequest) {
       })) satisfies PricingRow[],
     });
   } catch (e) {
-    return Response.json({ error: (e as Error).message }, { status: 500 });
+    return jsonError(500, "读取单价失败", (e as Error).message);
   }
 }
 
 /**
- * 新增或修改一个模型的单价。
+ * 新增或修改一个模型的单价（仅管理员）。
  * body: { model, prompt_per_mtok, completion_per_mtok, note? }
  *   model 支持 "claude-*" 这种通配，匹配不到具体模型时兜底用
  */
 export async function POST(req: NextRequest) {
-  if (!dashboardAuthorized(req)) return unauthorized();
-  if (!statsEnabled()) return disabled();
+  if (!statsEnabled()) return statsDisabled();
+  const { user, error } = await requireApiAdmin(req);
+  if (error) return error;
 
   let body: { model?: unknown; prompt_per_mtok?: unknown; completion_per_mtok?: unknown; note?: unknown };
   try {
     body = await req.json();
   } catch {
-    return Response.json({ error: "请求格式不对" }, { status: 400 });
+    return badRequest("请求格式不对");
   }
 
   const model = typeof body.model === "string" ? body.model.trim() : "";
@@ -86,15 +99,15 @@ export async function POST(req: NextRequest) {
   const completion = Number(body.completion_per_mtok);
 
   if (!model || model.length > 120) {
-    return Response.json({ error: "模型名不能为空，且不超过 120 字" }, { status: 400 });
+    return badRequest("模型名不能为空，且不超过 120 字");
   }
   if (!Number.isFinite(prompt) || prompt < 0 || !Number.isFinite(completion) || completion < 0) {
-    return Response.json({ error: "单价必须是非负数字" }, { status: 400 });
+    return badRequest("单价必须是非负数字");
   }
 
   try {
     // 用 upsert 写，改完立刻让读缓存失效
-    const { error } = await adminClient()
+    const { error: writeError } = await adminClient()
       .from("relay_pricing")
       .upsert(
         {
@@ -106,28 +119,30 @@ export async function POST(req: NextRequest) {
         },
         { onConflict: "model" },
       );
-    if (error) throw new Error(error.message);
+    if (writeError) throw new Error(writeError.message);
 
     // 读缓存是模块级的，改完强制刷一次，免得接下来 5 分钟还按旧价算
     await loadPrices(true);
     return Response.json({ ok: true });
   } catch (e) {
-    return Response.json({ error: (e as Error).message }, { status: 500 });
+    return jsonError(500, "保存单价失败", (e as Error).message);
   }
 }
 
-/** 删除一个模型的单价，?model=xxx。删掉之后这个模型退回按差值估算 */
+/** 删除一个模型的单价（仅管理员），?model=xxx。删掉之后这个模型退回按差值估算 */
 export async function DELETE(req: NextRequest) {
-  if (!dashboardAuthorized(req)) return unauthorized();
-  if (!statsEnabled()) return disabled();
+  if (!statsEnabled()) return statsDisabled();
+  const { user, error } = await requireApiAdmin(req);
+  if (error) return error;
+
   const model = req.nextUrl.searchParams.get("model");
-  if (!model) return Response.json({ error: "缺少 model" }, { status: 400 });
+  if (!model) return badRequest("缺少 model");
   try {
-    const { error } = await adminClient().from("relay_pricing").delete().eq("model", model);
-    if (error) throw new Error(error.message);
+    const { error: delError } = await adminClient().from("relay_pricing").delete().eq("model", model);
+    if (delError) throw new Error(delError.message);
     await loadPrices(true);
     return Response.json({ ok: true });
   } catch (e) {
-    return Response.json({ error: (e as Error).message }, { status: 500 });
+    return jsonError(500, "删除单价失败", (e as Error).message);
   }
 }
