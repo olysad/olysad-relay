@@ -10,11 +10,22 @@
 /** admin 能改上游密钥 / 单价 / 充值额；user 只能看自己的东西 */
 export type Role = "admin" | "user";
 
+/**
+ * 账号状态。库里有同名约束 relay_users_status_check。
+ *
+ * 为什么是状态而不是布尔 is_banned：以后要加「限时封禁」「只读」这类，
+ * 布尔就得再开一列，每处判断都得同时看两个字段。现在只有两种，
+ * 但所有判断都走 users.ts 的 isBanned() 一个入口，扩展时只改那一处。
+ */
+export type UserStatus = "active" | "banned";
+
 /** 对外暴露的用户信息，永远不含 password_hash */
 export interface User {
   id: number;
   username: string;
   role: Role;
+  /** 账号状态。缺失时按 active 处理（兼容还没跑迁移的库） */
+  status: UserStatus;
   created_at: string;
 }
 

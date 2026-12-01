@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { SESSION_COOKIE, verifySession } from "./auth";
-import { findUserById } from "./users";
+import { findUserById, isBanned } from "./users";
 import type { SessionUser, User } from "./types";
 
 /**
@@ -32,9 +32,20 @@ export async function resolveSession(cookieValue: string | undefined): Promise<U
   try {
     const fresh = await findUserById(session.id);
     // 查得到库、但用户没了：会话作废
+    if (!fresh) return null;
+    // 账号被封禁：**已登录的会话立即失效**。
+    // 这一句是「封禁」对网站本身的立即生效点——不解这一刀，
+    // 被封的人手里的 Cookie 还能继续进控制台，直到过期为止。
+    if (isBanned(fresh)) return null;
     return fresh;
   } catch {
-    return { ...(session as SessionUser), created_at: "" };
+    // 查库失败（Supabase 抖了）：退回签名里的信息，宁可少拦一次，
+    // 也不要因为数据库瞬断把所有人踢下线。
+    //
+    // 这里 status 只能是 active：签名里没有这个字段，也判断不了封没封。
+    // 这是故意的取舍——数据库都连不上时，会话校验本来就是「降级放行」；
+    // 真正要紧的 key（转发）不依赖这条路，它每次都回库查，见 keys.ts。
+    return { ...(session as SessionUser), status: "active", created_at: "" };
   }
 }
 

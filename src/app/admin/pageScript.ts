@@ -1393,8 +1393,15 @@ function renderUsers() {
     const roleBtn = u.role === 'admin'
       ? '<button class="link" data-act="demote" data-id="' + u.id + '">降为普通用户</button>'
       : '<button class="link" data-act="promote" data-id="' + u.id + '">设为管理员</button>';
-    return '<tr>' +
-      '<td class="uname-cell">' + esc(u.username) + (isMe ? '<span class="me-tag">（你）</span>' : '') + '</td>' +
+    // 封禁只做永久版；解封就是改回 active。
+    // 被封的行整行加 .banned 淡显，名字后面挂个红标——不用点开就知道这人已经停用了。
+    const banned = u.status === 'banned';
+    const banBtn = banned
+      ? '<button class="link" data-act="unban" data-id="' + u.id + '">解封</button>'
+      : '<button class="link warn" data-act="ban" data-id="' + u.id + '">封禁</button>';
+    return '<tr' + (banned ? ' class="banned"' : '') + '>' +
+      '<td class="uname-cell">' + esc(u.username) + (isMe ? '<span class="me-tag">（你）</span>' : '') +
+        (banned ? '<span class="ban-tag">已封禁</span>' : '') + '</td>' +
       '<td>' + badge + '</td>' +
       '<td class="dim">' + new Date(u.created_at).toLocaleString('zh-CN') + '</td>' +
       '<td>' + (u.key_count ?? 0) + '</td>' +
@@ -1402,7 +1409,7 @@ function renderUsers() {
       '<td class="uacts">' +
         limBtn(u) +
         '<button class="link" data-act="reset" data-id="' + u.id + '">重置密码</button>' +
-        roleBtn +
+        roleBtn + banBtn +
         '<button class="del" data-act="delete" data-id="' + u.id + '">删除</button>' +
       '</td>' +
     '</tr>';
@@ -1416,12 +1423,17 @@ function renderUsers() {
       const roleBtn = u.role === 'admin'
         ? '<button class="link" data-act="demote" data-id="' + u.id + '">降为普通用户</button>'
         : '<button class="link" data-act="promote" data-id="' + u.id + '">设为管理员</button>';
-      return '<div class="mcard">' +
+      const banned = u.status === 'banned';
+      const banBtn = banned
+        ? '<button class="link" data-act="unban" data-id="' + u.id + '">解封</button>'
+        : '<button class="link warn" data-act="ban" data-id="' + u.id + '">封禁</button>';
+      return '<div class="mcard' + (banned ? ' banned' : '') + '">' +
         '<div class="mhead">' +
           '<span class="mname">' + esc(u.username) + '</span>' +
           (u.role === 'admin'
             ? '<span class="rolepill admin">管理员</span>'
             : '<span class="rolepill user">普通用户</span>') +
+          (banned ? '<span class="ban-tag">已封禁</span>' : '') +
           (isMe ? '<span class="me-badge">（你）</span>' : '') +
         '</div>' +
         '<div class="mmeta">密钥 ' + (u.key_count ?? 0) + ' 把 · ' +
@@ -1429,7 +1441,7 @@ function renderUsers() {
         mQuota(u) +
         '<div class="macts">' +
           limBtn(u) +
-          '<button class="link" data-act="reset" data-id="' + u.id + '">重置密码</button>' + roleBtn +
+          '<button class="link" data-act="reset" data-id="' + u.id + '">重置密码</button>' + roleBtn + banBtn +
           '<button class="del" data-act="delete" data-id="' + u.id + '">删除</button>' +
         '</div>' +
       '</div>';
@@ -1443,6 +1455,8 @@ function renderUsers() {
       if (act === 'reset') openPwModal(u);
       else if (act === 'delete') removeUser(u);
       else if (act === 'limit') openLimitModal(u);
+      else if (act === 'ban') setBan(u, true);
+      else if (act === 'unban') setBan(u, false);
       else if (act === 'promote' || act === 'demote') changeRole(u, act === 'promote' ? 'admin' : 'user');
     });
   });
@@ -1552,6 +1566,49 @@ async function changeRole(u, role) {
     }
     await loadUsers();
     tip('已' + label + '：' + u.username, 'ok');
+  } catch (e) {
+    tip('网络错误，稍后再试', 'err');
+  }
+}
+
+/**
+ * 封禁 / 解封账号（目前只有永久封禁，没有期限）。
+ *
+ * 封禁的实际效果，在确认框里必须说全，否则管理员以为自己只是「停了他登录」，
+ * 实际连他所有程序都在用的密钥一起停了：
+ *   - 不能登录网站，已经登录的会话立即失效
+ *   - **名下所有 API 密钥立即拒绝服务**（key 本身不动，解封后自动恢复）
+ *
+ * 解封是把 status 改回 active，那些密钥随即恢复，不需要重新发。
+ */
+async function setBan(u, ban) {
+  const n = u.key_count ?? 0;
+  const okMsg = ban
+    ? '封禁账号「' + u.username + '」？\n\n' +
+      '封禁后：\n' +
+      '· 他不能登录网站，已登录的会话立即失效\n' +
+      '· 名下 ' + n + ' 把 API 密钥立即全部失效，任何调用都会被拒\n\n' +
+      '密钥本身不会被删除，解封后自动恢复能用。\n' +
+      '（这是永久封禁，没有到期时间；要解封请点「解封」。）'
+    : '解封账号「' + u.username + '」？\n\n' +
+      '解封后他就能重新登录，名下 ' + n + ' 把密钥也会恢复调用。\n' +
+      '之前已花的额度不变，限额也不变。';
+  if (!confirm(okMsg)) return;
+  const label = ban ? '封禁' : '解封';
+  try {
+    const res = await fetch('/api/admin/users/' + encodeURIComponent(u.id), {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: ban ? 'banned' : 'active' }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip(label + '失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    await loadUsers();
+    tip('已' + label + '：' + u.username + (ban ? '（名下密钥已全部失效）' : '（密钥已恢复）'), 'ok');
   } catch (e) {
     tip('网络错误，稍后再试', 'err');
   }

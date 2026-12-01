@@ -705,6 +705,31 @@ const adminCss = `
 .rolepill.user { background: #f3f4f6; color: #57606a; border: 1px solid #d8dee4; }
 .me-tag { font-size: 11px; color: #8b949e; margin-left: 6px; }
 
+/* ---- 封禁（2026-12-02） ----
+ * 被封的账号要一眼看出来，不用点开、也不用读状态文字：
+ *   - .ban-tag 名字后面的红标，最直接
+ *   - 整行 / 整卡淡显，和正常账号分开
+ * 「封禁」按钮用 .warn（橙）而不是 .del（红）：删除是毁灭性的、封禁可逆，
+ * 两者视觉上必须分开，否则手滑点错代价很大。
+ */
+.ban-tag {
+  display: inline-block; margin-left: 6px;
+  font-size: 11px; font-weight: 600; border-radius: 999px;
+  padding: 1px 8px; background: #ffebe9; color: #cf222e;
+  border: 1px solid #f5c2c0; flex: none;
+}
+/* 被封的整行：淡显，但按钮保持清晰可点（不能跟着变淡，否则解封都看不清） */
+#users tr.banned .uname-cell,
+#users tr.banned td.dim,
+#users tr.banned td.ulim { opacity: .55; }
+.mcard.banned { background: #fffafa; }
+.mcard.banned .mname { color: #8b949e; text-decoration: line-through; }
+/* 封禁按钮：可逆操作，橙色警示而不是红色 */
+.uacts .link.warn, .macts .link.warn { color: #9a6700; font-weight: 600; }
+.uacts .link.warn:hover, .macts .link.warn:hover { color: #7d5200; }
+/* 已封禁的账号没有可用的密钥，密钥数也跟着淡一点，避免误以为还能调 */
+tr.banned .uname-cell { color: #8b949e; }
+
 /* ---- 窄屏用户卡片（2026-12-01 重做） ----
  * 以前是「一行一个账号、额度挤在 meta 那一行」，手机上会挤成一团：
  * 金额和进度条跟「密钥 1 把 · 2026/12/1 · 已用」混在同一行折行，

@@ -41,10 +41,11 @@ src/
     ├── types.ts      # 共享类型（User / Role / SessionUser）—— 谁都不依赖谁
     ├── config.ts     # 部署配置集中读取（上游地址、Supabase）
     ├── auth.ts       # 密码哈希 + 会话签发校验（只依赖 config/types）
-    ├── users.ts      # relay_users 表读写（依赖 auth 的哈希）
+    ├── users.ts      # relay_users 表读写（依赖 auth 的哈希、userStatus 的状态规则）
+    ├── userStatus.ts # 账号状态：isBanned / toStatus（纯函数，只依赖 types）
     ├── session.ts    # 会话 → 用户 编排层（auth + users），与 apiAuth 同层
     ├── apiAuth.ts    # 接口鉴权（requireApiUser / requireApiAdmin）
-    ├── keys.ts       # relay_keys 表：生成 / 查找 / 停用
+    ├── keys.ts       # relay_keys 表：生成 / 查找 / 停用；鉴权时连带查账号是否被封
     ├── settings.ts   # relay_settings：上游密钥（加密）、单价数据源、服务费阶梯
     ├── ratelimit.ts  # 进程内限流（免登录接口用）
     ├── billing.ts    # 账单流水
@@ -128,6 +129,21 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 ```
 
 - **`auth.ts` 不许 import `users.ts`**，**`users.ts` 不许 import `session.ts`**，方向永远朝上。
+- **账号状态抽成了独立模块 `userStatus.ts`**（2026-12-02）：转发鉴权（`keys.ts`）要判断
+  「这把密钥的主人是不是被封了」，账号模块（`users.ts`）也要用同一套规则。
+  一开始把函数写在 `users.ts` 里，等于让 `keys.ts` 被迫依赖账号模块——两个平行的领域
+  （密钥 / 账号）在鉴权路径上直接绑死，`users.ts` 一改可能连转发一起挂。
+  现在两边都只依赖 `userStatus.ts`，而它只依赖 `types.ts`（纯函数，不碰数据库）：
+
+  ```
+  keys.ts  ──┐
+             ├──→ userStatus.ts ──→ types.ts
+  users.ts ──┘
+  ```
+
+  **账号状态的判断全站只有 `isBanned()` 一个入口**，别在各处直接比较
+  `status === "active"`：以后加限时封禁只改这一个函数，调用方全都不用动。
+  `users.ts` 仍然转出一份这两个函数，老的 `import ... from "./users"` 继续可用。
 - 之前 `auth.ts` 和 `users.ts` 互相 import 过一版，靠 `await import()` 延迟求值「看起来能跑」——
   但那是运行时炸弹：谁先求值决定模块初始化顺序，出问题极难查。现在是真单向。
 

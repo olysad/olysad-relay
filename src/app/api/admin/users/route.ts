@@ -10,7 +10,7 @@ import {
 } from "@/lib/users";
 import { isOverLimit, limitsOfAllUsers, spentByAllUsers, totalAllocatedLimit } from "@/lib/quota";
 import { checkAllocation, remainingBudget } from "@/lib/budget";
-import type { Role } from "@/lib/types";
+import type { Role, UserStatus } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -46,6 +46,8 @@ export interface AdminUserWithQuota {
   id: number;
   username: string;
   role: Role;
+  /** 账号状态：active / banned。banned 时不能登录、会话失效、名下所有 key 拒绝服务 */
+  status: UserStatus;
   created_at: string;
   key_count: number;
   /** 限额（美元）；正常情况下永远是数字。null 只表示「这一行没读到」，不代表不限 */

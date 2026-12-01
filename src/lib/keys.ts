@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { adminClient } from "./supabase";
+import { isBanned, toStatus } from "./userStatus";
 import type { Role } from "./types";
 
 /**
@@ -296,16 +297,38 @@ export async function findKeyByToken(token: string): Promise<KeyRowOwned | null>
   return { ...toApiKey(row), user_id: Number(row.user_id) };
 }
 
-/**
- * 转发路由用：验证一个 token。
- * 只有 active 才放行；disabled 跟不存在一样（都回 401），不给探测者区分。
- * 传进来的 token 来源由调用方决定——转发路由只从 Authorization: Bearer 取值。
- */
+/** 转发路由用：验证一个 token。 */
 export async function authenticateRelayToken(
   token: string,
 ): Promise<{ userId: number; keyId: number } | null> {
   const key = await findKeyByToken(token);
   if (!key || key.status !== "active") return null;
+
+  // **再查一道账号状态**：封禁的账号，名下所有 key 一律拒绝。
+  //
+  // 为什么不用上面的 findKeyByToken 一起 join 出来：那个函数还被控制台
+  // （用户自己看自己的 key）用到，那边不需要也不该关心账号状态；
+  // 而这里只认「能不能转发」，多带一个用户状态的 join 会让两个场景耦合。
+  //
+  // 性能代价：每次转发多一次按主键的点查（relay_users 主键索引，很快）。
+  // 但它发生在**已经验完密钥之后**，所以拿假密钥狂刷不会多打这一枪 ——
+  // 见 route.ts 里「无效密钥限流」那段的设计。
+  //
+  // 判断统一走 isBanned()，不在这里直接比字符串：以后加限时封禁只改那一处。
+  // 查库失败**不 catch**，让异常抛出去——route.ts 里 extractToken 的 catch
+  // 按「鉴权不通过」处理并回 401。宁可比方这次调用失败，
+  // 也不能让一个可能已被封禁的账号继续花钱。
+  const { data: user, error } = await adminClient()
+    .from("relay_users")
+    .select("id,status")
+    .eq("id", key.user_id)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  // 账号已经不存在（比如刚被删但 key 还没级联完）：同样拒绝
+  if (!user) return null;
+  // isBanned(null) 也是 true，这里显式写出来是为了让「用户没了 = 拒绝」一眼可见
+  if (isBanned({ status: toStatus((user as { status?: string | null }).status) })) return null;
+
   return { userId: key.user_id, keyId: key.id };
 }
 

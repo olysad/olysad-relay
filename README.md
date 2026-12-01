@@ -229,6 +229,7 @@ curl https://你的域名/v1/chat/completions \
 | `20261202_accounts_keys.sql` | 新建 `relay_users`、`relay_keys`、`relay_settings`；`relay_usage` 加 `key_id` 列 + 索引 | **所有人**（账号体系的地基，不跑就登录不了） |
 | `20261203_user_limits.sql` | `relay_users` 加 `credit_limit_usd`（账号累计花费上限） | **所有人**（不跑的话限额功能不生效） |
 | `20261204_limit_no_unlimited.sql` | 取消「null = 不限」：回填 null → 0，列改 `not null default 0` | **所有人**（不跑的话新语义不生效；跑了之后所有「不限」账号都会变成 $0） |
+| `20261205_user_ban.sql` | `relay_users` 加 `status`（`active` / `banned`）+ 约束 + 部分索引 | **所有人**（不跑的话封禁功能没有这一列；代码会按 `active` 兼容，但封了不生效） |
 
 > ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
 > 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。
@@ -405,6 +406,17 @@ curl -s -H 'Accept: text/html' -o /dev/null -w '%{http_code} %{content_type}\n' 
 curl -s https://你的域名/v1/models
 #   期望：{"error":"invalid or missing relay key"}，且是 application/json
 ```
+
+封禁功能上线后，**手动在后台验一次**（这条不好用 curl 做，因为要先登录拿 Cookie）：
+
+1. 建一个测试账号，给它建一把密钥，确认这把密钥调用 `/v1/models` 能通（不是 401）
+2. 在 `/admin` 的「用户管理」里点这个账号的「封禁」
+3. 用**同一把密钥**再调 `/v1/models` → **必须是 401**（这是「封禁后 key 失效」的核心）
+4. 用这个账号登录 → **必须失败**，提示「用户名或密码不对（如果账号已被停用，请联系管理员）」
+5. 点「解封」→ 同一把密钥再调 `/v1/models` 应当**恢复可用**（密钥本身没被改动）
+
+> 第 5 步是关键：封禁**不删也不停用**密钥，只加一道账号状态检查，所以解封后自动恢复。
+> 如果这里需要用户重新建密钥，说明有人把实现改成了「封禁时禁用密钥」，那是行为变更。
 
 > 限流是**进程内计数**（见「[安全与限流](docs/SECURITY.md)」），多实例部署时实际放行量是
 > 「实例数 × 阈值」，上面第 6/7 条看到 429 比阈值晚出现属正常。

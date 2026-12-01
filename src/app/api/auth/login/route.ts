@@ -55,7 +55,10 @@ export async function POST(req: NextRequest) {
   try {
     const result = await login(username, password);
     if (!result.ok) {
-      return jsonError(401, "用户名或密码不对");
+      // 和 _components/LoginForm.tsx 的 401 文案**必须一致**：
+      // 前端看到中文就直接显示，两边写法不同会在页面上露出两套说法。
+      // 这句对「密码错 / 账号被封」是同一条，不泄露账号状态。
+      return jsonError(401, "用户名或密码不对（如果账号已被停用，请联系管理员）");
     }
     const res = Response.json({ ok: true, user: result.user });
     res.headers.append(

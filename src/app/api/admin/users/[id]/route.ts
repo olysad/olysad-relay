@@ -7,11 +7,12 @@ import {
   deleteUser,
   findUserById,
   setUserRole,
+  setUserStatus,
   validPassword,
 } from "@/lib/users";
 import { isOverLimit, limitsOfAllUsers, setUserLimit, spentByUser, totalAllocatedLimit } from "@/lib/quota";
 import { checkAllocation } from "@/lib/budget";
-import type { Role } from "@/lib/types";
+import type { Role, UserStatus } from "@/lib/types";
 import type { AdminUserWithQuota } from "../route";
 
 export const dynamic = "force-dynamic";
@@ -84,7 +85,7 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
   const id = await parseId(ctx);
   if (!id) return badRequest("账号 id 不合法");
 
-  let body: { password?: unknown; role?: unknown; limit_usd?: unknown };
+  let body: { password?: unknown; role?: unknown; limit_usd?: unknown; status?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -99,7 +100,10 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
 
   const wantsPassword = body.password !== undefined;
   const wantsRole = body.role !== undefined && body.role !== null && body.role !== "";
-  if (!wantsPassword && !wantsRole && !wantsLimit) return badRequest("没有要修改的内容");
+  const wantsStatus = body.status !== undefined && body.status !== null && body.status !== "";
+  if (!wantsPassword && !wantsRole && !wantsLimit && !wantsStatus) {
+    return badRequest("没有要修改的内容");
+  }
 
   const password = typeof body.password === "string" ? body.password : "";
   if (wantsPassword && !validPassword(password)) return badRequest("密码至少 8 位、最多 128 位");
@@ -108,6 +112,17 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
   if (wantsRole) {
     if (body.role !== "admin" && body.role !== "user") return badRequest("角色只能是 admin 或 user");
     role = body.role;
+  }
+
+  // status：目前只做**永久**封禁，没有「解封时间」这一项。
+  // 想扩展成限时封禁时，这里多认一个 until 字段、传给 setUserStatus 即可，
+  // 本文件的其余结构不用动（判断入口始终是 users.ts 的 isBanned）。
+  let status: UserStatus | null = null;
+  if (wantsStatus) {
+    if (body.status !== "active" && body.status !== "banned") {
+      return badRequest("状态只能是 active 或 banned");
+    }
+    status = body.status;
   }
 
   try {
@@ -122,11 +137,33 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
       }
     }
 
+    // 封禁前的保护：不能把「最后一个还能用的管理员」封掉，
+    // 否则没人能进后台解封（和降级、删除是同一个坑）。
+    //
+    // 这里算的是「**还能用**的管理员」（activeOnly=true），不是全部管理员：
+    // 否则 A 把 B 封了之后，A 再封自己时仍会被当成「还有 2 个管理员」而放行，
+    // 两个 admin 全封死，保护形同虚设。见 users.ts 的 countAdmins() 注释。
+    if (status === "banned" && target.role === "admin") {
+      const admins = await countAdmins(true);
+      if (admins <= 1) {
+        return badRequest("这是最后一个可用的管理员，不能封禁；否则没人能再管理后台");
+      }
+    }
+
     if (wantsPassword) await adminSetPassword(id, password);
 
     let user = target;
     if (role && role !== target.role) {
       const updated = await setUserRole(id, role);
+      if (!updated) return notFound();
+      user = updated;
+    }
+
+    // 封禁 / 解封。**不动 relay_keys**：key 保持原样，
+    // 失效是鉴权时多查一道账号状态实现的（见 keys.ts 的 authenticateRelayToken）。
+    // 所以解封之后那些 key 自动恢复能用，用户不用重新发。
+    if (status && status !== target.status) {
+      const updated = await setUserStatus(id, status);
       if (!updated) return notFound();
       user = updated;
     }
@@ -164,6 +201,7 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
       id: user.id,
       username: user.username,
       role: user.role,
+      status: user.status,
       created_at: user.created_at,
       // key_count 不在这里算：改密码 / 改限额都不会动密钥，调用方手里本来就有这一行。
       // 需要最新值时它自己会重新拉列表。

@@ -1,6 +1,7 @@
 import { adminClient } from "./supabase";
 import { hashPassword, verifyPassword } from "./auth";
-import type { Role, User } from "./types";
+import { isBanned, toStatus } from "./userStatus";
+import type { Role, User, UserStatus } from "./types";
 
 /**
  * 账号的读写。
@@ -9,24 +10,31 @@ import type { Role, User } from "./types";
  * 角色只有两种：admin（能改上游密钥 / 单价 / 充值额）和 user（只看自己的东西）。
  */
 
-export type { Role, User } from "./types";
+export type { Role, User, UserStatus } from "./types";
+// 状态判断的实现已经搬到 userStatus.ts（避免 keys.ts ↔ users.ts 互相耦合）。
+// 这里转出一份，老的 import 路径（from "./users"）继续可用，不用改所有调用方。
+export { isBanned, toStatus } from "./userStatus";
 
 /** 库里的原始行；password_hash 只在本文件内流转，绝不外传 */
 interface UserRow {
   id: number | string;
   username: string;
   role: string;
+  /** 账号状态；老库还没跑迁移时这个字段读不到，按 active 处理 */
+  status?: string | null;
   created_at: string;
   password_hash: string;
 }
 
-const COLS = "id,username,role,created_at,password_hash";
+const COLS = "id,username,role,status,created_at,password_hash";
 
+/** 库里的行 → 对外形状。status 走 userStatus.ts 的归一化，规则只有一份 */
 function toUser(row: UserRow): User {
   return {
     id: Number(row.id),
     username: String(row.username),
     role: row.role === "admin" ? "admin" : "user",
+    status: toStatus(row.status),
     created_at: String(row.created_at),
   };
 }
@@ -63,7 +71,7 @@ async function findByUsernameWithHash(username: string): Promise<UserRow | null>
 export async function findUserById(id: number): Promise<User | null> {
   const { data, error } = await adminClient()
     .from("relay_users")
-    .select("id,username,role,created_at")
+    .select("id,username,role,status,created_at")
     .eq("id", id)
     .maybeSingle();
   if (error) throw new Error(error.message);
@@ -74,7 +82,7 @@ export async function findUserById(id: number): Promise<User | null> {
 export async function findUserByUsername(username: string): Promise<User | null> {
   const { data, error } = await adminClient()
     .from("relay_users")
-    .select("id,username,role,created_at")
+    .select("id,username,role,status,created_at")
     .eq("username", username)
     .maybeSingle();
   if (error) throw new Error(error.message);
@@ -100,7 +108,17 @@ export async function login(username: string, password: string): Promise<LoginRe
   }
   const good = await verifyPassword(password, row.password_hash);
   if (!good) return { ok: false, reason: "bad_credentials" };
-  return { ok: true, user: toUser(row) };
+  // 封禁账号：密码对也不让进。
+  //
+  // 返回的是同一个 bad_credentials，**故意不告诉对方「你被封了」**——
+  // 和上面「用户不存在 / 密码错」不区分的理由一样：能分辨就给了探测者信号。
+  // 真正的提示放在登录页的通用文案里，被封的人由管理员线下告知。
+  //
+  // 注意这一句放在密码校验**之后**：放前面的话，封禁账号的响应会明显更快，
+  // 靠计时就能判断出「这个用户名被封了」，等于把状态泄露了。
+  const user = toUser(row);
+  if (isBanned(user)) return { ok: false, reason: "bad_credentials" };
+  return { ok: true, user };
 }
 
 /**
@@ -115,7 +133,7 @@ const DUMMY_HASH =
 export async function listUsers(): Promise<User[]> {
   const { data, error } = await adminClient()
     .from("relay_users")
-    .select("id,username,role,created_at")
+    .select("id,username,role,status,created_at")
     .order("id", { ascending: true });
   if (error) throw new Error(error.message);
   return (data ?? []).map((r) => toUser(r as UserRow));
@@ -148,12 +166,28 @@ export async function listUsersWithKeyCount(): Promise<AdminUserRow[]> {
   return users.map((u) => ({ ...u, key_count: counts.get(u.id) ?? 0 }));
 }
 
-/** 现有管理员个数。所有「不能删掉 / 降级最后一个管理员」的判断都靠它 */
-export async function countAdmins(): Promise<number> {
-  const { count, error } = await adminClient()
+/**
+ * 管理员个数。
+ *
+ * `activeOnly` 决定算不算已封禁的管理员，两种用途**必须用不同的值**：
+ *
+ *   - **删号 / 降级**（`activeOnly: false`，默认）：
+ *     只要库里还有别的管理员就算安全——降级或删除一个**已封禁**的管理员
+ *     不会让「能管后台的人」变少，不该卡住。
+ *   - **封禁**（`activeOnly: true`）：
+ *     只能算「还能用的」。否则 A 把 B 封了之后，A 自己再被封时仍会被算成
+ *     「还有 2 个管理员」而放行，结果全员封死、没人能解封。
+ *
+ * 两个计数合到一个函数里而不是写两遍：除了这一个 `eq` 条件，查询和
+ * 出错处理完全一样，分开写迟早会有一边漏掉错误处理或者写法走样。
+ */
+export async function countAdmins(activeOnly = false): Promise<number> {
+  let q = adminClient()
     .from("relay_users")
     .select("id", { count: "exact", head: true })
     .eq("role", "admin");
+  if (activeOnly) q = q.eq("status", "active");
+  const { count, error } = await q;
   if (error) throw new Error(error.message);
   return count ?? 0;
 }
@@ -193,7 +227,7 @@ export async function adminCreateUser(input: {
       role: input.role,
       credit_limit_usd: limitUsd,
     })
-    .select("id,username,role,created_at")
+    .select("id,username,role,status,created_at")
     .maybeSingle();
 
   if (error) {
@@ -226,7 +260,29 @@ export async function setUserRole(id: number, role: Role): Promise<User | null> 
     .from("relay_users")
     .update({ role })
     .eq("id", id)
-    .select("id,username,role,created_at")
+    .select("id,username,role,status,created_at")
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? toUser(data as UserRow) : null;
+}
+
+/**
+ * 封禁 / 解封一个账号（永久，暂无期限）。
+ *
+ * **不改 relay_keys**：key 本身保持 active 不动，失效是靠鉴权时多查一道
+ * isBanned() 实现的。这样解封之后那些 key 自动恢复能用，用户不用重新发密钥。
+ *
+ * 要不要允许封「最后一个管理员」，由接口层先判断——和降级、删除同一个道理。
+ *
+ * 【预留】以后做限时封禁：这个函数多接一个 until 参数写进 banned_until，
+ * 再把 isBanned() 里加一句时间比较即可，调用方（接口 / 面板）不用改结构。
+ */
+export async function setUserStatus(id: number, status: UserStatus): Promise<User | null> {
+  const { data, error } = await adminClient()
+    .from("relay_users")
+    .update({ status })
+    .eq("id", id)
+    .select("id,username,role,status,created_at")
     .maybeSingle();
   if (error) throw new Error(error.message);
   return data ? toUser(data as UserRow) : null;
@@ -236,6 +292,9 @@ export async function setUserRole(id: number, role: Role): Promise<User | null> 
  * 删账号。
  * 外键已经定好了后果：relay_keys 级联删；relay_usage.key_id 变 null，
  * 也就是调用记录留着，只是不再归属任何人、不会再出现在谁的个人用量里。
+ *
+ * 「删号后名下 key 立即失效」由 relay_keys.user_id 的 on delete cascade 保证：
+ * 账号一删，那些 key 行跟着消失，鉴权查不到自然就拒了，不需要额外代码。
  */
 export async function deleteUser(id: number): Promise<boolean> {
   const { data, error } = await adminClient()
