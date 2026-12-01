@@ -153,9 +153,12 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
   // 只在钥匙归到某个账号（userId 有值）时判：全局令牌 / 路径里带密钥的老用法
   // 不归属任何账号，没有额度可言。
   //
-  // 性能：先只读限额（一次点查）。没设限额就直接跳过——不统计金额，
-  // 等于这个功能对「不限」的用户零开销；设了限额才去扫他的消费记录。
-  // limitOfUser 内部把「读不到 / 迁移没跑」当「不限」，所以坏掉最多是限不住，不会拦错人。
+  // **没有「不限」这一档了**（2026-12-01）：没设过限额的账号读出来就是 0，也就是一律拦。
+  // 所以这里不能像以前那样「限额为 null 就跳过统计」——现在每一笔都要判。
+  // 代价是每次转发多两次查询（限额点查 + 金额分页求和），这是拿可用性换钱的取舍，
+  // 见 quota.ts 文件头。
+  //
+  // 查库失败 → limitOfUser 返回 0 → 这里 402。**宁可这一次调用失败，也不能让它白花**。
   const [limit, configuredKey, customHeaders] = await Promise.all([
     userId != null ? limitOfUser(userId) : Promise.resolve(null),
     getUpstreamKey(),
@@ -168,8 +171,10 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
         {
           error: "usage limit exceeded",
           detail:
-            `这个账号的已用额度已经用完（已用 $${spent.toFixed(2)} / 限额 $${limit.toFixed(2)}），` +
-            "已暂停服务。充值后管理员会在后台调高限额，之后自动恢复。",
+            limit === 0
+              ? "这个账号还没有可用额度（限额为 $0），已暂停服务。请联系管理员分配额度后再用。"
+              : `这个账号的已用额度已经用完（已用 $${spent.toFixed(2)} / 限额 $${limit.toFixed(2)}），` +
+                "已暂停服务。充值后管理员会在后台调高限额，之后自动恢复。",
         },
         { status: 402 },
       );

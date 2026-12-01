@@ -10,9 +10,10 @@ import type { Role } from "./types";
  *     多算一些给人看的派生值（余额、进度百分比、是否已超）。
  * 不 import 账单 / 计量模块，依赖方向只有 selfUsage → quota，保持单向。
  *
- * 口径（2026-12 定，和 quota.ts 文件头一致）：
+ * 口径（2026-12 定，2026-12-01 收紧，和 quota.ts 文件头一致）：
  *   - 限额是**账号级**的，算这个账号**所有密钥加起来**花了多少；
- *   - limit 为 null = 不限；
+ *   - **没有「不限」**：limit 永远是数字，0 = 不给用（新账号默认就是 0，
+ *     管理员分配额度之前只能看着 dashboard 干着急）；
  *   - spent 只算 relay_usage 里**已经登记了金额**的记录，所以每次查询都会微微上升，
  *     页面上的数字和真正「会不会被拦」用的是同一个函数，不会两套口径。
  */
@@ -24,13 +25,13 @@ export interface SelfUsageUser {
 }
 
 export interface SelfQuota {
-  /** 限额（美元）；null = 不限 */
-  limit: number | null;
+  /** 限额（美元）；永远是数字，0 = 不给用 */
+  limit: number;
   /** 已花（美元），这个账号所有密钥累计 */
   spent: number;
-  /** 余额 = 限额 - 已花；不限时为 null（界面上显示「—」） */
-  remaining: number | null;
-  /** 进度条百分比，0~100；不限 / 限额为 0 时为 null（不画进度条） */
+  /** 余额 = 限额 - 已花；可以小于 0（超支时显示成负数，比显示 0 更真实） */
+  remaining: number;
+  /** 进度条百分比，0~100；限额为 0 时为 null（不画进度条） */
   percent: number | null;
   /** 是否已经到/超限额。注意允许最后一笔超额，所以超一点点是正常的 */
   over: boolean;
@@ -46,11 +47,6 @@ export async function selfQuota(user: SelfUsageUser): Promise<SelfQuota> {
   // 判定统一走 quota.quotaState：「会不会被拦」只有一处定义，
   // 页面上看到的 over 和转发接口真的拦不拦绝不可能是两套口径。
   const { limit, spent, blocked } = await quotaState(user.id);
-
-  if (limit === null) {
-    // 不限：余额和百分比都没有意义，给 null 让界面统一显示「—」并且不画进度条
-    return { limit: null, spent: round4(spent), remaining: null, percent: null, over: false };
-  }
 
   const remaining = round4(limit - spent);
   // 限额为 0 时没法算百分比（除零），按「没有进度条」处理：

@@ -28,9 +28,10 @@ export const dynamic = "force-dynamic";
  *  2) 密码不可逆：只存 scrypt 哈希，PATCH password 就是「重置成新密码」，
  *     旧密码立即失效，管理员看不到也查不到旧密码。
  *
- * limit_usd（2026-12 加）：这个账号的累计花费上限（美元），null / "" = 取消限额。
- * 用 == null 判「前端传了 null 字段」还是「压根没传这个字段」，两种分支含义不同：
- * 没传 = 不动限额，传 null = 明确取消。这两者混在一起就会在改密码时顺手清掉限额。
+ * limit_usd（2026-12 加，2026-12-01 收紧）：这个账号的累计花费上限（美元）。
+ * null / "" = **0**，也就是一律拦——不再有「不限」。
+ * 仍然用「没传 vs 传了」区分含义：没传 = 不动限额，传了 0 / 空 = 设成 0。
+ * 这两者混在一起就会在改密码时顺手把限额清成 0，把人停了。
  */
 
 interface Ctx {
@@ -45,30 +46,30 @@ async function parseId(ctx: Ctx): Promise<number | null> {
 }
 
 /**
- * 限额解析：没传 = undefined（不改）；null / "" / 空串 = null（取消限额）；
+ * 限额解析：没传 = undefined（不改）；null / "" / 空白 = 0（**一律拦**）；
  * 非负数字字符串或数字 = 数字；其余（负数、NaN、true、数组、超长小数…）= "invalid"。
  *
- * 用 == null 而不是 === undefined 是故意的：前端两种都当「取消」发，
- * 后端两种也都要认，免得一边发 null 一边只认 "" 就静默失效。
+ * 2026-12-01 起没有「不限」这一档了：留空 = 0 = 不给用。
+ * 以前留空表示「取消限额 = 不限」，等于随便一点就把一个人变成无限花；
+ * 现在要放开只能显式填一个正数。
  */
-function parseLimit(raw: unknown): number | null | undefined | "invalid" {
+function parseLimit(raw: unknown): number | undefined | "invalid" {
   if (raw === undefined) return undefined;
-  if (raw === null) return null;
-  if (typeof raw === "string" && raw.trim() === "") return null;
+  if (raw === null) return 0;
+  if (typeof raw === "string" && raw.trim() === "") return 0;
   if (typeof raw !== "number" && typeof raw !== "string") return "invalid";
   const n = Number(raw);
   // Number.isFinite 同时挡掉 NaN / Infinity；负数没有意义（库里也有 >= 0 的约束）
   if (!Number.isFinite(n) || n < 0) return "invalid";
-  return n;
+  return Math.round(n * 100) / 100;
 }
 
 /**
  * 读单个账号的限额（只用来把响应行补全，不参与任何判断）。
  *
- * 不用 quota.ts 的 limitOfUser：那个函数为了「宁可放行」会把读失败吞成 null，
- * 响应里写着「不限」而库里其实有值，管理员会以为限额被清了。
- * 这里读失败就抛出去，回 500，让管理员重试——此时修改本身已经落库了，
- * 但前端能看出来「没确认成功」。
+ * 不用 quota.ts 的 limitOfUser：那个函数为了「宁可不放行」会把读失败吞成 0，
+ * 响应里写着「0」而库里其实有值，管理员会以为限额被清成了 0。
+ * 这里返回 null 表示「没读到」，调用方原样传给前端，让它显示「未确认」。
  */
 async function readLimit(id: number): Promise<number | null> {
   const limits = await limitsOfAllUsers();
@@ -90,9 +91,10 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
     return badRequest("请求格式不对");
   }
 
-  // limit_usd：区分「没传」和「传了 null」——前者不动限额，后者才是取消
+  // limit_usd：区分「没传」和「传了空」——前者不动限额，后者把限额设成 0（= 停用）。
+  // 没有「取消 = 变成不限」这条路了：0 就是 0，不会因为这个账号就不受限制。
   const limitRaw = parseLimit(body.limit_usd);
-  if (limitRaw === "invalid") return badRequest("限额必须是非负数字，留空或 null 表示取消限额");
+  if (limitRaw === "invalid") return badRequest("限额必须是非负数字（留空 = 0，即不给用）");
   const wantsLimit = limitRaw !== undefined;
 
   const wantsPassword = body.password !== undefined;
@@ -140,19 +142,24 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
     // 这个取舍有代价，见 README「查不到余额时放行」。
     let allocationWarning: string | undefined;
     if (wantsLimit) {
-      const allocated = await totalAllocatedLimit(id);
-      const check = await checkAllocation(limitRaw as number | null, allocated);
-      if (!check.ok) return badRequest(check.detail ?? "超过剩余余额");
-      allocationWarning = check.warning;
-      await setUserLimit(id, limitRaw as number | null);
+      // 设成 0 不占额度（反而只会让这个人更用不上），不必查上游校核，
+      // 也就不会因为上游慢而拖住「把人停了」这个操作。
+      if (limitRaw > 0) {
+        const allocated = await totalAllocatedLimit(id);
+        const check = await checkAllocation(limitRaw, allocated);
+        if (!check.ok) return badRequest(check.detail ?? "超过剩余余额");
+        allocationWarning = check.warning;
+      }
+      await setUserLimit(id, limitRaw);
     }
 
     // 返回的这一行和 GET /api/admin/users 的行同形（含限额三字段），
     // 前端保存后可以直接用它刷新那一行，不必再拉一次整个列表。
-    // 已花沿用的口径和列表一致：只有设了限额才去算，不限时一律报 0
-    // （和 quota.ts 的 quotaState 一个道理：没上限时「花了多少」不参与任何判断）。
-    const limit = wantsLimit ? (limitRaw as number | null) : (await readLimit(id));
-    const spent = limit === null ? 0 : await spentByUser(id);
+    //
+    // limit 为 null 只表示「没读到」（readLimit 的约定），这时不拿它做判断，
+    // 已花也照常算——限额 0 也是限额，花了多少一样要显示出来。
+    const limit = wantsLimit ? limitRaw : await readLimit(id);
+    const spent = await spentByUser(id);
     const row: AdminUserWithQuota = {
       id: user.id,
       username: user.username,
@@ -163,7 +170,9 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
       key_count: 0,
       credit_limit_usd: limit,
       spent_usd: spent,
-      over_limit: isOverLimit(limit, spent),
+      // limit 为 null（没读到）时不能当成「不限」：over_limit 按 true 报，
+      // 让管理员看见「这行状态未知」，别以为还能用。
+      over_limit: limit === null ? true : isOverLimit(limit, spent),
     };
     // 返回的 user 永远不含密码哈希。
     // allocation_warning 只在「拿不到余额、没能满额校核」时出现，前端据此弹提醒。

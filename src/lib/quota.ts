@@ -5,17 +5,23 @@ import { keyIdsOfUser } from "./keys";
 /**
  * 用户用量限额。
  *
- * 业务规则（2026-12 定）：
+ * 业务规则（2026-12 定，2026-12-01 收紧一次）：
  *   - 限额是**账号级**的，按这个账号**所有密钥加起来花了多少**算；
  *   - 单位是美元，管理员在 /admin「用户管理」里逐个设；
+ *   - **没有「不限」了**：留空 = 0，也就是一律拦。新账号默认也是 0（见 users.adminCreateUser）。
+ *     以前 null 表示「不限」，那等于「忘了设 = 无限花」，容易出事故，已经取消；
  *   - **允许最后一笔超额**：调用前检查「已花的 >= 限额」才拦，
  *     所以 4.9 / 5 时下一笔照常放行（可能到 5.1），从再下一笔起暂停；
- *   - 累计口径**不按时间窗口、不自动清零**，管理员改限额就是唯一的重置手段；
- *   - null = 不限。
+ *   - 累计口径**不按时间窗口、不自动清零**，管理员改限额就是唯一的重置手段。
  *
  * 钱从哪里来：只算 relay_usage 里 **已经登记了金额** 的记录（cost_usd not null）。
  * 没配单价的调用在管理员刷新账单前一直是「待定」，这时它还没贡献花费——
  * 于是限额判断会宽松一点，但不会误伤（宁可晚拦，不乱拦）。
+ *
+ * **读失败按 0（一律拦）**：以前是「读不到就当不限」，那等于一查库出错全站放开。
+ * 现在反过来——查不到限额就不给花。代价是 Supabase 抽风的那段时间全站 402，
+ * 这个取舍是明示接受的（见 README「读不到限额就一律拦」）。
+ * 注意「没配 Supabase」是另一回事：那时整个统计功能没开，转发按 statsEnabled() 走老路。
  *
  * 依赖方向：quota → keys / supabase / config，单向，不成环（不 import 账单/计量模块）。
  * 「这个人名下有哪些密钥」交给 keys.keyIdsOfUser：relay_keys 表只有 keys.ts 该知道怎么查。
@@ -78,9 +84,22 @@ export async function spentByUser(userId: number): Promise<number> {
   return round2(await sumCostPages({ keyIds: ids }));
 }
 
-/** 限额：null = 不限；读不到 / 出错当不限（宁可放行，不能因为查不到限额把全站停了） */
-export async function limitOfUser(userId: number): Promise<number | null> {
-  if (!statsEnabled()) return null;
+/** 没设限额时用的值：0 表示一律拦。全库只有这一处定义这个数字 */
+export const DEFAULT_LIMIT_USD = 0;
+
+/**
+ * 限额（美元）。**永远返回数字**，没有「不限」这一档了。
+ *
+ * null / 读不到 / 出错一律当 0（一律拦）：
+ *   - null 是历史数据（老账号、迁移前建的行）和「列被清空」的兜底；
+ *   - 出错是故意的取舍——一查库出错就全站放开，比「全站暂停」危险得多，
+ *     钱是实打实的，可用性可以等管理员修。见文件头。
+ *
+ * 注意：这条只在这个函数里成立。**管理页展示**不要用它（会把「读失败」误报成「限额 0」），
+ * 那边用 limitsOfAllUsers 的 Map，读不到时宁可显示「未知」。
+ */
+export async function limitOfUser(userId: number): Promise<number> {
+  if (!statsEnabled()) return DEFAULT_LIMIT_USD;
   try {
     const { data, error } = await adminClient()
       .from("relay_users")
@@ -88,30 +107,31 @@ export async function limitOfUser(userId: number): Promise<number | null> {
       .eq("id", userId)
       .maybeSingle();
     if (error) throw new Error(error.message);
-    if (!data || data.credit_limit_usd == null) return null;
+    if (!data || data.credit_limit_usd == null) return DEFAULT_LIMIT_USD;
     const n = Number(data.credit_limit_usd);
-    return Number.isFinite(n) && n >= 0 ? round2(n) : null;
+    return Number.isFinite(n) && n >= 0 ? round2(n) : DEFAULT_LIMIT_USD;
   } catch (e) {
-    // 列还没加（迁移没跑）也会走到这：打一行日志，然后按「不限」继续，
-    // 不因为一个可选功能把转发全拦掉。
-    console.error("[quota] 读限额失败（按不限处理）:", (e as Error).message);
-    return null;
+    // 列还没加（迁移没跑）也会走到这：**按 0 处理，也就是拦**。
+    // 以前这里是「按不限继续」，现在反过来——迁移没跑的话所有人都会被 402，
+    // 一眼就能发现漏了迁移，这比静默放行好。
+    console.error("[quota] 读限额失败（按 0 处理，该账号会被拦）:", (e as Error).message);
+    return DEFAULT_LIMIT_USD;
   }
 }
 
 /**
  * 「已花 >= 限额」就算到顶。**判定只写这一处**：转发拦截、后台列表标红、
  * dashboard 进度条都调它，避免哪天有人把某处的 `>=` 写成 `>`，两边说法不一致。
- * limit 为 null（不限）永远不超。
+ * 限额 0 时只要花过一分钱就是 blocked；一笔没花（spent = 0）也 blocked——0 就是「不给用」。
  */
-export function isOverLimit(limit: number | null, spent: number): boolean {
-  return limit !== null && spent >= limit;
+export function isOverLimit(limit: number, spent: number): boolean {
+  return spent >= limit;
 }
 
 export interface QuotaState {
-  /** 限额；null = 不限 */
-  limit: number | null;
-  /** 已花（仅在有上限时才有意义，但也一并返回，方便展示） */
+  /** 限额（美元）；永远是数字，0 = 不给用 */
+  limit: number;
+  /** 已花（美元） */
   spent: number;
   /** true = 已经到/超上限，应该暂停服务 */
   blocked: boolean;
@@ -124,16 +144,20 @@ export interface QuotaState {
  */
 export async function quotaState(userId: number): Promise<QuotaState> {
   const limit = await limitOfUser(userId);
-  if (limit === null) return { limit: null, spent: 0, blocked: false };
   const spent = await spentByUser(userId);
   return { limit, spent, blocked: isOverLimit(limit, spent) };
 }
 
-/** 管理员改限额。null / 空 = 取消限额，传数字 = 设定（保留 2 位，美元足够） */
+/**
+ * 管理员改限额。**只收数字**（null / 空串 = 0）。
+ *
+ * 以前 null 表示「取消限额 = 不限」，现在那一档没了：留空就是 0（一律拦）。
+ * 调用方（接口层）负责把「没传字段」和「传了空」区分开，这里只管写入。
+ */
 export async function setUserLimit(userId: number, limit: number | null): Promise<void> {
   if (!statsEnabled()) throw new Error("SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY 未配置");
-  const value = limit === null ? null : round2(limit);
-  if (value !== null && (!Number.isFinite(value) || value < 0)) {
+  const value = limit === null ? DEFAULT_LIMIT_USD : round2(limit);
+  if (!Number.isFinite(value) || value < 0) {
     throw new Error("限额必须是非负数字");
   }
   const { error } = await adminClient()
@@ -143,7 +167,13 @@ export async function setUserLimit(userId: number, limit: number | null): Promis
   if (error) throw new Error(error.message);
 }
 
-/** 批量取所有人的限额（管理页列表用，避免 N+1） */
+/**
+ * 批量取所有人的限额（管理页列表用，避免 N+1）。
+ *
+ * 返回值里可能有 null：那是「这一行读不到 / 库里的值不合法」，
+ * 和「限额就是 0」是两回事，所以**不在这里兜成 0**——管理页要把这两种显示成不同的样子
+ * （0 显示「0（不给用）」，null 显示「未知」）。真正判定在 limitOfUser，那边才兜成 0。
+ */
 export async function limitsOfAllUsers(): Promise<Map<number, number | null>> {
   const out = new Map<number, number | null>();
   if (!statsEnabled()) return out;
@@ -154,7 +184,8 @@ export async function limitsOfAllUsers(): Promise<Map<number, number | null>> {
     if (error) throw new Error(error.message);
     for (const r of data ?? []) {
       const id = Number(r.id);
-      out.set(id, r.credit_limit_usd == null ? null : round2(Number(r.credit_limit_usd)));
+      const raw = r.credit_limit_usd;
+      out.set(id, raw == null ? null : round2(Number(raw)));
     }
   } catch (e) {
     console.error("[quota] 批量读限额失败:", (e as Error).message);
@@ -180,7 +211,9 @@ export async function totalAllocatedLimit(excludeId?: number): Promise<number> {
   let total = 0;
   for (const r of data ?? []) {
     if (excludeId != null && Number(r.id) === excludeId) continue;
-    if (r.credit_limit_usd == null) continue; // null = 不限，不占额度
+    // null（没设过限额的老账号）按 0 算，和 limitOfUser 的口径一致：
+    // 它实际能花的额度就是 0，不占任何余额。
+    if (r.credit_limit_usd == null) continue;
     total += Number(r.credit_limit_usd);
   }
   return round2(total);

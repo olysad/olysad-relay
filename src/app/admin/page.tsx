@@ -216,11 +216,24 @@ function AdminView({ username }: { username: string }) {
                 <option value="user">普通用户</option>
                 <option value="admin">管理员</option>
               </select>
+              {/* 建号时就把额度定下来：没有「不限」了，留空 = 0 = 一律拦 */}
+              <input
+                id="nu-limit"
+                className="field"
+                type="number"
+                min="0"
+                step="0.01"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="额度 $（留空 = 0）"
+                style={{ width: 130 }}
+              />
               <button id="nu-create" className="primary" type="button">保存</button>
             </div>
             <p className="hint" style={{ margin: "6px 0 0" }}>
               「随机生成」只是把密码填进上面的框，不会创建账号；你可以改掉它、也可以再点一次重新生成。
               满意后再点右边「保存」，账号才会真正建出来。
+              <b>额度留空 = $0</b>：账号能建出来、能登录，但所有调用都会被拒绝，之后在下面点「限额」再分配。
             </p>
           </div>
 
@@ -256,8 +269,9 @@ function AdminView({ username }: { username: string }) {
           限额弹窗：给某个账号设累计花费上限（美元）。
           同样是「放在页面上隐藏、点按钮再显示」的做法，跟 #pw-modal 一个套路。
           已用金额只读展示（它是统计出来的，不是可填的字段），只有限额能改：
-            - 填正数 = 设成这个上限；
-            - 留空 = 取消限额（不限），保存前会二次确认。
+            - 填正数 = 设成这个额度；
+            - 留空 = 0（不给用），保存前会二次确认。
+          2026-12-01 起没有「不限」这一档：留空以前是「取消限额 = 不限」，现在是「停用」。
         */}
         <div id="limit-modal" className="pwmask" style={{ display: "none" }} data-close="1">
           <div className="pwbox">
@@ -268,8 +282,8 @@ function AdminView({ username }: { username: string }) {
               统计的是这个人<b>名下所有密钥</b>的累计总花费（美元）。累计花费一旦超过限额，
               就会<b>暂停对他名下密钥的服务</b>（接口返回 402「额度已用完」），已经花掉的钱照常记账。
               为了不把正在跑的一笔请求拦腰截断，<b>允许最后一笔请求超额</b>——
-              所以实际花费会比限额多出最多一笔的量。把限额调高或取消即可立即恢复。
-              填<b>留空</b>保存 = 取消限额，变成不限。
+              所以实际花费会比限额多出最多一笔的量。把限额调高即可立即恢复。
+              <b>没有「不限」这一档</b>：留空保存 = 设成 $0，也就是这个人调不动了。
             </p>
             <div className="limrow">
               <span className="limlbl">当前已用</span>
@@ -279,7 +293,7 @@ function AdminView({ username }: { username: string }) {
               <span className="limlbl">当前限额</span>
               <span id="limit-cur" className="mono">-</span>
             </div>
-            <label className="limlbl limlbl2" htmlFor="limit-input">新的限额（美元，留空 = 不限）</label>
+            <label className="limlbl limlbl2" htmlFor="limit-input">新的限额（美元，留空 = 0，即不给用）</label>
             <input
               id="limit-input"
               className="field liminput"
@@ -288,7 +302,7 @@ function AdminView({ username }: { username: string }) {
               step="0.01"
               autoComplete="off"
               spellCheck={false}
-              placeholder="如 5（留空表示不限）"
+              placeholder="如 5（留空 = 0，不给用）"
             />
             <p id="limit-err" className="err" style={{ minHeight: 18 }}></p>
             <div className="pwacts">

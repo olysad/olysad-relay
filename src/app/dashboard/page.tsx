@@ -140,8 +140,9 @@ function AdminBill() {
 }
 
 /**
- * 普通用户：自己的额度。数据由脚本从 /api/me/quota 拉，
- * 限额为 null 时显示「不限」、余额「—」、进度条不显示（整块 display:none）。
+ * 普通用户：自己的额度。数据由脚本从 /api/me/quota 拉。
+ * 没有「不限」这一档：限额是 0 时进度条不显示（percent 为 null），
+ * 提示行会说明「还没分配额度」。
  */
 function SelfQuota() {
   return (

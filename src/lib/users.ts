@@ -167,16 +167,32 @@ export type AdminCreateResult =
  *
  * 角色由管理员自己指定：调用方已经过了 requireApiAdmin，是他自己的判断。
  * 「第一个注册的人自动当 admin」那种按数量判角色的逻辑是提权漏洞，这里和以前都不做。
+ *
+ * 限额（2026-12-01 起）：**建号时必须定下来**，不传就是 0（= 一律拦）。
+ * 以前建号不写这一列，新账号是 null = 不限，等于「忘了设 = 无限花」，
+ * 现在单列一条 insert 显式把 0 写进去（不依赖数据库默认值，
+ * 免得迁移没跑时又静默变成「不限」）。
+ *
+ * 所以建号成功后**一定立刻设好限额**，否则这个人一把密钥都调不了。
  */
 export async function adminCreateUser(input: {
   username: string;
   password: string;
   role: Role;
+  /** 初始限额（美元）；不传 / null = 0（一律拦） */
+  limitUsd?: number | null;
 }): Promise<AdminCreateResult> {
   const hash = await hashPassword(input.password);
+  // 0 和 null 都当「一律拦」；这个数字必须和 quota.ts 的 DEFAULT_LIMIT_USD 一致
+  const limitUsd = input.limitUsd == null ? 0 : input.limitUsd;
   const { data, error } = await adminClient()
     .from("relay_users")
-    .insert({ username: input.username, password_hash: hash, role: input.role })
+    .insert({
+      username: input.username,
+      password_hash: hash,
+      role: input.role,
+      credit_limit_usd: limitUsd,
+    })
     .select("id,username,role,created_at")
     .maybeSingle();
 

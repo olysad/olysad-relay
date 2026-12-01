@@ -115,15 +115,15 @@ async function load(days) {
 /**
  * 渲染自己的限额 / 已用 / 余额 + 进度条。数据来自 /api/me/quota。
  *
- * 显示规则：
- *   - limit 为 null（不限）→ 限额显示「不限」，余额「—」，进度条整条不显示；
- *   - percent 为 null（限额是 0，算不出百分比）→ 进度条也不显示，只靠提示文案说明已到顶；
+ * 显示规则（2026-12-01 起没有「不限」了）：
+ *   - percent 为 null（限额是 0）→ 进度条不显示，提示行直接说「没有可用额度」；
  *   - 到顶 / 超额（over）→ 进度条变红、余额标红，底下加一句提示。
  */
 function renderQuota(q) {
-  $('quota-limit').textContent = q.limit === null ? '不限' : usd(q.limit);
+  $('quota-limit').textContent = usd(q.limit);
   $('quota-spent').textContent = usd(q.spent);
-  $('quota-remain').textContent = q.remaining === null ? '—' : usd(q.remaining);
+  // 余额可以是负数（超支了一点），照实显示，别兜成 0 让人以为还差多少
+  $('quota-remain').textContent = usd(q.remaining);
   $('quota-remain').className = 'val' + (q.over ? ' warn' : '');
 
   const wrap = $('quota-bar-wrap');
@@ -136,11 +136,12 @@ function renderQuota(q) {
   }
 
   if (q.over) {
-    $('quota-note').textContent = '已用完限额：再发起新的调用会被拒绝，请联系管理员调整限额。';
+    // 限额 0（还没分配额度）和「额度花完了」是两件事，说法要分开，
+    // 否则新用户看到「已用完」会以为是自己花超了。
+    $('quota-note').textContent = q.limit === 0
+      ? '这个账号还没有分配可用额度（限额 $0），现在发起调用都会被拒绝。请联系管理员分配额度。'
+      : '已用完限额：再发起新的调用会被拒绝，请联系管理员调整限额。';
     $('quota-note').className = 'note';
-  } else if (q.limit === null) {
-    $('quota-note').textContent = '当前没有限额，可以正常调用。口径：本账号所有密钥累计花费，不按天清零。';
-    $('quota-note').className = 'hint';
   } else {
     // 有限额但没到顶：把「用了几成」说清楚，百分比那句单独拼，免得限额算出 null 时留个空洞
     const pct = q.percent === null ? '' : '已用约 ' + q.percent + '%，';

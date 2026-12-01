@@ -92,9 +92,10 @@ create table if not exists public.relay_users (
   password_hash    text        not null,
   role             text        not null default 'user'
                    constraint relay_users_role_check check (role in ('admin', 'user')),
-  -- 累计花费上限（美元）。null = 不限；超了转发接口回 402，见 migrations/20261203_user_limits.sql
-  credit_limit_usd numeric(12, 4)
-                   constraint relay_users_credit_limit_check check (credit_limit_usd is null or credit_limit_usd >= 0),
+  -- 累计花费上限（美元）。0 = 不给用（新账号默认 0）；没有「不限」这一档。
+  -- 超了转发接口回 402，见 migrations/20261203_user_limits.sql 和 20261204_limit_no_unlimited.sql
+  credit_limit_usd numeric(12, 4) not null default 0
+                   constraint relay_users_credit_limit_check check (credit_limit_usd >= 0),
   created_at       timestamptz not null default now()
 );
 

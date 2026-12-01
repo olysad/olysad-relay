@@ -284,9 +284,15 @@ async function clearField(field, label) {
 const usd = (n) => n === null || n === undefined ? '—'
   : '$' + Number(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 
-/** 限额显示：两位小数；null / 空 = 不限 */
-const LIM_INF = '不限';
-const usdLim = (n) => n === null || n === undefined || n === '' ? LIM_INF
+/**
+ * 限额显示：两位小数。
+ *
+ * 2026-12-01 起**没有「不限」了**：库里存的一律是数字，0 就是「不给用」。
+ * null / undefined 只剩一种含义——这一行没读到（后端 limitsOfAllUsers 读失败），
+ * 显示成「未确认」，绝不能写成「不限」，否则管理员会以为这个人还能随便花。
+ */
+const LIM_UNKNOWN = '未确认';
+const usdLim = (n) => n === null || n === undefined || n === '' ? LIM_UNKNOWN
   : '$' + Number(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function renderBilling(b) {
@@ -417,29 +423,36 @@ function fillRandom(inputId, noteEl) {
   tip('已生成随机密码并填入输入框。确认后再点「保存」才会生效。', 'info');
 }
 
-/** 这人有没有真的超限：以服务端 over_limit 为准，没给就按「已用 >= 限额」自己算（跟后端同一口径） */
+/**
+ * 这人有没有真的超限：以服务端 over_limit 为准，没给就按「已用 >= 限额」自己算（跟后端同一口径）。
+ * 限额读不到（null）时按「超限」处理——不确定就等于不能用，标红让人去查。
+ */
 function isOver(u) {
   if (typeof u.over_limit === 'boolean') return u.over_limit;
   const lim = u.credit_limit_usd;
-  return lim !== null && lim !== undefined && Number(u.spent_usd) >= Number(lim);
+  if (lim === null || lim === undefined) return true;
+  return Number(u.spent_usd) >= Number(lim);
 }
 
 /**
  * 表格里的「已用 / 限额」：一个小进度条 + 数字。
  *
  * 为什么不用纯文字：现在一屏要扫好几个人的额度，纯文字「$4.90 / $5.00」得逐个读数字，
- * 有条形以后「谁快满了」一眼就能看出来。超限变红，不限显示「不限」不画条。
+ * 有条形以后「谁快满了」一眼就能看出来。超限变红。
+ * 限额读不到（null）时显示「未确认」并标红——那种情况等于「不能用」，不是「不限」。
  */
 function limCell(u) {
   const lim = u.credit_limit_usd;
-  const unlimited = lim === null || lim === undefined;
+  const unknown = lim === null || lim === undefined;
   const spent = Number(u.spent_usd) || 0;
   const over = isOver(u);
 
-  if (unlimited) {
+  if (unknown) {
     return '<div class="uq"><div class="uqn"><span class="uqsp">' + usd(spent) + '</span>' +
-      '<span class="uqinf">不限</span></div></div>';
+      '<span class="uqinf">' + LIM_UNKNOWN + '</span>' +
+      '<span class="uqtip">已超限</span></div></div>';
   }
+  // 限额 0：进度条画满、标红，一眼能看出「这个人是停用状态」
   const pct = lim > 0 ? Math.min((spent / lim) * 100, 100) : 100;
   return '<div class="uq">' +
     '<div class="uqn"><span class="uqsp">' + usd(spent) + '</span>' +
@@ -562,6 +575,19 @@ async function createUser() {
   const name = $('nu-name').value.trim();
   const pw = $('nu-pw').value;
   const role = $('nu-role').value === 'admin' ? 'admin' : 'user';
+  // 额度是建号的一部分：留空 = 0 = 一律拦（没有「不限」了）。
+  // 建号时就校验，别等建完了才发现填错，还得再点一次限额。
+  const limitRaw = String(($('nu-limit') && $('nu-limit').value) || '').trim();
+  let limit_usd = 0;
+  if (limitRaw !== '') {
+    const v = Number(limitRaw);
+    if (!Number.isFinite(v) || v < 0) {
+      tip('额度要填一个大于等于 0 的数字，或者留空（= $0，不给用）', 'err');
+      $('nu-limit').focus();
+      return;
+    }
+    limit_usd = Math.round(v * 100) / 100;
+  }
   if (!/^[A-Za-z0-9_-]{3,32}$/.test(name)) {
     tip('用户名 3-32 位，只能用字母、数字、下划线和连字符', 'err');
     $('nu-name').focus();
@@ -579,7 +605,7 @@ async function createUser() {
     const res = await fetch('/api/admin/users', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username: name, password: pw, role }),
+      body: JSON.stringify({ username: name, password: pw, role, limit_usd }),
     });
     if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
     if (!res.ok) {
@@ -587,12 +613,17 @@ async function createUser() {
       tip('创建失败：' + (e.error || res.status), 'err');
       return;
     }
+    const saved = await res.json().catch(() => ({}));
     await loadUsers();
     // 建完立刻提示「把账号密码发出去」——密码只在这一刻还看得见，清空之后就再也拿不回来了
-    tip('账号「' + name + '」已创建（角色：' + (role === 'admin' ? '管理员' : '普通用户') + '）。' +
-        '请把账号和密码发给对方自己留存——密码不可找回，关掉这一页就看不到了。', 'ok');
+    tip('账号「' + name + '」已创建（角色：' + (role === 'admin' ? '管理员' : '普通用户') +
+        '，额度：' + usdLim(limit_usd) + '）。' +
+        '请把账号和密码发给对方自己留存——密码不可找回，关掉这一页就看不到了。' +
+        (limit_usd === 0 ? ' 注意：额度是 $0，他现在调不动，要等下分配额度。' : '') +
+        (saved.allocation_warning ? ' ' + saved.allocation_warning : ''), 'ok');
     // 密码留在输入框里不清空，方便管理员复制；只有用户名清掉防手滑重复提交
     $('nu-name').value = '';
+    if ($('nu-limit')) $('nu-limit').value = '';
   } catch (e) {
     tip('网络错误，稍后再试', 'err');
   } finally {
@@ -703,7 +734,7 @@ async function savePw() {
 /*
  * 给某个账号设「累计花费上限」（美元）。跟重置密码弹窗同一套路：
  *   - 已用金额只读展示，是统计出来的，不是可填字段；
- *   - 只有限额能改：填正数 = 设成上限，留空 = 取消限额；
+ *   - 只有限额能改：填正数 = 设成额度，**留空 = 0 = 不给用**（2026-12-01 起没有「不限」了）；
  *   - 走的接口是 PATCH /api/admin/users/<id>，body 里只有 { limit_usd }。
  * 点遮罩 / Esc 关闭跟 pw-modal 共用底下那组原生监听。
  */
@@ -717,7 +748,8 @@ function openLimitModal(u) {
   $('limit-who').textContent = u.username;
   $('limit-spent').textContent = usd(u.spent_usd) + (isOver(u) ? '（已超限）' : '');
   $('limit-cur').textContent = usdLim(lim);
-  // 预填当前限额，方便在它基础上微调；不限就留空
+  // 预填当前限额，方便在它基础上微调；读不到（null）就留空，
+  // 留空保存 = 设成 0（不给用），这是刻意的默认——不确定时先停住，别放钱出去。
   $('limit-input').value = (lim === null || lim === undefined) ? '' : String(lim);
   $('limit-err').textContent = '';
   $('limit-modal').style.display = 'flex';
@@ -732,26 +764,29 @@ function closeLimitModal() {
 }
 
 /**
- * 保存限额。输入框留空（或只填空格）= 取消限额，
- * 因为「把限额清掉」影响不小，走 confirm 二次确认。
+ * 保存限额。**输入框留空（或只填空格）= 0，也就是不给用**。
+ * 这跟以前正好相反（以前留空 = 取消限额 = 不限），所以留空时要 confirm 一次，
+ * 免得管理员想「清空输入框」结果把人停了 —— 虽然现在停了是安全的那一边，
+ * 但让人莫名其妙调不动也是事故。
  */
 async function saveLimit() {
   if (!limTarget) return;
   const raw = String($('limit-input').value || '').trim();
   const who = limTarget.username;
-  let limit_usd = null;
+  let limit_usd = 0;
   if (raw !== '') {
     const v = Number(raw);
     // 跟后端 parseLimit 同一口径：非有限数、负数都不收；0 是合法的（等于一开始就停）
     if (!Number.isFinite(v) || v < 0) {
-      $('limit-err').textContent = '限额要填一个大于等于 0 的数字，或者留空表示不限';
+      $('limit-err').textContent = '限额要填一个大于等于 0 的数字；留空表示 0（不给用）';
       $('limit-input').focus();
       return;
     }
     limit_usd = Math.round(v * 100) / 100;
   }
-  if (limit_usd === null &&
-      !confirm('取消「' + who + '」的限额？\n\n取消后他不再受累计花费限制，花多少都不会被暂停。')) {
+  if (limit_usd === 0 &&
+      !confirm('把「' + who + '」的额度设为 $0？\n\n设为 $0 后他的所有调用都会被拒绝（402），' +
+               '要恢复只能再给一个大于 0 的数。')) {
     return;
   }
 
@@ -783,8 +818,8 @@ async function saveLimit() {
       // 后端没拿到余额，放行了但提醒一句：这个限额没做总额校核，管理员自己心里有数
       tip('已把「' + who + '」的限额设为 ' + usdLim(limit_usd) + '。' + saved.allocation_warning, 'err');
     } else {
-      tip(limit_usd === null
-        ? '已取消「' + who + '」的限额，现在不限花费。'
+      tip(limit_usd === 0
+        ? '已把「' + who + '」的额度设为 $0，他现在调不动了（所有调用 402）。'
         : '已把「' + who + '」的限额设为 ' + usdLim(limit_usd) + '（统计名下所有密钥的累计总花费，超了暂停服务）。',
         'ok');
     }
