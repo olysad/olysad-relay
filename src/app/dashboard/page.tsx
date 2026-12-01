@@ -10,7 +10,7 @@
  * 脚本会把 window.__relayKeyFilterBound 置 true，告诉 KeyFilter「事件有人接」。
  *
  * 顶部账单区（2026-12 加回来，但两种角色看到的东西不一样）：
- *  - 管理员：AIHubMix **全站账单**（已用 / 充值额 / 估算余额 + 充值流水 + 记一笔 / 直接调成 / 撤回），
+ *  - 管理员：**上游全站账单**（已用 / 充值额 / 估算余额 + 充值流水 + 记一笔 / 直接调成 / 撤回），
  *    结构和逻辑从 /admin 复制过来（不 import），因为它调的是 /api/billing，而那个接口只对管理员开放；
  *  - 普通用户：**自己的额度**（限额 / 已用 / 余额 + 进度条），数据来自 /api/me/quota。
  * 两套结构在服务端就分开渲染：普通用户的页面里根本不会出现充值流水和调整按钮的 DOM，
@@ -107,7 +107,7 @@ function DataView({ isAdmin }: { isAdmin: boolean }) {
 }
 
 /**
- * 管理员：AIHubMix 全站账单。
+ * 管理员：上游全站账单。
  *
  * HTML 结构和 /admin 里那一块保持一致（同一个接口 /api/billing，同样的写法），
  * 但 id 全部加 bill- 前缀：dashboard 页面上还有别的 id，不能重名。
@@ -117,7 +117,7 @@ function AdminBill() {
   return (
     <section className="bill">
       <div className="billhead">
-        <h2>AIHubMix 账单（全站）</h2>
+        <h2>上游账单（全站）</h2>
         <button id="bill-refresh" className="ghost" type="button">刷新</button>
       </div>
       <div className="cards">

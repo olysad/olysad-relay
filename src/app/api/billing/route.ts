@@ -18,7 +18,7 @@ import { upstreamKeyConfigured } from "@/lib/settings";
 export const dynamic = "force-dynamic";
 
 /**
- * 账单（AIHubMix 上游已用 / 充值额 / 估算余额 / 充值流水）。
+ * 账单（上游已用 / 充值额 / 估算余额 / 充值流水）。
  *
  * **整组接口都只对管理员开放**（2026-12 改）。
  * 以前普通用户在 /dashboard 能看三张卡片，现在账单整个搬进了 /admin：

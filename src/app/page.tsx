@@ -23,7 +23,7 @@ export default async function Home() {
   return (
     <main style={pageStyle}>
       <h1 style={{ fontSize: 24, marginBottom: 8 }}>olysad-relay</h1>
-      <p style={{ color: "#666", marginTop: 0 }}>AIHubMix 反向代理 · 带用量统计</p>
+      <p style={{ color: "#666", marginTop: 0 }}>AI 模型反向代理 · 带用量统计</p>
 
       {/*
         原来的「当前 token：xxxx••••xx」删掉了。
@@ -66,7 +66,7 @@ export default async function Home() {
       </pre>
       <p style={{ color: "#57606a", fontSize: 13, marginTop: 10, marginBottom: 0 }}>
         只用 <code>X-Relay-Key</code> 带自己的密钥。<b>不要带 Authorization</b>——
-        上游 AIHubMix 的密钥由本站服务端统一配置，调用方带来的 Authorization 一律丢弃。
+        上游的密钥由本站服务端统一配置，调用方带来的 Authorization 一律丢弃。
       </p>
 
       <h2 style={{ fontSize: 17, marginTop: 32 }}>自检</h2>

@@ -5,7 +5,7 @@ import { SUPABASE_SERVICE_KEY, statsEnabled } from "./config";
 /**
  * 站点设置：存在 relay_settings（key/value 两列）。
  *
- * 上游 AIHubMix 密钥是「全站共用的一把」，改了要立刻对所有人生效，
+ * 上游密钥是「全站共用的一把」，改了要立刻对所有人生效，
  * 所以它不该放环境变量（改一次要重新部署），而是放库里由管理员在后台改。
  *
  * 敏感值（密钥）用 AES-256-GCM 加密后再进库：
@@ -15,7 +15,7 @@ import { SUPABASE_SERVICE_KEY, statsEnabled } from "./config";
 
 /** 会用到 settings 的键名集中在这，避免各处拼字符串拼错 */
 export const SETTING_KEYS = {
-  /** 上游 AIHubMix 密钥（加密存储） */
+  /** 上游密钥（加密存储） */
   upstreamKey: "aihubmix_api_key",
 } as const;
 /*
@@ -173,7 +173,7 @@ async function seedFromEnvOnce(): Promise<string | null> {
 }
 
 /**
- * 上游 AIHubMix 密钥。只读数据库；读失败 / 没配返回 null，不抛。
+ * 上游密钥。只读数据库；读失败 / 没配返回 null，不抛。
  * 调用方拿到 null 就当「账单功能没配」，不要重试、不要崩。
  */
 export async function getUpstreamKey(): Promise<string | null> {

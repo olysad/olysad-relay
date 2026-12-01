@@ -37,7 +37,7 @@ interface Authz {
  *   1. `X-Relay-Key` 头 —— 推荐写法（大小写不限，见 keys.ts 的 readRelayKey）
  *   2. URL 首段 `sk-oly-xxx/v1/...` —— 老 curl 用法，转发时把这段扣掉
  *
- * 明确**不看** `Authorization`：那个头是上游 AIHubMix 密钥的位置，
+ * 明确**不看** `Authorization`：那个头是上游密钥的位置，
  * 由服务端自己配（见 resolveUpstreamAuth），调用方不用带、带了也不转发。
  * 早先版本还会从 Authorization 里猜 relay 令牌，两个语义挤在一个头里，
  * 写错地方就报「no key provided」，很难查——已经去掉了。

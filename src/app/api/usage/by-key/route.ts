@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
  *
  * 几条刻意为之的取舍：
  *   - **只认 x-relay-token 头**，不认 Authorization：那个头在转发路由里留给
- *     上游 AIHubMix 密钥了，两套语义混在一个头里迟早出事。
+ *     上游密钥了，两套语义混在一个头里迟早出事。
  *   - 不存在 / 已停用都回同样的 401，不给探测者区分「有没有这把」「是不是被禁了」。
  *   - 只返回这一把 key 的聚合数据：余额、充值流水、同账号其它 key、账号信息
  *     一概不出现（见 usage.ts 的 loadUsageByKey 注释）。

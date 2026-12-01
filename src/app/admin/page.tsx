@@ -10,7 +10,7 @@
  *    这里对「清除」单独做了二次确认，避免误触）。
  *  - 保存成功后直接用 POST 返回的 settings 刷新页面状态，不额外重查。
  *
- * AIHubMix 账单（第一块，2026-12 从 /dashboard 搬过来）：
+ * 上游账单（第一块，2026-12 从 /dashboard 搬过来）：
  *  - 已用 / 充值额 / 估算余额三张卡 + 「记一笔 / 直接调成」+ 充值流水。
  *  - 这块只对管理员存在：普通用户的 /dashboard 已经不再请求账单。
  *  - 打开或点「刷新」会真的去问一次上游，顺带把「待定」金额按差值结掉
@@ -90,7 +90,7 @@ function AdminView({ username }: { username: string }) {
 
         <section className="bill">
           <div className="billhead">
-            <h2>AIHubMix 账单</h2>
+            <h2>上游账单</h2>
             <button id="bill-refresh" className="ghost" type="button">刷新</button>
           </div>
           <div className="cards">
@@ -130,7 +130,7 @@ function AdminView({ username }: { username: string }) {
               type="password"
               autoComplete="new-password"
               spellCheck={false}
-              placeholder="粘贴新的 AIHubMix 密钥（sk-…）"
+              placeholder="粘贴新的上游密钥（sk-…）"
               style={{ width: 320 }}
             />
             <button id="save-key" className="primary" type="button">保存</button>
@@ -266,7 +266,7 @@ function AdminView({ username }: { username: string }) {
             </h3>
             <p className="hint" style={{ margin: "0 0 10px" }}>
               统计的是这个人<b>名下所有密钥</b>的累计总花费（美元）。累计花费一旦超过限额，
-              就会<b>暂停对他名下密钥的服务</b>（返回限流错误），已经花掉的钱照常记账。
+              就会<b>暂停对他名下密钥的服务</b>（接口返回 402「额度已用完」），已经花掉的钱照常记账。
               为了不把正在跑的一笔请求拦腰截断，<b>允许最后一笔请求超额</b>——
               所以实际花费会比限额多出最多一笔的量。把限额调高或取消即可立即恢复。
               填<b>留空</b>保存 = 取消限额，变成不限。

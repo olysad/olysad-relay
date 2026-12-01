@@ -7,7 +7,7 @@ import SiteShell from "./_components/SiteShell";
  */
 export const metadata: Metadata = {
   title: "olysad-relay",
-  description: "AIHubMix 反向代理，带用量统计与管理控制台",
+  description: "AI 模型反向代理，带用量统计与管理控制台",
 };
 
 export const viewport: Viewport = {

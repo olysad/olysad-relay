@@ -26,8 +26,8 @@ export const SUPABASE_SERVICE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? ""
 /* ---- 账单相关 ---- */
 
 /**
- * 上游 billing 接口的地址。默认跟 RELAY_TARGET 一致（都是 AIHubMix），
- * 但可以单独指定：转发目标换成别的服务（测试、备用上游）时，账单仍然要查 AIHubMix。
+ * 上游 billing 接口的地址。默认跟 RELAY_TARGET 一致（同一个上游），
+ * 但可以单独指定：转发目标换成别的服务（测试、备用上游）时，账单仍然要查原来那家。
  */
 export const BILLING_TARGET = (process.env.BILLING_TARGET ?? "").trim();
 

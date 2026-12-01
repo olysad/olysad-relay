@@ -4,7 +4,7 @@ import { statsEnabled } from "./config";
 /**
  * 每次调用的金额统计，第一优先：按 token 单价直接算。
  *
- * 为什么不全用上游快照差值：AIHubMix 的 billing 接口只给「整站累计用量」，
+ * 为什么不全用上游快照差值：上游的 billing 接口只给「整站累计用量」，
  * 几分钟内连着调好几次时，差值没法分清是给哪一次的，会算串。
  * 有单价就直接用这条调用自己的 prompt/completion token 乘单价，并发也不会错。
  *

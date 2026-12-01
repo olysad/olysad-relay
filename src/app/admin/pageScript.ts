@@ -274,7 +274,7 @@ async function clearField(field, label) {
 }
 
 
-/* ================= AIHubMix 账单 ================= */
+/* ================= 上游账单 ================= */
 /*
  * 2026-12 从 /dashboard 整体搬过来。接口 /api/billing 现在也只剩管理员能调，
  * 所以这里不用再判角色，页面能渲染出这块就说明是管理员。
@@ -799,7 +799,7 @@ async function saveLimit() {
 document.addEventListener('DOMContentLoaded', () => {
   loadSettings();
 
-  /* ---- AIHubMix 账单 ---- */
+  /* ---- 上游账单 ---- */
   loadBilling(false);
   $('bill-refresh').addEventListener('click', refreshBilling);
   $('chg-add').addEventListener('click', () => {

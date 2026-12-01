@@ -3,7 +3,7 @@ import { getUpstreamKey } from "./settings";
 import { getCustomHeaders, type CustomHeader } from "./headers";
 
 /**
- * 查 AIHubMix 上游的累计已用金额。
+ * 查上游的累计已用金额。
  *
  * 单独拎出来是因为两个相干的场合都要用它，但触发时机不同：
  *   - 管理员账单（/api/billing → 先 settleOnce 结算，再 summarize）：显示「已用 / 余额」
