@@ -87,7 +87,7 @@ AIHubMix 这层是 OpenAI 兼容接口。如果把 Anthropic 原生写法（`{"t
 IMG_B64=$(base64 -w0 photo.png)
 
 curl https://你的域名/v1/chat/completions \
-  -H "x-relay-token: <RELAY_TOKEN>" \
+  -H "x-relay-token: sk-oly-你创建的密钥" \
   -H "Authorization: Bearer sk-你的AIHubMix密钥" \
   -H "Content-Type: application/json" \
   -d '{
@@ -116,6 +116,18 @@ curl https://你的域名/v1/chat/completions \
 
 ## 部署
 
+**从头到尾一共五步，照着顺序做**：
+
+| 步骤 | 干什么 | 大约耗时 |
+| --- | --- | --- |
+| 1. 建 Supabase 项目 | 执行建表 SQL，拿 URL 和 service_role 密钥 | 10 分钟 |
+| 2. 开第一个管理员 | 算密码哈希，SQL 插入一个 admin 账号 | 5 分钟 |
+| 3. 导入 Vercel | 连仓库、填环境变量、部署 | 10 分钟 |
+| 4. 绑域名 | 国内必须绑，`vercel.app` 会被 DNS 污染 | 看 DNS 生效 |
+| 5. 验证 | ping、登录、生成密钥、调一次转发 | 5 分钟 |
+
+> 已经有库、只是升级的，先看下面「已经建过表的老项目」那张迁移表，别漏跑 `20261202`。
+
 ### 1. 建 Supabase 项目
 
 1. 去 [supabase.com](https://supabase.com) 注册，新建一个免费项目
@@ -126,51 +138,31 @@ curl https://你的域名/v1/chat/completions \
 
 > **注意**：`service_role` 密钥权限很大，只能在 Vercel 的服务端环境变量里存，**绝对不能**写进 `NEXT_PUBLIC_` 开头的变量或前端代码。
 
-#### 已有项目升级到「调用金额」版本
+#### 已经有库的老项目：按文件名顺序执行增量迁移
 
-新装的直接执行 `schema.sql` 就行，里面已经是全量结构。
-**已经建过表的项目**要额外执行一次增量迁移：
+新装的**跳过这一节**，`schema.sql` 已经是全量结构（含账号、密钥、设置三张表）。
 
-```sql
--- supabase/migrations/20261201_usage_cost.sql
-```
+**建过表的老项目**要先把 `supabase/migrations/` 里的迁移按文件名顺序各跑一次
+（都是可重复执行的，重复跑不会出错）：
 
-它会：给 `relay_usage` 加 `cost_usd / cost_kind / settled_at` 三列、
-新建 `relay_pricing`（单价表）和 `relay_usage_snapshot`（上游用量快照）、
-并把迁移前的历史记录标成已结清（不参与后续金额分摊）。
+| 迁移文件 | 内容 | 谁需要跑 |
+| --- | --- | --- |
+| `20261201_usage_cost.sql` | `relay_usage` 加 `cost_usd / cost_kind / settled_at`；新建 `relay_pricing`、`relay_usage_snapshot` | 2026-12-01 之前建过库的 |
+| `20261202_accounts_keys.sql` | 新建 `relay_users`、`relay_keys`、`relay_settings`；`relay_usage` 加 `key_id` 列 + 索引 | **所有人**（账号体系的地基，不跑就登录不了） |
 
-> ⚠️ **快照初值必须等于上游当前累计花费**，否则第一次结算会把历史花费全算给第一条新调用。
+> ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
+> 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。
+> 跑完记得 `notify pgrst, 'reload schema';`（Supabase 的 PostgREST 缓存要刷一下，
+> 不然新列可能报 `column does not exist`）。
+
+> ⚠️ **快照初值必须等于上游当前累计花费**（`20261201` 那次），否则第一次结算会把历史花费全算给第一条新调用。
 > 迁移脚本里的 `insert ... values (1, 0, 0)` 只是占位，执行完要更新成真实值：
 > ```sql
 > update relay_usage_snapshot set used_usd = <上游当前已用金额>, seq = seq + 1 where id = 1;
 > ```
 > 上游当前已用金额可以打开控制台账单看，或者 `curl` 一次 `/api/billing`。
 
-### 2. 导入 Vercel
-
-1. Vercel → **Add New → Project** → 选 `olysad/olysad-relay` 仓库
-2. Framework 会自动识别成 Next.js，**不用改构建配置**
-3. 在 **Environment Variables** 里加下面这些（Production / Preview 都勾上）
-
-| 变量 | 必填 | 说明 |
-| --- | --- | --- |
-| `SUPABASE_URL` | 必填 | Supabase 项目地址（账号、密钥、用量都靠它） |
-| `SUPABASE_SERVICE_ROLE_KEY` | 必填 | Supabase service_role 密钥 |
-| `SESSION_SECRET` | 强烈建议 | 登录会话的签名密钥。不配会退回用 service_role 派生，多实例部署**必须**配 |
-| `SETTINGS_SECRET` | 可选 | 加密数据库里上游密钥的密钥。不配从 `SESSION_SECRET` 派生 |
-| `RELAY_TARGET` | 可选 | 上游地址，默认 `https://api.aihubmix.com` |
-| `BILLING_TARGET` | 可选 | 查账单 / 上游用量的地址，默认跟 `RELAY_TARGET` 一样 |
-| `AIHUBMIX_API_KEY` | **仅首次迁移用** | 库里还没有上游密钥时，启动后第一次读设置会把这里的值加密写进数据库，之后**只读数据库**，这个变量可以删 |
-| `AIHUBMIX_CHARGE_INITIAL` | 可选 | 还没记过账时的初始充值额（美元），默认 `20`。后台可改 |
-| `AIHUBMIX_BILLING_HEADER` | 可选 | 上游 billing 要额外头时写 `头名: 值`。后台可改 |
-| `RELAY_TOKEN` | 可选 / 老机制 | 全局令牌，一般留空。**留空不会因此放行任何人** |
-
-4. 点 **Deploy**
-
-> **上游密钥、单价、充值额都存数据库**（`relay_settings`），登录管理员后在 `/admin` 改，
-> 改完立刻生效，不用重新部署。环境变量 `AIHUBMIX_API_KEY` 只是「第一次把老密钥搬进库」的跳板。
-
-#### 1.5 开第一个管理员
+### 2. 开第一个管理员
 
 **没有自助注册**（`POST /api/auth/register` 恒返回 403），账号一律由管理员在 `/admin` 创建。
 但「第一个管理员」没法自己开通自己，所以要在 SQL 里手工建一次：
@@ -196,7 +188,31 @@ values ('你的用户名', '把上一步整串粘这里', 'admin');
 > 密码不可逆是有意的设计：数据库万一泄露，别人的密码不会跟着泄露。
 > 代价是「查看原密码」做不到，只能重置。
 
-### 3. 绑域名（**这步不能省**）
+### 3. 导入 Vercel
+
+1. Vercel → **Add New → Project** → 选 `olysad/olysad-relay` 仓库
+2. Framework 会自动识别成 Next.js，**不用改构建配置**
+3. 在 **Environment Variables** 里加下面这些（Production / Preview 都勾上）
+
+| 变量 | 必填 | 说明 |
+| --- | --- | --- |
+| `SUPABASE_URL` | 必填 | Supabase 项目地址（账号、密钥、用量都靠它） |
+| `SUPABASE_SERVICE_ROLE_KEY` | 必填 | Supabase service_role 密钥 |
+| `SESSION_SECRET` | 强烈建议 | 登录会话的签名密钥。不配会退回用 service_role 派生，多实例部署**必须**配 |
+| `SETTINGS_SECRET` | 可选 | 加密数据库里上游密钥的密钥。不配从 `SESSION_SECRET` 派生 |
+| `RELAY_TARGET` | 可选 | 上游地址，默认 `https://api.aihubmix.com` |
+| `BILLING_TARGET` | 可选 | 查账单 / 上游用量的地址，默认跟 `RELAY_TARGET` 一样 |
+| `AIHUBMIX_API_KEY` | **仅首次迁移用** | 库里还没有上游密钥时，启动后第一次读设置会把这里的值加密写进数据库，之后**只读数据库**，这个变量可以删 |
+| `AIHUBMIX_CHARGE_INITIAL` | 可选 | 还没记过账时的初始充值额（美元），默认 `20`。后台可改 |
+| `AIHUBMIX_BILLING_HEADER` | 可选 | 上游 billing 要额外头时写 `头名: 值`。后台可改 |
+| `RELAY_TOKEN` | 可选 / 老机制 | 全局令牌，一般留空。**留空不会因此放行任何人** |
+
+4. 点 **Deploy**
+
+> **上游密钥、单价、充值额都存数据库**（`relay_settings`），登录管理员后在 `/admin` 改，
+> 改完立刻生效，不用重新部署。环境变量 `AIHUBMIX_API_KEY` 只是「第一次把老密钥搬进库」的跳板。
+
+### 4. 绑域名（**这步不能省**）
 
 `xxx.vercel.app` 在国内访问不稳定。要国内稳定访问，必须绑自己的域名：
 
@@ -230,15 +246,29 @@ Vercel 上同一个项目的根域名和 `www` 只有一个是真的在服务，
   **不要**自己在 DNS 面板里手改 CNAME / A 记录 —— 那样 Vercel 侧的跳转规则没跟着变，只会更乱。
   改完 DNS 和 Vercel 的域名设置要对得上，两边一起改才算数。
 
-### 4. 验证
+### 5. 验证
 
 ```bash
-# 应该返回 ok:true，且 stats:enabled
+# 1) 健康检查：应该返回 ok:true，且 stats:enabled（disabled = Supabase 没配好）
 curl https://你的域名/api/ping
 
-# 控制台能打开（要登录，输的就是 RELAY_TOKEN）
-open https://你的域名/dashboard
+# 2) 注册必须已经关掉：应该返回 403
+curl -X POST https://你的域名/api/auth/register \
+  -H "content-type: application/json" -d '{"username":"x","password":"12345678"}'
+
+# 3) 没密钥的转发必须 401
+curl -o /dev/null -w '%{http_code}\n' -X POST https://你的域名/v1/chat/completions \
+  -H "content-type: application/json" -d '{}'
 ```
+
+然后用手工建的那个管理员账号登录 `https://你的域名/login`，逐项确认：
+
+- [ ] 能看到侧边栏：用量信息 / 控制台 / 管理面板
+- [ ] **控制台**里能新建密钥，明文只弹一次
+- [ ] 拿新密钥调一次转发，**用量信息**里能查到这次调用
+- [ ] 用量信息顶部切到那把密钥，数字跟着变
+- [ ] **管理面板 → 站点设置**里上游密钥显示「已配置」（打码）
+- [ ] 管理面板 → 用户管理里能新建账号，用新账号登录看不到管理面板
 
 > 首页（`/`）底部会显示「最后更新：构建时间」。部署完刷新首页，
 > 时间变了就说明新版本已经生效，不用靠猜。
@@ -508,6 +538,17 @@ AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单�
 
 **页面关了不等于功能关了**。关闭注册时先改了 `/register` 页面成提示页，
 但 `POST /api/auth/register` 一行没动，直接 `curl` 还是能自助注册。功能开关要落在接口上。
+
+**本地跑服务会连生产数据库（2026-12-01 真实踩过）**。`.env.local` 里的
+`SUPABASE_URL` 指向的就是线上那个 Supabase 库——本地起 `next start` 既是「测试」，
+也是在**直接操作生产数据**。那次本地服务把上游密钥用本地的 `SETTINGS_SECRET`
+加密写进了线上库，部署后线上用另一个 `SETTINGS_SECRET` 就解不开了，
+表现是管理面板显示上游密钥「未配置」、账单查不出来。
+**两个防护**：
+
+- 本地 `.env.local` 的 `SESSION_SECRET` / `SETTINGS_SECRET` 要与线上一字不差，
+  否则加解密对不上（或者干脆别在本地读写 `relay_settings`）；
+- 真要隔离就另建一个 Supabase 测试项目，别拿生产库练手。
 
 **Vercel Hobby 函数上限 5 分钟**（官方文档写明 300 秒）。正常 LLM 调用远到不了，但如果接了特别慢的模型要留意。
 
