@@ -72,49 +72,9 @@ export async function deleteCharge(id: number): Promise<void> {
 
 /* ---------------- 查上游已用金额 ---------------- */
 
-interface UsageResult {
-  used_usd: number | null;
-  error?: string;
-}
-
 /**
- * 上游 /dashboard/billing/usage 返回 {"total_usage": <美分>}。
- * 这个请求必须在服务端发：手机 / 部分网络直连不上 aihubmix。
+ * 账单面板查上游已用金额。
+ * 实现在 upstream.ts —— 调用金额统计（meter.ts）也要用同一个上游接口，
+ * 两边都只依赖 upstream.ts，互不 import，改坏一边不影响另一边。
  */
-export async function fetchUpstreamUsage(
-  base: string,
-  key: string,
-  extraHeader: string,
-): Promise<UsageResult> {
-  if (!key) return { used_usd: null, error: "AIHUBMIX_API_KEY 未配置" };
-
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${key}`,
-    "Content-Type": "application/json",
-  };
-  // 历史中转要求额外带一个头，格式 "Header-Name: value"
-  if (extraHeader) {
-    const i = extraHeader.indexOf(":");
-    if (i > 0) headers[extraHeader.slice(0, i).trim()] = extraHeader.slice(i + 1).trim();
-  }
-
-  try {
-    const res = await fetch(`${base.replace(/\/+$/, "")}/dashboard/billing/usage`, {
-      headers,
-      signal: AbortSignal.timeout(20000),
-      cache: "no-store",
-    });
-    if (!res.ok) {
-      const t = (await res.text()).slice(0, 200);
-      return { used_usd: null, error: `上游 HTTP ${res.status}：${t}` };
-    }
-    const j = (await res.json()) as { total_usage?: number };
-    if (typeof j.total_usage !== "number") {
-      return { used_usd: null, error: "上游返回里没有 total_usage" };
-    }
-    // total_usage 单位是美分
-    return { used_usd: Math.round((j.total_usage / 100) * 10000) / 10000 };
-  } catch (e) {
-    return { used_usd: null, error: `请求上游失败：${(e as Error).message}` };
-  }
-}
+export { fetchUpstreamUsage as fetchBillingUsage, type UpstreamUsage } from "./upstream";

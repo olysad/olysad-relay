@@ -20,6 +20,15 @@ export default async function Dashboard() {
 
 const dataScript = `
 const $ = (id) => document.getElementById(id);
+/** 单次调用金额：上游计价到 $0.000001，低于 1 分也照实显示 */
+const money = (n) => {
+  if (n === null || n === undefined) return '—';
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '—';
+  return '$' + v.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+};
+/** 待定：有 token 但金额还没结清（上游计费延迟，下一次查询会补上） */
+const costText = (r) => r.cost_pending ? '待定' : r.cost_usd === null || r.cost_usd === undefined ? '—' : money(r.cost_usd);
 const fmt = (n) => n >= 1e6 ? (n/1e6).toFixed(2)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'k' : String(n);
 
 async function load(days) {
@@ -40,14 +49,16 @@ async function load(days) {
   $('ptok').textContent = fmt(s.total_prompt_tokens);
   $('ctok').textContent = fmt(s.total_completion_tokens);
   $('dur').textContent = fmt(s.avg_duration_ms) + 'ms';
+  $('cost').textContent = money(s.total_cost_usd) + (s.cost_pending ? ' +' + s.cost_pending + ' 待定' : '');
   $('errs').textContent = fmt(s.error_calls);
 
   const esc = (v) => String(v ?? '-').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   $('recent').innerHTML = s.recent.length
-    ? '<table class="wide-only"><tr><th>时间</th><th>IP</th><th>模型</th><th>状态</th><th>tokens</th><th>耗时</th></tr>' +
+    ? '<table class="wide-only"><tr><th>时间</th><th>IP</th><th>模型</th><th>状态</th><th>tokens</th><th>耗时</th><th>金额</th></tr>' +
       s.recent.map(r => '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="mono">' +
         esc(r.client_ip || '-') + '</td><td>' + esc(r.model || '-') + '</td><td class="' + (r.status >= 400 ? 'bad' : 'ok') + '">' +
-        r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + r.duration_ms + 'ms</td></tr>').join('') +
+        r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + r.duration_ms + 'ms</td><td class="mono">' +
+        costText(r) + '</td></tr>').join('') +
       '</table>' +
       // 窄屏：一行只放时间/模型/状态，其余折叠，点 ⋯ 展开
       '<div class="recent-list">' + s.recent.map((r, i) => {
@@ -65,6 +76,7 @@ async function load(days) {
             '<div><span>IP</span><code>' + esc(r.client_ip || '-') + '</code></div>' +
             '<div><span>tokens</span><b>' + (r.total_tokens ?? '-') + '</b></div>' +
             '<div><span>耗时</span><b>' + r.duration_ms + 'ms</b></div>' +
+            '<div><span>金额</span><b class="cost">' + costText(r) + '</b></div>' +
           '</div></div>' +
         '</div>';
       }).join('') + '</div>'
@@ -190,7 +202,11 @@ function DataView() {
             <h1>用量面板</h1>
             <p className="sub" id="status">加载中…</p>
           </div>
-          <button id="logout" className="ghost">退出</button>
+          <div className="acts">
+            <a className="ghost" href="/dashboard/calls">调用记录</a>
+            <a className="ghost" href="/dashboard/pricing">模型单价</a>
+            <button id="logout" className="ghost">退出</button>
+          </div>
         </div>
 
         <div className="tabs">
@@ -226,6 +242,7 @@ function DataView() {
           <div className="card"><div className="lbl">输入 tokens</div><div className="val" id="ptok">-</div></div>
           <div className="card"><div className="lbl">输出 tokens</div><div className="val" id="ctok">-</div></div>
           <div className="card"><div className="lbl">平均耗时</div><div className="val" id="dur">-</div></div>
+          <div className="card"><div className="lbl">花费（估算）</div><div className="val" id="cost">-</div></div>
           <div className="card"><div className="lbl">失败次数</div><div className="val" id="errs">-</div></div>
         </div>
 

@@ -17,6 +17,15 @@ export default async function CallsPage() {
 
 const script = `
 const $ = (id) => document.getElementById(id);
+/** 单次调用金额：上游计价到 $0.000001，低于 1 分也照实显示 */
+const money = (n) => {
+  if (n === null || n === undefined) return '—';
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '—';
+  return '$' + v.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+};
+/** 待定：有 token 但金额还没结清（上游计费延迟，下一次查询会补上） */
+const costText = (r) => r.cost_pending ? '待定' : r.cost_usd === null || r.cost_usd === undefined ? '—' : money(r.cost_usd);
 const esc = (v) => String(v ?? '-').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const LIMIT = 30;
 let cur = 1;
@@ -39,11 +48,12 @@ function renderList(rows) {
     return;
   }
   $('list').innerHTML =
-    '<table class="wide-only"><tr><th>时间</th><th>路径</th><th>IP</th><th>模型</th><th>状态</th><th>tokens</th><th>耗时</th></tr>' +
+    '<table class="wide-only"><tr><th>时间</th><th>路径</th><th>IP</th><th>模型</th><th>状态</th><th>tokens</th><th>耗时</th><th>金额</th></tr>' +
     rows.map(r => '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="mono">' +
       esc(r.path) + '</td><td class="mono">' +
       esc(r.client_ip || '-') + '</td><td>' + esc(r.model || '-') + '</td><td class="' + (r.status >= 400 ? 'bad' : 'ok') + '">' +
-      r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + r.duration_ms + 'ms</td></tr>').join('') +
+      r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + r.duration_ms + 'ms</td><td class="mono">' +
+      costText(r) + '</td></tr>').join('') +
     '</table>' +
     // 窄屏：一行只放时间/模型/状态，其余折叠，点 ⋯ 展开
     '<div class="recent-list">' + rows.map(r => {
@@ -62,6 +72,7 @@ function renderList(rows) {
           '<div><span>IP</span><code>' + esc(r.client_ip || '-') + '</code></div>' +
           '<div><span>tokens</span><b>' + (r.total_tokens ?? '-') + '</b></div>' +
           '<div><span>耗时</span><b>' + r.duration_ms + 'ms</b></div>' +
+          '<div><span>金额</span><b class="cost">' + costText(r) + '</b></div>' +
         '</div></div>' +
       '</div>';
     }).join('') + '</div>';

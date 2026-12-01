@@ -1,0 +1,147 @@
+import { adminClient } from "./supabase";
+import { statsEnabled } from "./config";
+
+/**
+ * 每次调用的金额统计，第一优先：按 token 单价直接算。
+ *
+ * 为什么不全用上游快照差值：AIHubMix 的 billing 接口只给「整站累计用量」，
+ * 几分钟内连着调好几次时，差值没法分清是给哪一次的，会算串。
+ * 有单价就直接用这条调用自己的 prompt/completion token 乘单价，并发也不会错。
+ *
+ * 单价存 Supabase 的 relay_pricing，单位是「美元 / 百万 tokens」
+ * （字段名里的 mtok 就是 million tokens，1 mtok = 1,000,000 个 token）；
+ * 表里没有的模型才退回去用余额差值（见 meter.ts）。
+ */
+
+/**
+ * 把整张单价表按页拉全。
+ * Supabase 单次查询有行数上限（低档项目 500 行）。单价表已经 500+ 条，
+ * 不按页拉会悄悄少读一截——少读的模型退化成模糊匹配，金额就算错了。
+ * 单价接口（/api/pricing）和这里的缓存都用它，只维护一份分页逻辑。
+ */
+export async function fetchAllPrices(): Promise<
+  { model: string; prompt_per_mtok: unknown; completion_per_mtok: unknown; note: unknown; updated_at: unknown }[]
+> {
+  const PAGE = 500;
+  const rows: { model: string; prompt_per_mtok: unknown; completion_per_mtok: unknown; note: unknown; updated_at: unknown }[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await adminClient()
+      .from("relay_pricing")
+      .select("model,prompt_per_mtok,completion_per_mtok,note,updated_at")
+      .order("model", { ascending: true })
+      .range(from, from + PAGE - 1);
+    if (error) throw new Error(error.message);
+    rows.push(...((data ?? []) as typeof rows));
+    if (!data || data.length < PAGE) break;
+    if (rows.length > 20_000) break; // 防御：别因为异常一直转
+  }
+  return rows;
+}
+
+export interface Price {
+  prompt_per_mtok: number;
+  completion_per_mtok: number;
+}
+
+/** 一次取全表并缓存这个时长；调用频率不高，不值得每次查库 */
+const CACHE_MS = 5 * 60_000;
+let cache: { at: number; table: Map<string, Price> } | null = null;
+
+function priceFromRows(rows: { model: string; prompt_per_mtok: unknown; completion_per_mtok: unknown }[]) {
+  const m = new Map<string, Price>();
+  for (const r of rows) {
+    const p = Number(r.prompt_per_mtok);
+    const c = Number(r.completion_per_mtok);
+    if (r.model && Number.isFinite(p) && Number.isFinite(c)) {
+      m.set(r.model, { prompt_per_mtok: p, completion_per_mtok: c });
+    }
+  }
+  return m;
+}
+
+/** 读单价表（带 5 分钟缓存）；读不到就返回空表，不影响主流程 */
+export async function loadPrices(force = false): Promise<Map<string, Price>> {
+  if (!statsEnabled()) return new Map();
+  if (!force && cache && Date.now() - cache.at < CACHE_MS) return cache.table;
+  try {
+    const rows = await fetchAllPrices();
+    const table = priceFromRows(rows);
+    cache = { at: Date.now(), table };
+    return table;
+  } catch (e) {
+    console.error("[pricing] load failed:", (e as Error).message);
+    // 表还没建 / 读失败：用上一份缓存，没有就当没有单价
+    return cache?.table ?? new Map();
+  }
+}
+
+/**
+ * 在单价表里找模型对应的价格。
+ *
+ * 顺序（越来越宽松）：
+ *   1. 完全相同的名字；
+ *   2. 单价表里写的通配行，比如 "claude-*"；
+ *   3. 调用记录里的模型名比表里多一个后缀，比如表里 "gpt-4o"、实际调 "gpt-4o-2024-11-20"。
+ *
+ * 注意：**不允许反着匹配**（表里名字比模型名长）。以前允许 "name.startsWith(model)"，
+ * 结果 "gemini-4-hydrogen" 会撞上别的以同前缀开头的条目、
+ * "claude-fable-5-2" 会撞上 "claude-fable-5"，算出来的钱是错的。
+ * 宁可匹配不到（退回差值估算），也不能匹配错。
+ */
+function lookup(table: Map<string, Price>, model: string): Price | null {
+  const exact = table.get(model);
+  if (exact) return exact;
+
+  // 通配行：越长越具体，取最长的那条
+  let bestWild: { name: string; price: Price } | null = null;
+  for (const [name, price] of table) {
+    if (!name.includes("*")) continue;
+    const prefix = name.replace(/\*+$/, "");
+    if (model.startsWith(prefix) && (!bestWild || prefix.length > bestWild.name.length)) {
+      bestWild = { name: prefix, price };
+    }
+  }
+  if (bestWild) return bestWild.price;
+
+  // 模型名带后缀（日期 / 版本号）：表里的名字必须是模型名的前缀，并且后面紧跟分隔符，
+  // 避免 "gpt-4" 命中 "gpt-4o"
+  let bestSuffix: { name: string; price: Price } | null = null;
+  for (const [name, price] of table) {
+    if (name.includes("*")) continue;
+    if (!model.startsWith(name)) continue;
+    const rest = model.slice(name.length);
+    if (!rest || !/^[-.:_/]/.test(rest)) continue;
+    if (!bestSuffix || name.length > bestSuffix.name.length) bestSuffix = { name, price };
+  }
+  return bestSuffix?.price ?? null;
+}
+
+/** 有单价就用它算这条记录的金额；返回 null 表示这个模型没配单价 */
+export async function priceCost(
+  model: string | null,
+  promptTokens: number | null,
+  completionTokens: number | null,
+): Promise<{ usd: number; kind: "price" } | null> {
+  if (!model) return null;
+  const table = await loadPrices();
+  const price = lookup(table, model);
+  if (!price) return null;
+
+  const p = promptTokens ?? 0;
+  const c = completionTokens ?? 0;
+  // 一个 token 都没拿到就谈不上按单价算，交给快照差值
+  if (p === 0 && c === 0) return null;
+
+  const usd = (p * price.prompt_per_mtok + c * price.completion_per_mtok) / 1_000_000;
+  return { usd: round6(usd), kind: "price" };
+}
+
+/** 金额统一保留 6 位小数（上游计价精度到 $0.000001） */
+export function round6(n: number): number {
+  return Math.round(n * 1_000_000) / 1_000_000;
+}
+
+/** 面板「按模型」用的单价快照，仅供展示参考 */
+export function currentPriceTable(): Map<string, Price> {
+  return cache?.table ?? new Map();
+}

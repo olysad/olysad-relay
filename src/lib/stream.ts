@@ -18,7 +18,7 @@ export interface TeeResult {
 export function teeForUsage(res: Response): TeeResult {
   const ctype = res.headers.get("content-type") ?? "";
   if (!res.body || !ctype.includes("text/event-stream")) {
-    return { response: res, sniffDone: Promise.resolve({}) };
+    return { response: res, sniffDone: Promise.resolve({ seen: false }) };
   }
 
   const [toClient, toSniff] = res.body.tee();
@@ -36,13 +36,20 @@ export interface SSEUsage {
   completion_tokens?: number;
   total_tokens?: number;
   model?: string;
+  /**
+   * 流里到底出现过没出现 usage 分片。
+   * 不是所有上游都回 usage（比如 claude-sonnet-5-5），区分「没有」和「没拿到」用来
+   * 决定要不要给这次调用记金额。
+   */
+  seen: boolean;
 }
 
 async function sniffSSE(stream: ReadableStream<Uint8Array>): Promise<SSEUsage> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  const found: SSEUsage = {};
+  // 嗅探结果：拿不到 usage 就是空对象，不会 reject
+  const found: SSEUsage = { seen: false };
 
   try {
     for (;;) {
@@ -58,13 +65,28 @@ async function sniffSSE(stream: ReadableStream<Uint8Array>): Promise<SSEUsage> {
         if (!payload || payload === "[DONE]") continue;
         try {
           const obj = JSON.parse(payload);
-          if (obj?.usage) Object.assign(found, obj.usage);
+          if (obj?.usage) {
+            Object.assign(found, obj.usage);
+            found.seen = true;
+          }
           if (typeof obj?.model === "string" && !found.model) found.model = obj.model;
         } catch { /* 单个分片解析失败不影响整体 */ }
       }
     }
   } catch {
     /* 嗅探失败静默，不影响主流程；调用方照样会用空 usage 记一行 */
+  }
+
+  // 流末尾可能还剩一段没换行的 data:
+  const tail = buf.trim();
+  if (tail.startsWith("data:")) {
+    try {
+      const obj = JSON.parse(tail.slice(5).trim());
+      if (obj?.usage) {
+        Object.assign(found, obj.usage);
+        found.seen = true;
+      }
+    } catch { /* 不是合法 JSON，忽略 */ }
   }
 
   return found;

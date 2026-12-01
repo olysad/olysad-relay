@@ -1,6 +1,6 @@
 import { NextRequest, after } from "next/server";
 import { RELAY_TOKEN, relayTarget } from "@/lib/config";
-import { recordUsage } from "@/lib/usage";
+import { trackCall } from "@/lib/usage";
 import { teeForUsage } from "@/lib/stream";
 
 // Vercel Hobby 上限 5 分钟
@@ -81,8 +81,9 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
       signal: AbortSignal.timeout(290_000),
     } as RequestInit);
   } catch (e) {
+    // 转发失败也记一行（状态 502），但不算金额：这次调用没有产生消耗
     after(() =>
-      recordUsage({
+      trackCall({
         ...baseRow,
         model,
         status: 502,
@@ -112,7 +113,7 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     // 不被 Vercel 在响应结束时提前掐掉。
     after(async () => {
       const u = await sniffDone;
-      await recordUsage({
+      await trackCall({
         ...baseRow,
         model: u.model ?? model,
         status: res.status,
@@ -137,7 +138,7 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
   }
 
   after(() =>
-    recordUsage({
+    trackCall({
       ...baseRow,
       model,
       status: res.status,

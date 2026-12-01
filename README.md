@@ -117,6 +117,7 @@ curl https://你的域名/v1/chat/completions \
 | `AIHUBMIX_API_KEY` | 想用账单就必填 | 查上游已用金额用的 AIHubMix 密钥。**服务端专用，绝不外传前端** |
 | `AIHUBMIX_CHARGE_INITIAL` | 可选 | 还没有任何调整记录时的初始充值额（美元），默认 `20` |
 | `AIHUBMIX_BILLING_HEADER` | 可选 | 上游 billing 要额外头时写 `头名: 值` |
+| `BILLING_TARGET` | 可选 | 查账单 / 上游用量的地址，默认跟 `RELAY_TARGET` 一样。转发目标换成别的服务时，账单仍然可以查 AIHubMix |
 
 4. 点 **Deploy**
 
@@ -223,6 +224,49 @@ pnpm dev                     # http://localhost:3000
 | `POST` | `/api/dashboard-login` | 登录：`{"password":"..."}`，成功后种 Cookie |
 | `DELETE` | `/api/dashboard-login` | 退出，清 Cookie |
 
+## 每次调用的金额
+
+面板「最近调用」和记录页的每一行，在耗时下面多一行**金额**，就是这次调用大概花了多少钱。
+
+金额有两条来源，优先级从上到下：
+
+| 来源 | 条件 | 准确度 |
+| --- | --- | --- |
+| **单价** | 在面板「模型单价」里配过这个模型 | 精确：按这次自己的 token 数乘单价 |
+| **差值** | 没配单价 | 估算：按「上游累计花费 − 已登记金额」的余额分摊 |
+
+> **强烈建议配单价**。配了单价的记录当场就能算出来，并发调用也不会串；
+> 没配单价的只能靠上游总账倒推，同时有多条调用时会把钱算到别人头上。
+
+### 配单价
+
+面板 →「模型单价」→ 填模型名和输入/输出单价（单位：**美元 / 百万 tokens**，
+即 `$/1M`，1M = 1,000,000 个 token）。
+
+- 模型名可以写通配，比如 `claude-*`，匹配不到具体模型时兜底用。
+- 删掉某条单价，那个模型就退回按差值估算。
+- AIHubMix 的 `/v1/models` 接口**不返回价格**，所以得自己填。
+
+### 差值模式怎么算的
+
+AIHubMix 只给一个「整站从开号到现在的累计花费」，没有单次金额，而且**计费有延迟**
+（调用结束那一刻查，往往还查不到这一笔）。所以：
+
+1. 每次调用结束、每次打开账单面板，都查一次上游累计花费，存进 `relay_usage_snapshot`；
+2. 能分配给调用的额度 = 上游累计花费 − 所有已经登记到记录上的金额之和；
+3. 把这笔额度分给还没结清的记录。
+
+这样上游晚多久都会自动补上：金额还没定下来的记录在面板上显示**「待定」**，
+后续任何一次查询碰到它就会结掉，总账最终会收敛到上游的真实花费。
+
+**已知局限**（差值模式）：几条调用挤在一起时，上游延迟计费的钱会落到先结清的那条头上。
+这就是为什么建议配单价。
+
+### 上游用量回退
+
+如果上游计数被重置或人工调整（数字变小），记账基准会跟着拉回去对齐，
+已经登记过的金额保留不动，不会出现负数或把历史金额抹掉。
+
 ## 一些踩过的坑
 
 **Vercel Hobby 函数上限 5 分钟**（官方文档写明 300 秒）。正常 LLM 调用远到不了，但如果接了特别慢的模型要留意。
@@ -248,17 +292,19 @@ pnpm dev                     # http://localhost:3000
 ```
 src/
 ├── app/
-│   ├── [...path]/route.ts      # 核心：转发 + 记录
+│   ├── [...path]/route.ts      # 核心：转发 + 记录（只依赖 trackCall）
 │   ├── api/ping/route.ts       # 自检
 │   ├── api/stats/route.ts      # 面板聚合数据
 │   ├── api/calls/route.ts      # 记录页分页数据
 │   ├── api/billing/route.ts    # 账单查询与充值流水
+│   ├── api/pricing/route.ts    # 模型单价读写
 │   ├── api/dashboard-login/route.ts # 面板登录 / 退出
 │   ├── dashboard/page.tsx      # 面板页面
 │   ├── dashboard/calls/page.tsx # 记录页（分页 + 筛选）
+│   ├── dashboard/pricing/page.tsx # 模型单价管理
 │   ├── dashboard/Charts.tsx    # 每日 / 按模型图表
-│   ├── dashboard/LoginView.tsx # 登录视图（两页共用）
-│   ├── dashboard/styles.ts     # 两页共用的内联样式
+│   ├── dashboard/LoginView.tsx # 登录视图（共用）
+│   ├── dashboard/styles.ts     # 共用的内联样式
 │   ├── page.tsx                # 首页（调用示例）
 │   └── layout.tsx
 └── lib/
@@ -266,8 +312,26 @@ src/
     ├── billing.ts              # 账单查询与充值流水
     ├── config.ts               # 环境变量集中读取
     ├── dashAuth.ts             # 登录 Cookie 的签发与校验
+    ├── meter.ts                # 调用金额结算（单价优先，差值兜底）
+    ├── pricing.ts              # 模型单价表 + 按 token 算金额
     ├── stream.ts               # 流式响应 usage 嗅探（拿不到就返回空对象）
     ├── supabase.ts             # service_role 客户端
+    ├── upstream.ts             # 查上游累计用量（账单和金额结算共用）
     └── usage.ts                # 记录、聚合、分页查询
-supabase/schema.sql             # 建表语句
+supabase/schema.sql             # 建表语句（全量）
+supabase/migrations/            # 增量迁移，已有项目按文件名顺序执行
 ```
+
+### 模块之间怎么解耦
+
+几个功能互相不 import，避免「改坏一个牵连一片」：
+
+```
+转发路由 ──→ usage.ts ──(动态 import)──→ meter.ts ──→ pricing.ts / upstream.ts
+账单路由 ──→ billing.ts ─────────────────────────→ upstream.ts
+```
+
+- **转发路由只调 `trackCall()`**，不直接碰计量模块；计量内部出错只丢金额，不影响转发和记录。
+- **`usage.ts` 用动态 import + catch** 调 meter，meter 挂了也不影响写库。
+- **账单和计量各自依赖 `upstream.ts`**，不互相 import：账单功能坏了不影响金额统计，反之亦然。
+- **单价结算完全不碰上游**：上游账单接口连不上时，配了单价的模型照样精确结算。

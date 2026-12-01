@@ -3,7 +3,7 @@ import { dashboardAuthorized, unauthorized } from "@/lib/apiAuth";
 import {
   addCharge,
   deleteCharge,
-  fetchUpstreamUsage,
+  fetchBillingUsage,
   loadLedger,
   sumCharged,
   type ChargeRow,
@@ -13,6 +13,7 @@ import {
   AIHUBMIX_BILLING_HDR,
   CHARGE_INITIAL,
   billingEnabled,
+  billingTarget,
   relayTarget,
   statsEnabled,
 } from "@/lib/config";
@@ -52,8 +53,8 @@ export async function GET(req: NextRequest) {
 
   try {
     const ledger = await loadLedger();
-    const usage = await fetchUpstreamUsage(
-      relayTarget(),
+    const usage = await fetchBillingUsage(
+      billingTarget(),
       AIHUBMIX_API_KEY,
       AIHUBMIX_BILLING_HDR,
     );
@@ -103,7 +104,7 @@ export async function POST(req: NextRequest) {
     }
 
     const ledger = await loadLedger();
-    const usage = await fetchUpstreamUsage(relayTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
+    const usage = await fetchBillingUsage(billingTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
     return Response.json(summarize(ledger, usage.used_usd, usage.error));
   } catch (e) {
     return Response.json({ error: (e as Error).message }, { status: 500 });
@@ -123,7 +124,7 @@ export async function DELETE(req: NextRequest) {
   try {
     await deleteCharge(id);
     const ledger = await loadLedger();
-    const usage = await fetchUpstreamUsage(relayTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
+    const usage = await fetchBillingUsage(billingTarget(), AIHUBMIX_API_KEY, AIHUBMIX_BILLING_HDR);
     return Response.json(summarize(ledger, usage.used_usd, usage.error));
   } catch (e) {
     return Response.json({ error: (e as Error).message }, { status: 500 });

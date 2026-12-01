@@ -24,15 +24,47 @@ export interface UsageRow {
 /**
  * 记录一次调用。永远不要因为写库失败而影响转发本身——
  * 用户请求成功比统计成功重要得多。
+ *
+ * 返回新记录的 id（拿不到就是 null）。
  */
-export async function recordUsage(row: UsageRow): Promise<void> {
-  if (!statsEnabled()) return;
+export async function recordUsage(row: UsageRow): Promise<number | null> {
+  if (!statsEnabled()) return null;
   try {
-    const { error } = await adminClient().from("relay_usage").insert(row);
-    if (error) console.error("[usage] insert failed:", error.message);
+    const { data, error } = await adminClient()
+      .from("relay_usage")
+      .insert(row)
+      .select("id")
+      .maybeSingle();
+    if (error) {
+      console.error("[usage] insert failed:", error.message);
+      return null;
+    }
+    return data?.id != null ? Number(data.id) : null;
   } catch (e) {
     console.error("[usage] insert threw:", (e as Error).message);
+    return null;
   }
+}
+
+/**
+ * 转发路由用的唯一入口：记一条调用，然后（如果是对话请求）异步结算金额。
+ *
+ * 路由只调这一个函数，不直接碰 meter.ts。三层各管各的：
+ *   - recordUsage：写库，失败只丢统计
+ *   - settleUsageCost：结算金额，内部 try/catch，失败只丢金额
+ * 转发的正确性不依赖其中任何一个。
+ */
+export async function trackCall(row: UsageRow): Promise<void> {
+  const id = await recordUsage(row);
+  if (id == null) return;
+  // 只有对话请求参与金额分摊（辅助请求没有 token）
+  if (!row.path.startsWith(CHAT_PATH)) return;
+  if (row.prompt_tokens == null && row.completion_tokens == null) return;
+
+  const { settleAfterCall } = await import("./meter");
+  await settleAfterCall().catch((e) => {
+    console.error("[usage] 金额结算失败（不影响调用记录）:", (e as Error).message);
+  });
 }
 
 export interface StatsSummary {
@@ -41,6 +73,10 @@ export interface StatsSummary {
   total_completion_tokens: number;
   avg_duration_ms: number;
   error_calls: number;
+  /** 周期内已结清金额之和（美元）；有些调用还没结清，见 cost_pending */
+  total_cost_usd: number;
+  /** 周期内还没结清（金额待定）的调用数 */
+  cost_pending: number;
   by_model: { model: string; calls: number; total_tokens: number }[];
   by_day: { day: string; calls: number; total_tokens: number }[];
   /** 面板首屏只给最近几条，全量明细走 loadCallsPage 的分页接口 */
@@ -52,6 +88,9 @@ export interface StatsSummary {
     status: number;
     total_tokens: number | null;
     duration_ms: number;
+    cost_usd: number | null;
+    cost_kind: string | null;
+    cost_pending: boolean;
   }[];
 }
 
@@ -90,7 +129,7 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
   const since = new Date(Date.now() - (days + 1) * 86400_000).toISOString();
   const { data, error } = await adminClient()
     .from("relay_usage")
-    .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip")
+    .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip,cost_usd,cost_kind,settled_at")
     .eq("path", CHAT_PATH)
     .gte("created_at", since)
     .order("created_at", { ascending: false })
@@ -106,6 +145,7 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
   for (const d of recentDays(days)) byDay.set(d, { calls: 0, total_tokens: 0 });
 
   let prompt = 0, completion = 0, dur = 0, errors = 0;
+  let cost = 0, costPending = 0;
 
   for (const r of rows) {
     const model = r.model ?? "(未知)";
@@ -114,6 +154,9 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
     completion += r.completion_tokens ?? 0;
     dur += r.duration_ms ?? 0;
     if ((r.status ?? 200) >= 400) errors++;
+    // 金额：有数字就累加，没有且还没结清就算「待定」
+    if (r.cost_usd != null) cost += Number(r.cost_usd);
+    else if (!r.settled_at) costPending++;
     const m = byModel.get(model) ?? { calls: 0, total_tokens: 0 };
     m.calls++; m.total_tokens += tokens; byModel.set(model, m);
     const day = dayKey(r.created_at ?? "");
@@ -129,11 +172,25 @@ export async function loadStats(limitDays = 7): Promise<StatsSummary> {
     total_completion_tokens: completion,
     avg_duration_ms: rows.length ? Math.round(dur / rows.length) : 0,
     error_calls: errors,
+    total_cost_usd: Math.round(cost * 1_000_000) / 1_000_000,
+    cost_pending: costPending,
     by_model: [...byModel].map(([model, v]) => ({ model, ...v }))
       .sort((a, b) => b.calls - a.calls),
     by_day: [...byDay].map(([day, v]) => ({ day, ...v }))
       .sort((a, b) => a.day.localeCompare(b.day)),
-    recent: rows.slice(0, RECENT_LIMIT),
+    recent: rows.slice(0, RECENT_LIMIT).map((r) => ({
+      created_at: r.created_at,
+      path: r.path,
+      client_ip: r.client_ip,
+      model: r.model,
+      status: r.status,
+      total_tokens: r.total_tokens,
+      duration_ms: r.duration_ms,
+      cost_usd: r.cost_usd == null ? null : Number(r.cost_usd),
+      cost_kind: r.cost_kind ?? null,
+      // 没有金额又没结清：金额还在等上游计费，面板显示「待定」而不是 $0
+      cost_pending: r.cost_usd == null && !r.settled_at,
+    })),
   };
 }
 
@@ -150,6 +207,10 @@ export interface CallRow {
   total_tokens: number | null;
   duration_ms: number;
   client_ip: string | null;
+  cost_usd: number | null;
+  cost_kind: string | null;
+  /** 金额还在等上游计费（面板显示「待定」） */
+  cost_pending: boolean;
 }
 
 export interface CallsPage {
@@ -172,7 +233,7 @@ export interface CallsQuery {
 }
 
 const CALL_COLUMNS =
-  "id,created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip";
+  "id,created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip,cost_usd,cost_kind,settled_at";
 
 /**
  * 记录页：按时间倒序一页一页取调用明细，只返回当前页。
@@ -217,5 +278,29 @@ export async function loadCallsPage(opts: CallsQuery = {}): Promise<CallsPage> {
     .range((p - 1) * lim, p * lim - 1);
   if (error) throw new Error(error.message);
 
-  return { rows: (data ?? []) as CallRow[], total, page: p, pages, limit: lim };
+  return {
+    rows: (data ?? []).map((r) => {
+      const row = r as Record<string, unknown>;
+      const cost = row.cost_usd == null ? null : Number(row.cost_usd);
+      return {
+        id: Number(row.id),
+        created_at: String(row.created_at),
+        path: String(row.path),
+        model: (row.model as string | null) ?? null,
+        status: Number(row.status),
+        prompt_tokens: row.prompt_tokens == null ? null : Number(row.prompt_tokens),
+        completion_tokens: row.completion_tokens == null ? null : Number(row.completion_tokens),
+        total_tokens: row.total_tokens == null ? null : Number(row.total_tokens),
+        duration_ms: Number(row.duration_ms),
+        client_ip: (row.client_ip as string | null) ?? null,
+        cost_usd: cost,
+        cost_kind: (row.cost_kind as string | null) ?? null,
+        cost_pending: cost == null && !row.settled_at,
+      } satisfies CallRow;
+    }),
+    total,
+    page: p,
+    pages,
+    limit: lim,
+  };
 }

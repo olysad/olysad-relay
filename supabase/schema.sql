@@ -12,7 +12,11 @@ create table if not exists public.relay_usage (
   total_tokens      integer,
   duration_ms integer     not null default 0,
   streamed    boolean     not null default false,
-  client_ip   text
+  client_ip   text,
+  -- 每次调用的估算金额，见 migrations/20261201_usage_cost.sql
+  cost_usd    numeric(12,6),
+  cost_kind   text,
+  settled_at  timestamptz
 );
 
 -- 面板按时间倒序查，这个索引必须有
@@ -44,4 +48,34 @@ create index if not exists relay_charge_ledger_created_at_idx
   on public.relay_charge_ledger (created_at desc);
 
 alter table public.relay_charge_ledger enable row level security;
+
+-- ============================================================
+-- 模型单价（美元 / 1M tokens）与上游用量快照
+-- 详细说明见 migrations/20261201_usage_cost.sql
+-- ============================================================
+
+create table if not exists public.relay_pricing (
+  model                text primary key,
+  prompt_per_mtok      numeric(12,6) not null,
+  completion_per_mtok  numeric(12,6) not null,
+  note                 text,
+  updated_at           timestamptz not null default now()
+);
+
+alter table public.relay_pricing enable row level security;
+
+create table if not exists public.relay_usage_snapshot (
+  id         smallint primary key default 1,
+  seq        bigint   not null default 0,
+  used_usd   numeric(12,6) not null default 0,
+  sampled_at timestamptz not null default now(),
+  constraint relay_usage_snapshot_single_row check (id = 1)
+);
+
+alter table public.relay_usage_snapshot enable row level security;
+
+insert into public.relay_usage_snapshot (id, seq, used_usd)
+values (1, 0, 0)
+on conflict (id) do nothing;
+
 

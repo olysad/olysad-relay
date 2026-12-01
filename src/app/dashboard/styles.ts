@@ -96,6 +96,53 @@ td { padding: 6px 8px; border-bottom: 1px solid #f0f2f4; }
 .rinner > div:last-child { padding-bottom: 10px; }
 .rinner span { color: #8b949e; min-width: 46px; flex: none; }
 .rinner code { font-family: ui-monospace, Menlo, monospace; word-break: break-all; }
+/* ---- 单价表单：用样式区分「没填」和「填了」 ---- */
+/* 没填：灰底 + 虚线边，一眼看出是待填的空位 */
+.field.empty { background: #f6f8fa; border-style: dashed; border-color: #c4ccd4; color: #656d76; }
+.field.empty::placeholder { color: #a5adb6; }
+/* 填了：白底实线，跟空位明显不同 */
+.field.filled { background: #fff; border-style: solid; border-color: #1f2328; font-weight: 500; }
+/* 内容不合法：红框 */
+.field.invalid { background: #fff; border-color: #cf222e; border-style: solid; }
+.field.invalid:focus { outline-color: #cf222e; }
+/* 修改模式下不可改的模型名 */
+.field.ro { background: #eef1f4; border-style: solid; border-color: #c4ccd4; color: #57606a; cursor: not-allowed; }
+
+/* 新增 / 修改 徽标：颜色区分，不靠文字猜 */
+.badge { font-size: 11px; padding: 2px 9px; border-radius: 999px; font-weight: 600; flex: none; }
+.badge-new { background: #ddf4ff; color: #0969da; border: 1px solid #b6e0fe; }
+.badge-edit { background: #fff4e5; color: #9a6700; border: 1px solid #f5d9a8; }
+
+/* 表格里的「修改」文字按钮，和红色的「删除」分开 */
+.rowacts { white-space: nowrap; }
+.link { border: 0; background: none; color: #0969da; font-size: 12px; cursor: pointer; padding: 2px 6px; }
+.link:hover { text-decoration: underline; }
+
+/* ---- 已配置列表的搜索框 ---- */
+.searchwrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.search { width: 240px; max-width: 60vw; height: 32px; padding: 0 10px;
+          border: 1px solid #d8dee4; border-radius: 6px; background: #fff;
+          font-size: 13px; color: #1f2328; }
+.search:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+.search::placeholder { color: #a5adb6; }
+/* type=search 在 WebKit 里自带一个灰色叉，样式丑且和自定义冲突，藏掉 */
+.search::-webkit-search-cancel-button { -webkit-appearance: none; }
+.search::-webkit-search-decoration { -webkit-appearance: none; }
+.searchcount { font-size: 12px; color: #8b949e; white-space: nowrap; }
+@media (max-width: 640px) {
+  .search { width: 100%; max-width: none; }
+  .searchwrap { width: 100%; }
+}
+
+/* 未配单价的模型名标签：点一下填进表单 */
+.mchip { margin: 0 6px 6px 0; padding: 4px 10px; border: 1px dashed #c4ccd4; background: #f6f8fa;
+         border-radius: 6px; font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+         color: #1f2328; cursor: pointer; }
+.mchip:hover { border-style: solid; border-color: #0969da; background: #f0f7ff; }
+.mchip-n { color: #8b949e; margin-left: 6px; font-size: 11px; }
+
+/* 金额：等宽数字，一眼对齐 */
+.rinner b.cost { font-family: ui-monospace, Menlo, monospace; }
 
 /* ---- 查看更多 / 筛选 / 分页 ---- */
 .more { display: flex; justify-content: center; margin-top: 14px; }
