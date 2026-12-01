@@ -435,7 +435,7 @@ function isOver(u) {
 }
 
 /**
- * 表格里的「已用 / 限额」：一个小进度条 + 数字。
+ * **表格**里的「已用 / 限额」：一个小进度条 + 数字（窄屏不走这条，见 mQuota）。
  *
  * 为什么不用纯文字：现在一屏要扫好几个人的额度，纯文字「$4.90 / $5.00」得逐个读数字，
  * 有条形以后「谁快满了」一眼就能看出来。超限变红。
@@ -461,6 +461,46 @@ function limCell(u) {
     '<div class="uqbar"><i class="uqfill' + (over ? ' over' : pct >= 80 ? ' warn' : '') +
       '" style="width:' + pct.toFixed(1) + '%"></i></div>' +
     '</div>';
+}
+
+/**
+ * **窄屏卡片**里的额度块：数字大一点 + 通栏进度条。
+ *
+ * 为什么和 limCell 分开：表格里那列窄（132px），进度条只能压到 46px，
+ * 放在手机上根本看不出是条；卡片是整行宽度，能画清楚。
+ *
+ * 特殊状态：
+ *   - 限额 0（停用）：不画满格红条——满格看着像「花爆了」，实际是「压根没给额度」，
+ *     改说一句「还没分配额度」更准确；
+ *   - 读不到（null）：显示「未确认」并标红，跟判定层的「按 0 拦」一致但不误导。
+ */
+function mQuota(u) {
+  const lim = u.credit_limit_usd;
+  const spent = Number(u.spent_usd) || 0;
+  const over = isOver(u);
+  const unknown = lim === null || lim === undefined;
+
+  const num = unknown
+    ? '<span class="mqsp">' + usd(spent) + '</span><span class="mqsep">/</span>' +
+      '<span class="mqlim">' + LIM_UNKNOWN + '</span><span class="mqtip">未确认</span>'
+    : '<span class="mqsp">' + usd(spent) + '</span><span class="mqsep">/</span>' +
+      '<span class="mqlim">' + usdLim(lim) + '</span>' +
+      (over ? '<span class="mqtip">已超限</span>' : '');
+
+  // 限额 0 或读不到：不画条，给一句话
+  if (unknown || lim === 0) {
+    const why = unknown
+      ? '限额没读到，这个账号现在调不动，去查一下数据库连接'
+      : '还没分配额度，这个账号现在调不动';
+    return '<div class="mquo' + (over ? ' over' : '') + '"><div class="mqn">' + num + '</div>' +
+      '<div class="mzero">' + why + '</div></div>';
+  }
+
+  const pct = Math.min((spent / lim) * 100, 100);
+  const cls = over ? 'over' : pct >= 80 ? 'warn' : '';
+  return '<div class="mquo' + (over ? ' over' : '') + '"><div class="mqn">' + num + '</div>' +
+    '<div class="mbar"><i' + (cls ? ' class="' + cls + '"' : '') +
+      ' style="width:' + pct.toFixed(1) + '%"></i></div></div>';
 }
 
 /** 「限额」按钮：这页最常用的操作，样式做成小按钮（超限变红），扫一眼就能发现 */
@@ -518,22 +558,29 @@ function renderUsers() {
 
   box.innerHTML =
     '<table class="wide-only"><tr><th>用户名</th><th>角色</th><th>创建时间</th><th>密钥数</th><th>已用 / 限额</th><th></th></tr>' + rows + '</table>' +
-    // 窄屏：一行一个账号，操作按钮换到第二行
-    '<div class="recent-list">' + users.map(u => {
+    // 窄屏：真正的卡片——标题 / 用量 / 额度 / 操作各占一行（见 adminCss 的 .mcard 注释）
+    '<div class="mlist">' + users.map(u => {
       const isMe = ME && u.username === ME;
       const roleBtn = u.role === 'admin'
         ? '<button class="link" data-act="demote" data-id="' + u.id + '">降为普通用户</button>'
         : '<button class="link" data-act="promote" data-id="' + u.id + '">设为管理员</button>';
-      return '<div class="rrow"><div class="umain">' +
-        '<div class="uname">' + esc(u.username) + (isMe ? '<span class="me-tag">（你）</span>' : '') +
-          (u.role === 'admin' ? '<span class="rolepill admin">管理员</span>' : '') + '</div>' +
-        '<div class="umeta">密钥 ' + (u.key_count ?? 0) + ' 把 · ' + new Date(u.created_at).toLocaleDateString('zh-CN') +
-          ' · 已用 <span class="ulim">' + limCell(u) + '</span></div>' +
-        '<div class="uacts">' +
+      return '<div class="mcard">' +
+        '<div class="mhead">' +
+          '<span class="mname">' + esc(u.username) + '</span>' +
+          (u.role === 'admin'
+            ? '<span class="rolepill admin">管理员</span>'
+            : '<span class="rolepill user">普通用户</span>') +
+          (isMe ? '<span class="me-badge">（你）</span>' : '') +
+        '</div>' +
+        '<div class="mmeta">密钥 ' + (u.key_count ?? 0) + ' 把 · ' +
+          new Date(u.created_at).toLocaleDateString('zh-CN') + '</div>' +
+        mQuota(u) +
+        '<div class="macts">' +
           limBtn(u) +
           '<button class="link" data-act="reset" data-id="' + u.id + '">重置密码</button>' + roleBtn +
           '<button class="del" data-act="delete" data-id="' + u.id + '">删除</button>' +
-        '</div></div></div>';
+        '</div>' +
+      '</div>';
     }).join('') + '</div>';
 
   document.querySelectorAll('#users [data-act]').forEach(btn => {

@@ -346,6 +346,17 @@ const adminCss = `
 .hdr-row .hdr-val { flex: 1 1 240px; font-family: ui-monospace, Menlo, monospace; letter-spacing: .3px; }
 .hdr-row .hdr-del { flex: none; }
 .hdr-row .hdr-tag { font-size: 11px; color: #8b949e; flex: none; }
+/* ---- 窄屏阈值（2026-12-01）----
+ * 卡片和表格的切换阈值是 640px（跟 dashboard/styles.ts 的 .wide-only 一致），
+ * 但下面这组 520px 规则是「更小屏」的额外压缩。两边要分开写：
+ * 520 的媒体查询里如果写 display:none 就会在 521~640 这段把卡片藏掉，
+ * 而表格那边 640 以下也是 hidden —— 中间会空白一片。
+ * 所以「切卡片」放在独立的 640px 块里，520px 只管表单和弹窗。
+ */
+@media (max-width: 640px) {
+  #users .wide-only { display: none; }
+  #users .mlist { display: block; }
+}
 @media (max-width: 520px) {
   .hdr-row { flex-wrap: wrap; }
   .hdr-row .hdr-name, .hdr-row .hdr-val { width: 100%; flex: 1 1 100%; }
@@ -390,6 +401,45 @@ const adminCss = `
 .rolepill.user { background: #f3f4f6; color: #57606a; border: 1px solid #d8dee4; }
 .me-tag { font-size: 11px; color: #8b949e; margin-left: 6px; }
 
+/* ---- 窄屏用户卡片（2026-12-01 重做） ----
+ * 以前是「一行一个账号、额度挤在 meta 那一行」，手机上会挤成一团：
+ * 金额和进度条跟「密钥 1 把 · 2026/12/1 · 已用」混在同一行折行，
+ * 40px 高的小进度条看不出来是条，超限两个字还把人逼到第二行。
+ * 现在改成真正的卡片：第 1 行 用户名 + 角色，第 2 行 用量信息，
+ * 第 3 行 额度（数字 + 通栏进度条），第 4 行 操作。每块都占满一行，不再抢位置。
+ */
+.mlist { display: none; }
+.mcard { padding: 12px 2px 14px; border-bottom: 1px solid #f0f2f4; }
+.mcard:last-child { border-bottom: 0; }
+.mhead { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mname { font-size: 15px; font-weight: 600; color: #1f2328; overflow: hidden;
+         text-overflow: ellipsis; white-space: nowrap; }
+.mhead .rolepill { flex: none; }
+.me-badge { flex: none; font-size: 11px; color: #8b949e; }
+.mmeta { margin-top: 3px; font-size: 12px; color: #8b949e; line-height: 1.4; }
+.mquo { margin-top: 8px; }
+/* 用量数字：已用 / 限额，字大一点好扫，超限整行标红 */
+.mqn { display: flex; align-items: baseline; gap: 5px; font-variant-numeric: tabular-nums; }
+.mqsp { font-family: ui-monospace, Menlo, monospace; font-size: 14px; font-weight: 600; color: #1f2328; }
+.mqsep { color: #d0d7de; font-size: 12px; }
+.mqlim { font-family: ui-monospace, Menlo, monospace; font-size: 13px; color: #656d76; }
+.mqtip { margin-left: auto; font-size: 11px; font-weight: 600; color: #cf222e; flex: none; }
+.mquo.over .mqsp, .mquo.over .mqlim { color: #cf222e; }
+/* 通栏进度条：比表格里那根 46px 的内联条清楚得多 */
+.mbar { height: 6px; margin-top: 6px; border-radius: 999px; background: #eef0f2; overflow: hidden; }
+.mbar > i { display: block; height: 100%; border-radius: 999px; background: #2da44e; }
+.mbar > i.warn { background: #d4a72c; }
+.mbar > i.over { background: #cf222e; }
+/* 零额度：不画条，给一句「还没分配额度」，比画一条满格红条准确 */
+.mzero { margin-top: 6px; font-size: 12px; color: #cf222e; }
+.macts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
+.macts .limbtn { display: inline-flex; align-items: center; height: 32px; padding: 0 14px;
+                 border: 1px solid #d8dee4; border-radius: 8px; background: #fff;
+                 color: #1f2328; font-size: 13px; font-weight: 500; cursor: pointer; }
+.macts .limbtn.overlim { background: #fff0ef; border-color: #f5c2c0; color: #cf222e; }
+.macts .link, .macts .del { font-size: 13px; padding: 6px 2px; }
+.macts .del { margin-left: auto; }
+
 /* ---- 限额总览 ---- */
 .qsum { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: baseline; font-size: 12.5px;
         color: #57606a; margin: 0 0 10px; padding: 8px 12px; background: #fafbfc;
@@ -429,12 +479,8 @@ const adminCss = `
           transition: width .2s ease; }
 .uqfill.warn { background: #d4a72c; }
 .uqfill.over { background: #cf222e; }
-/* 窄屏列表里显示同一组数字，换行放 */
-/* 窄屏：额度放进 .umeta 那一行，进度条压扁成内联条 */
-.umeta .uq { display: inline-flex; align-items: center; gap: 6px; min-width: 0; vertical-align: middle; }
-.umeta .uqn { gap: 3px; }
-.umeta .uqbar { width: 46px; margin-top: 0; flex: none; }
-
+/* 那组 .umeta/.uqbar 的内联条规则已经随旧的 .recent-list 卡片一起删掉了：
+   窄屏现在走 .mcard + .mbar（见上面「窄屏用户卡片」），表格里才用 .uq。 */
 @media (max-width: 520px) {
   .pwmask { align-items: flex-end; padding: 0; }
   .pwbox { max-width: none; border-radius: 14px 14px 0 0; padding: 18px 16px calc(18px + env(safe-area-inset-bottom, 0)); }
@@ -446,5 +492,7 @@ const adminCss = `
   .adjust input { width: 100% !important; }
   .adjust button { flex: 1; }
   .adjust { flex-wrap: wrap; }
+  /* 新建账号表单：额度输入框占满一行 */
+  #nu-limit { width: 100% !important; }
 }
 `;
