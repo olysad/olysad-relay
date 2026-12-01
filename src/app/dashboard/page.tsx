@@ -20,6 +20,8 @@ export default async function Dashboard() {
 
 const dataScript = `
 const $ = (id) => document.getElementById(id);
+/** 当前选中的统计周期（天）。点「刷新」时按这个周期重新拉，不会被重置回 7 天 */
+let currentDays = 7;
 /** 单次调用金额：上游计价到 $0.000001，低于 1 分也照实显示 */
 const money = (n) => {
   if (n === null || n === undefined) return '—';
@@ -37,6 +39,8 @@ const costText = (r) => {
 const fmt = (n) => n >= 1e6 ? (n/1e6).toFixed(2)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'k' : String(n);
 
 async function load(days) {
+  // 记住当前周期，「刷新」按钮按这个周期重新拉
+  currentDays = days;
   const res = await fetch('/api/stats?days=' + days);
   if (res.status === 401) { location.reload(); return; }
   if (!res.ok) {
@@ -132,6 +136,29 @@ function renderBilling(b) {
     }));
 }
 
+/**
+ * 整页刷新：账单 + 统计 + 最近调用一起重新查。
+ *
+ * 之前「重新查询」只查账单，刚发生的调用要手动刷新整个页面才看得到，
+ * 很不方便。现在一次点击把页面上所有数据都拉新的。
+ *
+ * 顺序：先查账单（会顺带把上游用量快照推到最新、把待定金额结算掉），
+ * 再查统计，这样刚结算出来的金额能立刻显示出来。
+ */
+async function refreshAll() {
+  const btn = $('refresh-bill');
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '刷新中…';
+  try {
+    await loadBilling(true);
+    await load(currentDays);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
 async function loadBilling(recheck) {
   const res = await fetch('/api/billing' + (recheck ? '?recheck=1' : ''));
   if (res.status === 401) { location.reload(); return; }
@@ -171,10 +198,11 @@ document.addEventListener('DOMContentLoaded', () => {
     b.addEventListener('click', () => {
       document.querySelectorAll('[data-days]').forEach(x => x.classList.remove('on'));
       b.classList.add('on');
-      load(Number(b.dataset.days));
+      currentDays = Number(b.dataset.days);
+      load(currentDays);
     }));
 
-  $('refresh-bill').addEventListener('click', () => loadBilling(true));
+  $('refresh-bill').addEventListener('click', refreshAll);
 
   $('chg-add').addEventListener('click', () => {
     const v = Number($('chg-input').value);
@@ -223,7 +251,7 @@ function DataView() {
         <section className="bill">
           <div className="billhead">
             <h2>AIHubMix 账单</h2>
-            <button id="refresh-bill" className="ghost">重新查询</button>
+            <button id="refresh-bill" className="ghost">刷新</button>
           </div>
           <div className="cards">
             <div className="card"><div className="lbl">已用</div><div className="val" id="used">-</div></div>

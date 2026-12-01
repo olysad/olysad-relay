@@ -159,6 +159,15 @@ document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('.filters select[data-filter]').forEach(sel =>
     sel.addEventListener('change', () => load(1)));
   bindPagers();
+
+  // 手动刷新：停在当前页，重新拉一次（不跳回第一页）
+  $('refresh').addEventListener('click', () => load(cur));
+
+  // 从别的标签页切回来时自动刷新，免得盯着陈旧数据
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) load(cur);
+  });
+
   load(1);
 });
 `;
@@ -174,6 +183,7 @@ function CallsView() {
             <p className="sub" id="status">加载中…</p>
           </div>
           <div className="acts">
+            <button id="refresh" className="ghost">刷新</button>
             <a className="ghost" href="/dashboard">← 返回面板</a>
           </div>
         </div>
