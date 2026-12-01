@@ -171,21 +171,6 @@ function AdminView({ username }: { username: string }) {
         <section>
           <div className="billhead">
             <h2>用户管理</h2>
-            {/* 用户搜索：跟「模型单价」页的搜索框同一套样式和交互（.searchwrap/.search/.searchcount），
-                只认用户名、大小写不敏感的前缀 / 中缀 / 后缀匹配，边打字边筛。
-                筛选的是已经拿到的列表，不发请求——跟 pricing 页的 applySearch 一个道理：
-                全量数据在 users 变量里，过滤只改渲染，不重新拉。 */}
-            <div className="searchwrap">
-              <input
-                id="usearch"
-                className="search"
-                type="search"
-                placeholder="搜索用户名"
-                autoComplete="off"
-                aria-label="按用户名搜索账号"
-              />
-              <span className="searchcount" id="usearchcount"></span>
-            </div>
           </div>
 
           {/* 限额总览：改限额前先看还有多少钱能分（后端会硬拦超额分配） */}
@@ -250,6 +235,25 @@ function AdminView({ username }: { username: string }) {
               满意后再点右边「保存」，账号才会真正建出来。
               <b>额度留空 = $0</b>：账号能建出来、能登录，但所有调用都会被拒绝，之后在下面点「限额」再分配。
             </p>
+          </div>
+
+          {/* 用户搜索：紧贴要被筛的那份列表（2026-12-01 从标题行挪下来）。
+              之前放在「用户管理」标题旁边，下面还隔着限额总览、两段说明和新账号表单，
+              用户会以为它在筛上面那些东西。现在它和列表之间只隔这一行，管的就是下面这份。
+              样式和交互复用 /dashboard/pricing 的 .searchwrap/.search/.searchcount：
+              按用户名大小写不敏感的前缀 / 中缀 / 后缀匹配，边打字边筛，不发请求。 */}
+          <div className="usearchbar">
+            <div className="searchwrap">
+              <input
+                id="usearch"
+                className="search"
+                type="search"
+                placeholder="搜索用户名"
+                autoComplete="off"
+                aria-label="按用户名搜索账号"
+              />
+              <span className="searchcount" id="usearchcount"></span>
+            </div>
           </div>
 
           {/* data-me 给脚本用：列表里给自己加「（你）」标记，防止误删自己 */}
@@ -388,6 +392,18 @@ const adminCss = `
 /* ---- 用户列表：专门的表格样式，比通用 table 精致一点 ---- */
 #users { background: #fff; border: 1px solid #e1e4e8; border-radius: 10px;
          overflow: hidden; box-shadow: 0 1px 2px rgba(27,31,36,.04); }
+/* 搜索条：只属于下面那份用户列表，所以贴着 #users 放 */
+.usearchbar { margin: 0 0 10px; }
+.usearchbar .searchwrap { width: 100%; }
+.usearchbar .search { max-width: none; flex: 1 1 auto; height: 38px; }
+.usearchbar .searchcount { flex: none; }
+/* 卡片模式下给列表方框留内圈 padding（2026-12-01 补）：
+   表格有自己的单元格 padding，但卡片是直接铺在 #users 里的，
+   不加这层卡片就贴着方框四边，看着像被裁掉一截。
+   只给左右和上下留白，卡片之间的分隔线仍然是通栏的——所以上下用 padding 而不是 gap。 */
+@media (max-width: 640px) {
+  #users { padding: 6px 14px; }
+}
 #users table { font-size: 13px; }
 #users th { background: #f6f8fa; font-size: 11.5px; font-weight: 600; color: #57606a;
             text-transform: uppercase; letter-spacing: .04em; padding: 9px 14px;

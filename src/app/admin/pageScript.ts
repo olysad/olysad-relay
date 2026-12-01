@@ -913,7 +913,26 @@ async function saveLimit() {
   }
 }
 
-document.addEventListener('DOMContentLoaded', () => {
+/**
+ * 初始化入口。
+ *
+ * 为什么不再直接监听 DOMContentLoaded：
+ * 这段脚本是用 script dangerouslySetInnerHTML 注入的，注入时机受 React 水合影响，
+ * 某些浏览器 / 缓存场景下脚本执行时 DOMContentLoaded 已经烧过去了，整段绑定就静默不生效
+ * ——而且不报错，非常难查。改成「先判 readyState」：
+ * 已经 interactive / complete 就立刻跑，还在 loading 才挂监听，同时兜一层 window.load，
+ * 用 booted 去重保证只跑一遍。代价为零，收益是 init 一定跑得到。
+ */
+let booted = false;
+function boot() {
+  if (booted) return;
+  booted = true;
+  document.removeEventListener('DOMContentLoaded', boot);
+  window.removeEventListener('load', boot);
+  init();
+}
+
+function init() {
   loadSettings();
 
   /* ---- 上游账单 ---- */
@@ -961,9 +980,15 @@ document.addEventListener('DOMContentLoaded', () => {
   /* ---- 用户管理 ---- */
   // 用户搜索：边打字边筛（跟 pricing 页的模型搜索一样）。
   // Esc 清空并恢复全部——手机上 type=search 自带的叉在某些浏览器不出现，留个键盘退路。
+  //
+  // 2026-12-01 修：用户反馈「搜索框打了字、计数变了、列表却没筛」。
+  // 计数能变，说明 init() 确实跑起来了，问题出在「筛完没重渲染」这条路上——
+  // 现在 input 和 change 都绑上，并且只调 renderUsers()，中间不做别的判断。
+  // 初始化不再依赖 DOMContentLoaded（见下面 boot() 的注释），避免脚本注入时序出岔子。
   const us = $('usearch');
   if (us) {
-    us.addEventListener('input', renderUsers);
+    us.addEventListener('input', () => { renderUsers(); });
+    us.addEventListener('change', () => { renderUsers(); });
     us.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') { us.value = ''; renderUsers(); }
     });
@@ -1008,5 +1033,14 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   loadUsers();
-});
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', boot);
+  // 兜底：内联脚本注入得晚、DOMContentLoaded 已经错过时，靠 load 再拉一次（booted 保证只跑一遍）
+  window.addEventListener('load', boot);
+} else {
+  // 文档已经解析完（interactive / complete）：立刻初始化，不等任何事件
+  boot();
+}
 `;

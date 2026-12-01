@@ -4,11 +4,11 @@
  */
 export const css = `
 * { box-sizing: border-box; }
-/* 2026-12-01：页面留白加大。以前 32/20 + section 18/20 两层叠起来，手机上内容框
-   跟屏幕边框只隔 20px，看着挤（用户反馈「紧贴着边框不太好看」）。
-   现在页面层 40/24，卡片层跟着抬，两层合起来手机上也有 ~28px 的呼吸感。 */
+/* 2026-12-01：页面留白微调。以前 32/20，卡片 18/20，内容贴得太近。
+   现在页面层 36/22、卡片层 22/24——主要是把「卡片内圈」拉开，
+   页面外边距只加一点点，不然手机上内容区会太窄。 */
 body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-       margin: 0; padding: 40px 24px; background: #fafbfc; color: #1f2328; }
+       margin: 0; padding: 36px 22px; background: #fafbfc; color: #1f2328; }
 main { max-width: 960px; margin: 0 auto; }
 main.center { display: flex; align-items: center; justify-content: center; min-height: 60vh; }
 h1 { font-size: 22px; margin: 0 0 4px; }
