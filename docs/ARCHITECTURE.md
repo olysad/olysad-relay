@@ -8,7 +8,7 @@
 ```
 src/
 ├── app/
-│   ├── [...path]/route.ts          # 核心：转发 + 鉴权 + 记录（只依赖 trackCall）
+│   ├── [...path]/route.ts          # 核心：转发 + 鉴权 + 记录（计量只依赖 trackCall）
 │   ├── page.tsx                    # 首页（调用示例 / 登录引导）
 │   ├── layout.tsx                  # 根布局（套站点外壳）
 │   ├── login/page.tsx              # 登录
@@ -22,7 +22,12 @@ src/
 │   │   ├── Charts.tsx              # 每日 / 按模型图表
 │   │   └── styles.ts               # 共用内联样式
 │   ├── admin/page.tsx              # 管理面板（仅 admin）：账单 / 密钥 / 用户
-│   ├── _components/                # 站点外壳、侧边栏、登录表单
+│   ├── not-found.tsx               # 404 页（页面级；内容来自 _components/notFoundPage.ts）
+│   ├── robots.ts                   # /robots.txt（放行首页、屏蔽控制台与接口）
+│   ├── icon.png                    # 512px 站点图标 → /icon.png
+│   ├── apple-icon.png              # 180px，iOS 添加到主屏 → /apple-icon.png
+│   ├── favicon.ico                 # 16/32/48 兜底 → /favicon.ico
+│   ├── _components/                # 站点外壳、侧边栏、登录表单、404 页面内容
 │   └── api/
 │       ├── auth/{login,logout,register}/  # 登录 / 退出 / 注册（恒 403）
 │       ├── me/                     # 当前用户
@@ -156,6 +161,11 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 ```
 
 - **转发路由只调 `trackCall()`**，不直接碰计量模块；计量内部出错只丢金额，不影响转发和记录。
+  它另外直接依赖的几项（`config` / `stream` / `keys` / `settings` / `headers` / `quota` /
+  `ratelimit` / `clientIp`）都是只读配置或单点判定，没有横向依赖。
+  **2026-12 新增了一条前端依赖**：`route.ts` → `_components/notFoundPage.ts`，
+  只为了浏览器打错网址时回 404 页面。这条依赖是单向的（那个文件只依赖 `styles.ts`），
+  不会成环，也没有把任何业务逻辑带进转发路径——它只产出一个 HTML 字符串。
 - **`usage.ts` 用动态 import + catch** 调 meter，meter 挂了也不影响写库。
 - **账单和计量各自依赖 `upstream.ts`**，不互相 import：账单功能坏了不影响金额统计，反之亦然。
 - **单价结算完全不碰上游**：上游账单接口连不上时，配了单价的模型照样精确结算。
