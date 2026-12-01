@@ -3,7 +3,7 @@
 AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用户密钥、用量统计、
 **按账号计费限额**和管理控制台。
 
-> **2026-12-01 最近一次大改（四项）**
+> **2026-12-01 最近一次大改（五项）**
 >
 > 1. **鉴权头收敛**：调用方只带 `X-Relay-Key` 一个头。`Authorization` 一律不转发，
 >    上游密钥由服务端统一配置、现场拼上。后台「请求头」可配多条，加进**所有**上游请求。
@@ -15,6 +15,12 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 >    新账号默认 $0（建号时就要定额度），**读不到限额也按 $0 拦**。
 >    以前「忘了设 = 无限花」和「查库出错 = 全站放开」这两条路都堵上了。
 >    升级要先跑迁移 `20261204_limit_no_unlimited.sql`，见「[升级须知](#升级须知从null--不限版本升上来)」。
+> 5. **免登录查余额**：`/api/usage/by-key` 更名为 `/api/balance`，并扩展成
+>    **出示账号下任意一把 key 就能查这个账号的余额**（同时仍返回这把 key 自己的用量）。
+>    见「[免登录查余额与用量](#免登录查余额与用量get-apibalance)」。
+>
+> 另：**首页的 curl 示例不再显示上游地址**（以前直接拼 `RELAY_TARGET`，把上游域名暴露给所有访客），
+> 现在写死成本站域名。见「[界面文案不写死上游名字](#界面文案不写死上游名字)」。
 >
 > 更早的一次（2026-12-01 脚手架）：从「一把全局 token + 一个面板口令」改成了
 > **网站账号 + 每人自己的 `sk-oly-*` 密钥**。账号由管理员开通（不开放自助注册）。
@@ -504,7 +510,7 @@ pnpm dev                     # http://localhost:3000
 | `POST` | `/api/admin/upstream-key` | **admin** | 只改上游密钥的老入口，保留兼容；写的是同一行数据 |
 | `GET/POST` | `/api/admin/users` | **admin** | 账号列表 / 创建账号（`{username,password,role?,limit_usd?}`，不传限额 = $0） |
 | `PATCH/DELETE` | `/api/admin/users/<id>` | **admin** | 重置密码、改角色、设限额（`{limit_usd}`，空 = $0）、删账号 |
-| `GET` | `/api/usage/by-key` | **密钥** | 免登录查用量，见下节 |
+| `GET` | `/api/balance` | **密钥** | 免登录查**账号余额** + 这把 key 的用量，见下节 |
 | `GET` | `/api/ping` | 公开 | 健康检查 |
 
 **数据库表**（`supabase/schema.sql` 全量建，老库按 `migrations/` 顺序跑增量）：
@@ -526,20 +532,24 @@ pnpm dev                     # http://localhost:3000
 不是自己的密钥 → 404（不告诉你「存在但不是你的」）；非法 → 400。
 普通用户即使把别人的 `key_id` 塞进来也只会看到自己的数据，因为范围判断只有 `buildScope` 一处。
 
-### 免登录查用量：`GET /api/usage/by-key`
+### 免登录查余额与用量：`GET /api/balance`
 
-给「把小监控接到自己的脚本里，不想专门开个网站账号」的场景。
+给「调用方只想问一句『我还能花多少』」的场景——不登录网站，也不用额外令牌，
+**出示账号下任意一把 key** 就行。
 
 ```bash
-curl "https://你的域名/api/usage/by-key?days=7" \
+curl "https://你的域名/api/balance?days=7" \
   -H "X-Relay-Key: sk-oly-你的密钥"
 ```
 
-- **凭证只用 `x-relay-token`**（这个免登录接口用的是小写的老头名，和转发路由的
-  `X-Relay-Key` 不是同一个）。它不认 `Authorization`——那个头在转发路由里已经整个禁用了。
-- **只返回这一把密钥自己的数据**：调用次数、tokens、花费、每日分布、按模型分布。
-  **绝不返回**：余额、充值流水、同账号其它密钥、账号信息、账号级合计。
+- **凭证只用 `X-Relay-Key`**，和转发路由同一个头，调用方不必记第二个名字。
+  它不认 `Authorization`——那个头在转发路由里已经整个禁用了。
+- **余额是账号级**：同一账号下的任意一把 key 查到的 `balance` 完全相同。
+  限额本来就按账号分（账号下几把 key 花的是同一个池子），拆到单把 key 没有意义。
+- **用量是密钥级**：`usage` 里只含**这一把 key 自己**的调用记录。
   SQL 层硬写 `.eq("key_id", key.id)`，不是靠过滤。
+- **绝不返回**：全站账单、充值流水、上游地址、同账号其它 key 的明细。
+  这些是管理员的商业信息，持 key 者不需要也不该拿到；要看全站账单去 `/api/billing`（仅 admin）。
 - `days` 只接受 1 / 7 / 30，其他值 400。
 - 不存在 / 已停用 / 没带 / 格式不对 → 一律 `401 {"error":"invalid or missing relay key"}`，
   文案完全一致，不给人靠报错猜哪把还在。
@@ -550,20 +560,38 @@ curl "https://你的域名/api/usage/by-key?days=7" \
 
 ```json
 {
-  "key": { "id": 8, "name": "my-script", "masked": "sk-oly-itua2k…b26y" },
-  "days": 7,
-  "total_calls": 3,
-  "total_prompt_tokens": 600,
-  "total_completion_tokens": 180,
-  "total_tokens": 780,
-  "total_cost_usd": 0.003,
-  "by_day": [{ "day": "2026-12-01", "calls": 3, "total_tokens": 780 }],
-  "by_model": [{ "model": "gpt-4o", "calls": 2, "total_tokens": 410 }]
+  "balance": {
+    "key": { "id": 8, "name": "my-script", "masked": "sk-oly-itua2k…b26y" },
+    "account": { "id": 3, "username": "olysad" },
+    "limit_usd": 5,
+    "spent_usd": 1.2,
+    "remaining_usd": 3.8,
+    "percent": 24,
+    "blocked": false,
+    "scope": "account"
+  },
+  "usage": {
+    "key": { "id": 8, "name": "my-script", "masked": "sk-oly-itua2k…b26y" },
+    "days": 7,
+    "total_calls": 3,
+    "total_prompt_tokens": 600,
+    "total_completion_tokens": 180,
+    "total_tokens": 780,
+    "total_cost_usd": 0.003,
+    "by_day": [{ "day": "2026-12-01", "calls": 3, "total_tokens": 780 }],
+    "by_model": [{ "model": "gpt-4o", "calls": 2, "total_tokens": 410 }]
+  }
 }
 ```
 
+> **`blocked` 和转发真的拦不拦是同一个判断**：都走 `quota.ts` 的 `isOverLimit`，
+> 不存在两套口径。`limit_usd` 为 0 时 `percent` 是 `null`（没法除），`blocked` 一定是 `true`。
+>
+> 这个接口原来叫 `/api/usage/by-key`（只查用量、不返回余额），已更名为 `/api/balance`
+> 并扩展成同时返回余额。旧的路径不再保留——它还没有对外承诺过兼容。
+
 > 登录状态下进 `/dashboard` 看用量是「给网站账号看的」；这个接口是「给密钥自己看的」，
-> 两条路互相独立，凭证也不同。
+> 两条路互相独立，凭证不同。
 
 ## 用量限额
 
@@ -922,7 +950,7 @@ src/
 │       ├── keys/                   # 密钥增删改查
 │       ├── stats/ calls/           # 用量统计与明细（支持 ?key_id=）
 │       ├── billing/ pricing/       # 账单（全限 admin）、单价（改操作限 admin）
-│       ├── usage/by-key/           # 免登录查用量（只认 x-relay-token）
+│       ├── balance/                 # 免登录查账号余额 + 这把 key 的用量（只认 X-Relay-Key）
 │       ├── admin/{settings,users}/ # 站点设置、用户管理（仅 admin）
 │       └── ping/                   # 自检
 └── lib/
@@ -984,6 +1012,18 @@ scripts/hash-password.mjs       # 给首个管理员手工建号时算密码哈�
 > 是**数据契约**，不要跟着改——改了老数据和老部署就读不出来。
 > 它们是字符串标识，不显示给用户，留着不影响。
 
+**地址也一样，不只是名字（2026-12-01 真实漏过）**。首页「调用方式」的 curl 示例
+原来拼的是 `${RELAY_TARGET}`，结果**每个匿名访客都能在源码里看到上游域名**
+（`api.aihubmix.com`）——这等于把「你在哪儿进的货」公开了，比名字漏在文案里更严重。
+现在写死成本站自己的域名，**不读任何环境变量**：
+
+- ❌ `curl ${RELAY_TARGET}/v1/chat/completions`（跟着配置变，换上游就跟着漏）
+- ✅ `curl https://你的域名/v1/chat/completions`（写死自己的域名）
+
+**检查口径：`grep -ri "aihubmix" src/app --include="*.tsx"` 应当只剩配置键名。**
+注意 `.next` 里搜到的不算——服务端 chunk 和 API 路由本来就必须知道上游地址，
+那些不发给浏览器；要看的是 `.next/static`（前端可下载的静态资源）必须干净。
+
 ### 模块之间怎么解耦
 
 几个功能互相不 import，避免「改坏一个牵连一片」。**依赖必须单向，不能成环**——
@@ -1031,7 +1071,7 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 ```
 转发路由 ──→ usage.ts ──(动态 import)──→ meter.ts ──→ pricing.ts / upstream.ts ──→ settings.ts
 账单路由 ──→ billing.ts ───────────────────────────────────────→ upstream.ts
-免登录接口 ──→ usage.ts（只调 loadUsageByKey）
+免登录接口 ──→ usage.ts（只调 loadKeyUsage）+ balance.ts（账号余额）
 ```
 
 - **转发路由只调 `trackCall()`**，不直接碰计量模块；计量内部出错只丢金额，不影响转发和记录。
@@ -1039,6 +1079,10 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 - **账单和计量各自依赖 `upstream.ts`**，不互相 import：账单功能坏了不影响金额统计，反之亦然。
 - **单价结算完全不碰上游**：上游账单接口连不上时，配了单价的模型照样精确结算。
 - **上游密钥只从 `settings.ts` 读**（数据库 + AES-256-GCM），`upstream.ts` 是唯一的出口。
+- **`balance.ts` 是 `quota.ts` 的又一个调用方**（免登录余额查询走 `limitOfUser` /
+  `spentByUser` / `isOverLimit`），它**不 import `usage.ts`**：余额和用量是两件事，
+  `/api/balance` 在路由层把两者的结果并起来，任意一边坏了不会拖垮另一边。
+  不直接调 `selfUsage.ts` 是因为那边要传 `role`，而角色和额度无关，配一个假角色回去读太别扭。
 
 **API 路由层一律很薄**：解析请求 → 调 `lib/` 里的函数 → 返回。路由里不写 SQL、
 不做业务判断（比如「能不能看这个 key_id」只在 `usage.ts` 的 `buildScope` 一处判断，

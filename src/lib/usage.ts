@@ -435,7 +435,7 @@ async function keyPrefixes(keyIds: (number | null)[]): Promise<Map<number, strin
 /* ---------------- 免登录：单把 key 的用量 ---------------- */
 
 /**
- * 按一把密钥看用量（给 /api/usage/by-key 用）。
+ * 按一把密钥看用量（给 /api/balance 用）。
  *
  * 这里**没有用户身份**——调用方只拿着一把 sk-oly-* key，不登录、没有会话。
  * 所以不存在「可见范围」这回事，唯一范围就是**这一把 key 本身**：
@@ -443,22 +443,25 @@ async function keyPrefixes(keyIds: (number | null)[]): Promise<Map<number, strin
  * 这也是为什么它不复用 buildScope：buildScope 是「登录用户能看什么」的概念，
  * 硬套过来会让人误以为这里也有账号级视野。
  *
- * 明确不返回的东西：余额、充值流水、同账号其它 key、账号信息、账号级合计。
- * 拿着 key 的人只该知道自己这把用了多少。
+ * 这个函数**只管用量**，不碰余额。余额是账号级的另一件事，在 balance.ts 里
+ * （`/api/balance` 会把两者并起来返回，但两块数据各自独立计算、互不依赖）。
+ *
+ * 明确不返回的东西：同账号其它 key 的调用明细、充值流水、上游地址、全站账单。
+ * 拿着 key 的人只该知道自己这把用了多少、这个账号还剩多少。
  */
-export interface ByKeyDay {
+export interface KeyUsageDay {
   day: string;
   calls: number;
   total_tokens: number;
 }
 
-export interface ByKeyModel {
+export interface KeyUsageModel {
   model: string;
   calls: number;
   total_tokens: number;
 }
 
-export interface ByKeyUsage {
+export interface KeyUsage {
   key: { id: number; name: string | null; masked: string };
   days: number;
   total_calls: number;
@@ -466,12 +469,12 @@ export interface ByKeyUsage {
   total_completion_tokens: number;
   total_tokens: number;
   total_cost_usd: number;
-  by_day: ByKeyDay[];
-  by_model: ByKeyModel[];
+  by_day: KeyUsageDay[];
+  by_model: KeyUsageModel[];
 }
 
 /** 按 key 查用量的窗口允许的天数。太大就得扫太多行，对免登录接口不合适 */
-export const BY_KEY_DAYS = [1, 7, 30] as const;
+export const KeyUsageDays = [1, 7, 30] as const;
 
 /**
  * 只查这一把 key 的对话用量。
@@ -479,14 +482,14 @@ export const BY_KEY_DAYS = [1, 7, 30] as const;
  * 口径跟控制台一致：只统计对话请求（CHAT_PATH），按东八区切天，
  * 所以同一个模型在这里和在控制台上看到的数字是一样的。
  */
-export async function loadUsageByKey(
+export async function loadKeyUsage(
   // 用 ApiKey 的形状：masked 已经算好了，这里不需要（也不该）碰明文尾数
   key: { id: number; name: string | null; masked: string },
   limitDays = 7,
-): Promise<ByKeyUsage> {
+): Promise<KeyUsage> {
   const days = Math.min(Math.max(Math.round(limitDays) || 7, 1), 90);
   // 先填满窗口内每一天（0 次），没有调用的日子也画成空柱
-  const byDay = new Map<string, ByKeyDay>();
+  const byDay = new Map<string, KeyUsageDay>();
   for (const d of recentDays(days)) byDay.set(d, { day: d, calls: 0, total_tokens: 0 });
   const windowDays = new Set(recentDays(days));
 
@@ -504,7 +507,7 @@ export async function loadUsageByKey(
     .limit(20_000);
   if (error) throw new Error(error.message);
 
-  const byModel = new Map<string, ByKeyModel>();
+  const byModel = new Map<string, KeyUsageModel>();
   let calls = 0, prompt = 0, completion = 0, tokens = 0, cost = 0;
 
   for (const r of data ?? []) {

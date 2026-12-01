@@ -1,0 +1,96 @@
+import { NextRequest } from "next/server";
+import { statsEnabled } from "@/lib/config";
+import { findKeyByToken, looksLikeKey, readRelayKey } from "@/lib/keys";
+import { hitRateLimit } from "@/lib/ratelimit";
+import { loadKeyUsage, KeyUsageDays } from "@/lib/usage";
+import { balanceOfKey } from "@/lib/balance";
+
+export const dynamic = "force-dynamic";
+
+/**
+ * GET /api/balance?days=1|7|30
+ *
+ * 免登录：凭 `X-Relay-Key: sk-oly-*` 查**这把 key 所属账号**的余额 + 这把 key 自己的用量。
+ *
+ * 一句话：**出示账号下任意一把 key，就能查这个账号的余额**。
+ * 限额本来就是账号级的（账号下几把 key 花的是同一个池子，见 quota.ts 文件头），
+ * 所以同一账号的几把 key 问到的余额完全相同；用量部分则只算这一把 key 自己的。
+ *
+ * 这个接口由原来的 `/api/usage/by-key` 改名而来（"balance" 是更标准的叫法），
+ * 用量部分原样保留，另外加上了 `balance` 字段。
+ *
+ * 几条刻意为之的取舍（别改歪）：
+ *   - **只认 X-Relay-Key**：和转发路由用同一个头，调用方不必记第二个名字。
+ *     不认 Authorization——那个头在转发路由里整个禁用了，两套语义挤一个头迟早出事。
+ *   - 不存在 / 已停用 / 没带 / 格式不对 → **一律 401 同一句文案**，
+ *     不给探测者区分「有没有这把」「是不是被禁了」。
+ *   - **余额只给额度这一件事**：limit / spent / remaining / percent / blocked。
+ *     全站账单、充值流水、上游地址、同账号其它 key 明细一概不出现。
+ *     用量部分（usage）也只含这一把 key 自己的调用，不含账号级合计。
+ *   - 本路由**不 import** requireApiUser / requireApiAdmin：它没有用户身份，
+ *     硬塞登录校验只会让人误以为这是登录态接口。
+ */
+
+/** 每把 key 每分钟最多查 60 次；进程内计数，多实例各数各的（原因见 ratelimit.ts） */
+const LIMIT_PER_MINUTE = 60;
+
+function unauthorized() {
+  // 不存在和已停用共用这一条：别让人靠报错文案猜出哪把 key 还在
+  return Response.json({ error: "invalid or missing relay key" }, { status: 401 });
+}
+
+export async function GET(req: NextRequest) {
+  if (!statsEnabled()) {
+    return Response.json(
+      { error: "stats disabled", detail: "SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY 未配置" },
+      { status: 503 },
+    );
+  }
+
+  const token = (readRelayKey(req.headers) ?? "").trim();
+  if (!token || !looksLikeKey(token)) return unauthorized();
+
+  let key: Awaited<ReturnType<typeof findKeyByToken>>;
+  try {
+    key = await findKeyByToken(token);
+  } catch (e) {
+    // 查库失败也走 401 的文案但记日志：对外不泄露内部状态
+    console.error("[balance] 校验密钥失败:", (e as Error).message);
+    return unauthorized();
+  }
+  // 不存在、或已被停用，一律 401（停用等于「这把不带路了」）
+  if (!key || key.status !== "active") return unauthorized();
+
+  // 到这一步 key 是有效的，才开始计数：
+  // 拿乱码来刷的人连一个计数桶都占不到，也就刷不了别人的额度
+  const limit = hitRateLimit(`balance:${key.id}`, LIMIT_PER_MINUTE);
+  if (!limit.allowed) {
+    return Response.json(
+      { error: "too many requests", detail: `每分钟最多 ${LIMIT_PER_MINUTE} 次，${limit.resetInSeconds} 秒后再试` },
+      { status: 429, headers: { "Retry-After": String(limit.resetInSeconds) } },
+    );
+  }
+
+  // days 只认 1/7/30：免登录接口不给任意窗口，避免有人拿它当全量导出用
+  const rawDays = req.nextUrl.searchParams.get("days");
+  const days =
+    rawDays == null || rawDays === ""
+      ? 7
+      : (KeyUsageDays as readonly number[]).includes(Number(rawDays))
+        ? Number(rawDays)
+        : null;
+  if (days === null) {
+    return Response.json({ error: "days 只能是 1、7、30" }, { status: 400 });
+  }
+
+  try {
+    // 余额和用量互不依赖，并发发出
+    const [balance, usage] = await Promise.all([balanceOfKey(key), loadKeyUsage(key, days)]);
+    const res = Response.json({ balance, usage });
+    // 余额随时会变（一次调用就少一点），短缓存即可，别让监控狂刷数据库
+    res.headers.set("Cache-Control", "private, max-age=15");
+    return res;
+  } catch (e) {
+    return Response.json({ error: "查询失败", detail: (e as Error).message }, { status: 500 });
+  }
+}

@@ -1,4 +1,3 @@
-import { RELAY_TARGET } from "@/lib/config";
 import HomeActions from "./_components/HomeActions";
 import { currentUser } from "./_components/session.server";
 
@@ -58,8 +57,13 @@ export default async function Home() {
       )}
 
       <h2 style={{ fontSize: 17, marginTop: 32 }}>调用方式</h2>
+      {/*
+        示例里的地址必须是**本站**，绝不能拼 RELAY_TARGET：
+        上游地址属于服务端配置，谁都不该从首页看到（2026-12-01 发现首页一直在显示上游域名）。
+        这里写死成自己的域名，不读任何环境变量，换上游也不会漏。
+      */}
       <pre style={boxStyle}>
-{`curl ${RELAY_TARGET}/v1/chat/completions \\
+{`curl https://olysad-relay.site/v1/chat/completions \\
   -H "X-Relay-Key: sk-oly-你的密钥" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"...","messages":[...]}'`}
