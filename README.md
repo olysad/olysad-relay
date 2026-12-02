@@ -59,9 +59,10 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 | --- | --- |
 | 调 API、传图片、接入客户端 | 本文「调用方式」「传图片」 |
 | 部署到 Vercel、开管理员、配域名 | 本文「部署」 |
-| 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) || 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
+| 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) |
+| 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
 | 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
-| 要做「兑换码自助提额」（规划中，未实施） | [docs/QUOTA.md](docs/QUOTA.md) 最后一节 |
+| **看以后想做成什么样（未实施）** | [docs/V2.md](docs/V2.md) |
 | **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
 | 搞懂代码结构、模块依赖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | 动手前扫一眼别踩已知的坑 | [docs/PITFALLS.md](docs/PITFALLS.md) |
