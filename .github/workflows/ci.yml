@@ -1,0 +1,72 @@
+name: CI
+
+# 只做检查（类型 / 单元测试 / 构建），不含任何部署步骤。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# 同一分支上有新推送时，取消还在跑的旧任务
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: typecheck / test / build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # 构建期占位值，全是空串或假值，不含任何真实密钥。
+      # src/lib/config.ts 读不到 SUPABASE_* 时只是让 statsEnabled() 返回 false，
+      # 不会抛错；所有页面和路由都标了 force-dynamic，next build 阶段既不渲染
+      # 页面也不访问数据库。这里显式给出空值，是为了防止将来有人加了
+      # 「缺变量就在模块顶层抛错」的校验时，CI 变成不可诊断的失败。
+      SUPABASE_URL: ""
+      SUPABASE_SERVICE_ROLE_KEY: ""
+      SESSION_SECRET: ci-test-only
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 包管理器固定用 pnpm（仓库里是 pnpm-lock.yaml，lockfileVersion 9.0）。
+      # 顺序有讲究：pnpm/action-setup 必须在 setup-node 之前，
+      # 因为 setup-node 的 `cache: pnpm` 要先能执行 pnpm 才能算出 store 路径。
+      # 不用 corepack：corepack 依赖 package.json 里的 packageManager 字段，
+      # 本项目没有那个字段（本轮也不改 dependency 之外的内容）。
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      # Node 固定 22：package.json 的 engines 是 >=20.9.0（部署运行时的下限），
+      # 但直接跑 TypeScript 测试文件需要更新的 Node —— 原生 type stripping
+      # (--experimental-strip-types) 要 22.6+。本项目测试实际走 tsx loader
+      # （见 package.json 的 "test"），Node 20.9 也能跑；CI 仍然固定 22，
+      # 是为了让「本机 / CI」的 Node 主版本行为一致，避免只在某个版本上出现的
+      # 解析差异。engines 因此不需要抬高，部署侧不受影响。
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      # 单元测试只覆盖 src/lib 里不碰数据库的纯函数
+      # （stream.usageFromJson / pricing.round6 / quota.isOverLimit）。
+      # 全程无网络请求、无数据库连接、不 mock 任何东西：
+      # 被测模块的导入链顶层没有副作用，Supabase 客户端是懒创建的。
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build

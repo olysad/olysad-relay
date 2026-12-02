@@ -3,6 +3,22 @@
 AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用户密钥、用量统计、
 **按账号计费限额**和管理控制台。
 
+> **2026-12-02 第二轮：会话撤销 / 审计 / 跨实例限流**
+>
+> 1. **会话可撤销**：`relay_users.session_version` 签进 Cookie，回库不一致就作废。
+>    改密码会让该账号所有已登录设备立即掉线；管理员可在用户管理里「下线」，
+>    用户可在控制台「退出所有设备」。不用再等 7 天自然过期。
+> 2. **审计日志**：建号、改密、改角色、封禁、改限额、删号、改站点设置、调账、
+>    改单价、应用费率、登录与强制下线全部留痕（表 `relay_audit_log`，
+>    管理页「审计」Tab 可查）。**不记**密码、上游密钥、请求头值。
+> 3. **跨实例限流**：已验证密钥的转发和 `/api/balance` 改用数据库共享计数
+>    （原子 RPC），多实例不再「各数各的」；无效密钥与登录仍用进程内计数
+>    （攻击面路径不写库）。可用 `RATE_LIMIT_BACKEND=memory` 强制回内存实现。
+> 4. **`/api/balance` 也查封禁**：被封账号拿密钥查余额同样 401，和转发、登录对齐。
+> 5. **CI + 纯函数测试**：GitHub Actions 跑 typecheck / test / build。
+>
+> 迁移 `20261207` / `20261208` / `20261209` 要**先跑、再部署**，见「升级须知」。
+
 > **2026-12-02 计费加固（六项）**
 >
 > 1. **删密钥不再清零已花额度**：`relay_usage` 现在记 `user_id`，限额按账号求和。
@@ -78,6 +94,7 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 | 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) |
 | 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
 | 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
+| 查审计日志 / 加审计动作 | [docs/AUDIT.md](docs/AUDIT.md) |
 | **看以后想做成什么样（未实施）** | [docs/V2/](docs/V2/)（支付 / 兑换码两个方案） |
 | **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
 | 搞懂代码结构、模块依赖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
@@ -253,6 +270,9 @@ curl https://你的域名/v1/chat/completions \
 | `20261204_limit_no_unlimited.sql` | 取消「null = 不限」：回填 null → 0，列改 `not null default 0` | **所有人**（不跑的话新语义不生效；跑了之后所有「不限」账号都会变成 $0） |
 | `20261205_user_ban.sql` | `relay_users` 加 `status`（`active` / `banned`）+ 约束 + 部分索引 | **所有人**（不跑的话封禁功能没有这一列；代码会按 `active` 兼容，但封了不生效） |
 | `20261206_usage_user_estimate.sql` | `relay_usage` 加 `user_id`（归属账号，删 key 不清零）+ `estimated_usd`（无 usage 占位）+ 索引，并回填 `user_id` | **所有人**（不跑的话限额按 `user_id` 查不到记录、等同于全站放开；代码写新列会静默丢记录） |
+| `20261207_session_version.sql` | `relay_users` 加 `session_version`（改密 / 强制下线让旧会话立即失效） | **所有人**（不跑的话代码 select 这一列会 500，登录都进不去） |
+| `20261208_audit_log.sql` | 新建 `relay_audit_log`（管理操作审计）+ 索引 | **所有人**（不跑的话审计写失败被吞，只是没有日志） |
+| `20261209_rate_limits.sql` | 新建 `relay_rate_limits` + 原子计数函数 `relay_rate_limit_hit` | **所有人**（不跑的话数据库限流降级回进程内，多实例仍各数各的） |
 
 > ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
 > 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。

@@ -47,7 +47,8 @@ src/
     ├── apiAuth.ts    # 接口鉴权（requireApiUser / requireApiAdmin）
     ├── keys.ts       # relay_keys 表：生成 / 查找 / 停用；鉴权时连带查账号是否被封
     ├── settings.ts   # relay_settings：上游密钥（加密）、单价数据源、服务费阶梯
-    ├── ratelimit.ts  # 进程内限流（免登录接口用）
+    ├── ratelimit.ts  # 限流：已验证密钥走数据库共享计数，攻击面路径用进程内
+    ├── audit.ts      # 管理操作审计（旁路写 relay_audit_log，失败不影响业务）
     ├── billing.ts    # 账单流水（展示用最近 100 条 / 合计用全量分页）
     ├── meter.ts      # 调用金额结算（单价优先，差值兜底；无 usage 先估算占额）
     ├── pricing.ts    # 模型单价表 + 按 token 算金额 + 无 usage 的粗估
@@ -123,12 +124,17 @@ types.ts        ← 只放共享类型，谁都能依赖它，它不依赖任何
    ↑  ↑
 auth.ts  users.ts        auth 只管哈希/签名，users 只管表，互不认识
    ↘   ↙
-session.ts       ← 唯一编排层：验签（auth）+ 查库（users）
+session.ts       ← 唯一编排层：验签（auth）+ 查库（users）+ 比对 session_version
       ↑
 apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 ```
 
 - **`auth.ts` 不许 import `users.ts`**，**`users.ts` 不许 import `session.ts`**，方向永远朝上。
+- **会话撤销是「验签 + 回库」的附加一步**：Cookie 里签了 `session_version`，
+  `session.ts` 回库比对；改密 / 强制下线时 `users.ts` 把版本 +1。判定逻辑仍然只有
+  `session.ts` 一处，`auth.ts` 只负责把数字签进去/取出来。
+- **审计是旁路，不在任何判定链上**：路由在业务成功后调 `audit.ts`，它只写表、
+  吞掉所有异常；不能让它反向被业务模块 import（否则会成环，也会诱导把审计塞进判定）。
 - **账号状态抽成了独立模块 `userStatus.ts`**（2026-12-02）：转发鉴权（`keys.ts`）要判断
   「这把密钥的主人是不是被封了」，账号模块（`users.ts`）也要用同一套规则。
   一开始把函数写在 `users.ts` 里，等于让 `keys.ts` 被迫依赖账号模块——两个平行的领域
