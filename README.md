@@ -62,7 +62,7 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 | 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) |
 | 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
 | 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
-| **看以后想做成什么样（未实施）** | [docs/V2.md](docs/V2.md) |
+| **看以后想做成什么样（未实施）** | [docs/V2/](docs/V2/)（支付 / 兑换码两个方案） |
 | **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
 | 搞懂代码结构、模块依赖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | 动手前扫一眼别踩已知的坑 | [docs/PITFALLS.md](docs/PITFALLS.md) |
