@@ -5,7 +5,8 @@
 > 官方文档已通读并核对：<https://guide.afdian.com/creator/developer.md>。
 >
 > **实测进度**：L1 签名/凭据 ✅、L2 接口结构 ✅、L3 付款页预填 ✅、
-> **L4 真金实付与回调 ⏸（缺能付款的第二账号）**。见「[实测记录](#实测记录2026-12-02)」。
+> **L4 真金实付与回调 ⏸（被平台规则挡住：禁止自付 + 未认证不能配 Webhook，等认证）**。
+> 见「[实测记录](#实测记录2026-12-02)」。
 >
 > 相关：[支付方案](PAYMENT.md)（天一支付，**已放弃**）、[兑换码方案](REDEEM.md)、
 > [限额模型](../QUOTA.md)、[站点接口](../WEB.md)。
@@ -99,16 +100,25 @@ https://afdian.com/order/create?user_id=<创作者user_id>
    `is_custom(){ return !this.is_cart && !this.cart_order_no && (!this.plan || !this.plan.plan_id) }`。
    所以「自选金额」链接就是 `order/create?user_id=<创作者>`，**不需要 plan_id**。
 
-### L4 真金实付 + 回调 ⏸
+### L4 真金实付 + 回调 ⏸（2026-12-02 实测：被平台规则挡住）
 
-**未完成**。卡点：爱发电不允许自己给自己发电，需要一个能付款的第二账号。
+两条路都实际试过，**都不是技术问题，是平台规则**：
+
+| 尝试 | 结果 |
+| --- | --- |
+| 用创作者本人账号给自己发电 ¥1 | **被拒**：爱发电禁止自己给自己发电 |
+| 未认证状态下配置 Webhook 通知地址 | **被拒**：未认证创作者不能配 Webhook |
+
+**结论：L4 必须等创作者认证通过（约 2 个工作日），并且需要第二账号付款。**
 
 已就绪的部分：
 
-- 接收端：本机 `cloudflared` 临时隧道 + 只记录不处理的小 HTTP 服务，
-  公网自检通过（`GET /healthz` 经 Cloudflare 回源正常，能收 POST 并记原始 headers/body）。
-- 仍有待实测的：真实回调体的 `ext` / `custom_order_id` / `sign` 有没有；
-  `query-order` 回查能不能带回归户信息；`per_month` 换算成 `total_amount` 的实际结果。
+- 接收端已验证：本次用 `localhost.run` 免费 SSH 隧道 + 只记录不处理的小 HTTP 服务，
+  公网自检通过（`GET /healthz` 经公网回源正常，能收 POST 并记录原始 headers/body）。
+  cloudflared 也验证过能用，只是 GitHub 直连下载慢（国内建议用镜像）。
+- 认证 + 第二账号到位后一次就能验完：配置 Webhook 时自动触发的**测试订单推送**
+  （订单号 `202106232138371083454010626`）、`sign` / `custom_order_id` 是否在报文里、
+  `per_month` → `total_amount` 的实际换算。
 
 ## 链路
 
@@ -139,9 +149,10 @@ Webhook 丢了也不会丢钱。
 1. **`custom_order_id`（顺滑版，首选）**：relay 生成链接时把
    `custom_order_id=relay:<uid>:<nonce>` 拼进去，回调带回后直接解析出用户。
    用户完全无感，不用另外填备注。
-   > **L3 已确认前端会提交它**（URL 参数 → 下单接口 `create-order`）；
-   > **但爱发电后端是否把它存下来、webhook / `query-order` 是否带回，仍待 L4 实测**。
-   > 不带回就退回第 2 种（备注码）。
+   > **L3 已确认前端会提交它**；**社区实证真实回调里也带它**
+   > （2023 年 Kook 机器人教程、nonebot 适配器的 `Order` 模型都有 `custom_order_id`），
+   > 所以 webhook 侧基本可以放心。剩下只有 `query-order` 查单接口是否也带回它，
+   > 待认证后实测确认。
 2. **备注码（兜底）**：用户在 `/console` 看到专属备注码（如 `REL-8X2K`），
    发电时填进「订单留言」（`remark`），回调里带回来归户。
    > **`remark` 已实测可用**：URL 里的 `remark` 会预填留言框（L3），
@@ -155,6 +166,20 @@ Webhook 丢了也不会丢钱。
 >
 > `custom_order_id` 的 `nonce` 要**一次性**：和订单行一起落库，用过即作废，
 > 防止有人拿旧链接反复下单（虽然每笔都要真金白银，但归户会乱）。
+
+## 自己给自己充值（创作者本人）
+
+创作者本人可能同时是 relay 的付费用户，但**不能用自己的爱发电账号给自己发电**
+（2026-12-02 实测被拒）。三种场景分开处理：
+
+| 场景 | 做法 |
+| --- | --- |
+| 创作者想给自己的 relay 账号加额度 | **不走爱发电**：直接 `/admin` 改限额——省平台手续费，也不绕一圈 |
+| 需要一笔真实订单来测试 | 借第二账号（小号 / 朋友）付 ¥1 |
+| 外部用户充值 | 正常走爱发电，不受影响 |
+
+> 归户按 relay 的 `user_id`，付款人是谁不影响；「自充」没有技术障碍，
+> 纯粹是平台不允许同一人付款。
 
 ## 顺滑版：从 relay 直达付款页（预填已实测）
 
@@ -214,14 +239,26 @@ https://afdian.com/order/create
 ## 金额换算
 
 - 用户付**人民币**，入账是**美元额度**（`credit_limit_usd`）。
-- 汇率是**服务端常量**：`AFDIAN_CNY_PER_USD`（例如 `7.2`）。
-- 到账额度 = `total_amount_cny / AFDIAN_CNY_PER_USD`，**向下取整到 4 位小数**
+- **汇率必须实时联网查，不能写死常量**（2026-12-02 定）。
+
+### 汇率怎么取
+
+| 项 | 做法 |
+| --- | --- |
+| 数据源 | `api.frankfurter.app`（欧洲央行，免费无 key）或 `api.exchangerate-api.com/v4`（免费无 key）。**`open.er-api.com` 国内访问返回空，别用** |
+| 取数时机 | 用户点「去支付」时查一次，**把汇率写进订单行快照** |
+| 缓存 | 5 分钟（存 `relay_settings`），防刷接口、扛回调并发 |
+| 入账依据 | **用下单时的快照**，不用回调时的汇率——否则付款前后汇率一动，账对不上 |
+| 失败降级 | 用最近一次成功值；超过 24h 没更新就**拒绝新下单 + 告警**，不能拿旧汇率糊弄 |
+
+- 到账额度 = `total_amount_cny / rate_usd_cny`，**向下取整到 4 位小数**
   （给用户的数量宁少勿多，避免浮点误差多送）。
+- 订单表必须记 `rate_usd_cny` / `rate_source` / `rate_at`，审计可查。
 - 定价时要把**爱发电抽成**算进去（以平台实际费率为准），否则收 ¥7.2 到账 1 美元
   实际净收不足 1 美元，越充越亏。
 - 最小金额：建议设 **¥10 起**（小额手续费不划算，退款也麻烦）。
 
-> 汇率写死在服务端，**绝不能让前端传**。用户看到的只是预览，入账金额以回调为准。
+> 汇率只在服务端取，**绝不能让前端传**。用户看到的只是预览，入账金额以订单快照为准。
 
 ## 数据模型（预估，未建）
 
@@ -233,6 +270,9 @@ create table if not exists public.relay_afdian_orders (
   user_id         bigint      references public.relay_users(id) on delete set null,
   remark          text,                              -- 订单留言（归户码）
   total_amount_cny numeric(12,2) not null,           -- 真实付款金额
+  rate_usd_cny    numeric(10,6),                     -- 下单时的汇率快照
+  rate_source     text,                              -- 汇率来源（frankfurter / exchangerate-api）
+  rate_at         timestamptz,                       -- 汇率取数时间
   credited_usd    numeric(12,4),                     -- 换算后的美元额度
   status          text        not null default 'pending'
                   check (status in ('pending','credited','ignored','refunded')),
@@ -268,10 +308,13 @@ create table if not exists public.relay_afdian_orders (
 ⑥ 返回 {"ec":200,"em":""}
 ```
 
-> **先回查、再入账**是硬要求。Webhook 请求本身没有签名（官方示例里没有 `sign`），
-> 伪造一个 POST 很容易；但 API 回查需要 md5 签名，伪造不了。
-> 社区适配器提到 2025-07 起回调带 `sign`（RSA-SHA256），如果线上确实带了，
-> 可以再加一道验签，但**不能省掉回查**。
+> **验签 + 回查，两道都要**（2026-12-02 查证）：
+>
+> - **2025-07-01 起，Webhook 推送携带 `sign`**，RSA-SHA256（PKCS#1 v1.5）。
+>   签名原文 = `out_trade_no + user_id + plan_id + total_amount` 直接拼接，
+>   平台公钥公开（nonebot 适配器内置了官方公钥），可本地验签。
+> - 有 `sign` 时验签就能防伪造；**但旧版推送没有 `sign`**，仍必须回查。
+> - 两者不冲突：验签防伪造，回查防漏单、对账用。上线后都做。
 
 ## 幂等与并发
 
@@ -299,10 +342,11 @@ create table if not exists public.relay_afdian_orders (
 ## 环境变量
 
 ```
-AFDIAN_USER_ID=...            # 开发者后台的 user_id
-AFDIAN_TOKEN=...              # 开发者后台生成的 API Token
-AFDIAN_CNY_PER_USD=7.2        # 人民币→美元的固定换算常量
-AFDIAN_WEBHOOK_PUBLIC_KEY=... # 可选：若回调带 sign，填平台 RSA 公钥
+AFDIAN_USER_ID=...              # 开发者后台的 user_id
+AFDIAN_TOKEN=...                # 开发者后台生成的 API Token
+AFDIAN_RATE_SOURCE=frankfurter  # 汇率源：frankfurter / exchangerate-api
+AFDIAN_RATE_CACHE_SECONDS=300   # 汇率缓存秒数，默认 5 分钟
+AFDIAN_WEBHOOK_PUBLIC_KEY=...   # Webhook 验签公钥（2025-07 起回调带 sign，RSA-SHA256）
 ```
 
 > 本地凭据在 `/root/workspace/secrets/afdian.ini`（`user_id` + 付款页 URL + 汇率）
@@ -316,6 +360,10 @@ AFDIAN_WEBHOOK_PUBLIC_KEY=... # 可选：若回调带 sign，填平台 RSA 公�
 
 - **用户侧门槛**：需要手机号/邮箱验证（自动建号）+ 微信/支付宝付款；
   海外用户只能走爱发电官方管理员代付，**不纳入自动链路**。
+- **不能自付**：创作者本人账号无法给自己发电（2026-12-02 实测被拒），
+  测试和自充都得另找账号；自充直接走 `/admin`。
+- **认证门槛**：未认证不能配置 Webhook（2026-12-02 实测被拒），
+  上线前必须先过创作者认证，否则回调链路根本配不上。
 - **平台抽成**：具体费率以爱发电后台为准，定价时必须算进去。
 - **平台风险**：爱发电是第三方平台，有备案（琼ICP备18001024号-1），
   但仍有平台侧改规则/冻结/提现 delay 的可能；**资金在平台侧，不在我们这**。
@@ -336,7 +384,7 @@ AFDIAN_WEBHOOK_PUBLIC_KEY=... # 可选：若回调带 sign，填平台 RSA 公�
 
 ## 上线前逐条确认
 
-- [ ] 爱发电创作者主页已认证（未认证的搜不到）
+- [ ] 爱发电创作者主页已认证（未认证的搜不到，**也不能配 Webhook**——2026-12-02 实测）
 - [ ] 已开启「自定义金额发电」
 - [x] **付款页预填已验（2026-12-02）**：打开
       `order/create?user_id=...&custom_price=1.00&remark=REL-TEST`
