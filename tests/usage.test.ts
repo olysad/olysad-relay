@@ -5,9 +5,12 @@
  * 三种 usage 形状。少认一种，那次调用的 token 就是 0，金额直接漏掉。
  *
  * 导入说明：stream.ts 没有任何外部依赖，用相对路径直接导入即可。
- * 路径不写 .ts 扩展名 —— 一是 tsc（moduleResolution: bundler）和 tsx 都认这种写法，
- * 二是与 src/lib 内部相互导入的风格一致（那些也是无扩展名的，Node 原生 ESM 解析不了，
- * 所以本项目的测试统一通过 tsx 运行，见 package.json 的 "test"）。
+ * 路径不写 .ts 扩展名 —— 一是 tsc（moduleResolution: "bundler"）认这种写法，
+ * 二是与 src/lib 内部相互导入的风格一致（那些也是无扩展名的）。
+ * Node 原生 ESM 解析不了无扩展名的相对导入，所以 package.json 的 "test"
+ * 会先 --import ./tests/register-ts.mjs，注册 tests/resolve-ts.mjs 里那个
+ * 只做扩展名补全的解析钩子；类型本身由 Node 内置的 type stripping 处理，
+ * 不依赖 tsx / ts-node / jest。
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";

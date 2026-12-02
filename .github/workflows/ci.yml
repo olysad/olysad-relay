@@ -36,19 +36,20 @@ jobs:
       # 包管理器固定用 pnpm（仓库里是 pnpm-lock.yaml，lockfileVersion 9.0）。
       # 顺序有讲究：pnpm/action-setup 必须在 setup-node 之前，
       # 因为 setup-node 的 `cache: pnpm` 要先能执行 pnpm 才能算出 store 路径。
-      # 不用 corepack：corepack 依赖 package.json 里的 packageManager 字段，
-      # 本项目没有那个字段（本轮也不改 dependency 之外的内容）。
+      # 不用 corepack：corepack 要靠 package.json 里的 packageManager 字段定版本，
+      # 本项目没有那个字段，本轮对 package.json 的改动也只限于 scripts，所以在这里写死版本。
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
           version: 11
 
-      # Node 固定 22：package.json 的 engines 是 >=20.9.0（部署运行时的下限），
-      # 但直接跑 TypeScript 测试文件需要更新的 Node —— 原生 type stripping
-      # (--experimental-strip-types) 要 22.6+。本项目测试实际走 tsx loader
-      # （见 package.json 的 "test"），Node 20.9 也能跑；CI 仍然固定 22，
-      # 是为了让「本机 / CI」的 Node 主版本行为一致，避免只在某个版本上出现的
-      # 解析差异。engines 因此不需要抬高，部署侧不受影响。
+      # Node 固定 22。
+      # package.json 的 engines 是 >=20.9.0，那是**部署运行时**的下限（Next 15 的要求），
+      # 但跑本仓库的测试需要 22.6+：测试直接用 Node 内置的 TypeScript type stripping
+      # (--experimental-strip-types) 执行 tests/*.test.ts，这个能力 Node 22.6 才有。
+      # 没有为此抬高 engines —— 生产部署不需要跑测试，抬高只会无谓地限制部署环境。
+      # 这里固定主版本 22（而不是 24）是为了让 CI 与「最低可跑测试的版本线」保持贴近，
+      # 本机 Node 24 与 Node 22 均已实测通过同一套测试。
       - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
@@ -61,10 +62,16 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-      # 单元测试只覆盖 src/lib 里不碰数据库的纯函数
+      # 单元测试：node:test + node:assert/strict，只覆盖 src/lib 里不碰数据库的纯函数
       # （stream.usageFromJson / pricing.round6 / quota.isOverLimit）。
-      # 全程无网络请求、无数据库连接、不 mock 任何东西：
-      # 被测模块的导入链顶层没有副作用，Supabase 客户端是懒创建的。
+      #
+      # 全程无网络请求、无数据库连接、不 mock 任何东西：被测模块的导入链顶层没有副作用，
+      # Supabase 客户端是懒创建的（adminClient() 只在真的查库时才 new），测试里一次都没调用。
+      #
+      # 运行时没有引入 tsx / ts-node / jest：类型由 Node 内置 type stripping 处理，
+      # src/lib 内部那种无扩展名的相对导入（bundler 风格）由 tests/resolve-ts.mjs
+      # 这个只做「扩展名补全」的 ESM resolve 钩子解决，见该文件顶部注释。
+      # 这样 devDependencies 和 pnpm-lock.yaml 都不需要为测试发生任何变化。
       - name: Test
         run: pnpm test
 
