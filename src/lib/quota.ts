@@ -1,12 +1,11 @@
 import { adminClient } from "./supabase";
 import { statsEnabled } from "./config";
-import { keyIdsOfUser } from "./keys";
 
 /**
  * 用户用量限额。
  *
  * 业务规则（2026-12 定，2026-12-01 收紧一次）：
- *   - 限额是**账号级**的，按这个账号**所有密钥加起来花了多少**算；
+ *   - 限额是**账号级**的，按这个账号**所有调用加起来花了多少**算；
  *   - 单位是美元，管理员在 /admin「用户管理」里逐个设；
  *   - **没有「不限」了**：留空 = 0，也就是一律拦。新账号默认也是 0（见 users.adminCreateUser）。
  *     以前 null 表示「不限」，那等于「忘了设 = 无限花」，容易出事故，已经取消；
@@ -14,77 +13,118 @@ import { keyIdsOfUser } from "./keys";
  *     所以 4.9 / 5 时下一笔照常放行（可能到 5.1），从再下一笔起暂停；
  *   - 累计口径**不按时间窗口、不自动清零**，管理员改限额就是唯一的重置手段。
  *
- * 钱从哪里来：只算 relay_usage 里 **已经登记了金额** 的记录（cost_usd not null）。
- * 没配单价的调用在管理员刷新账单前一直是「待定」，这时它还没贡献花费——
- * 于是限额判断会宽松一点，但不会误伤（宁可晚拦，不乱拦）。
+ * 钱跟着账号走（2026-12-02 改）：直接按 relay_usage.user_id 求和，**不再经过密钥**。
+ * 以前是「先查这个人名下现存的密钥 id，再按 key_id in (...) 求和」——
+ * 但 relay_usage.key_id 是 on delete set null，用户删掉密钥后那些历史金额就脱离了，
+ * 已花直接归零，删一把建一把就能无限刷。现在记录上带 user_id，删 key 不影响累计。
+ *
+ * 金额口径：cost_usd 优先，没有就取 estimated_usd，都没有按 0。
+ * estimated_usd 是「没有 usage 时的临时估算」，**只用于限额**，不代表正式金额；
+ * 等 meter 结算出真实 cost_usd 会清掉它。这样无 token 的成功调用也不会在限额上白嫖。
+ * 注意 cost_usd 为 0 是合法值（免费模型 / 正好抵扣到 0），必须用 null 判断而不是真值判断。
  *
  * **读失败按 0（一律拦）**：以前是「读不到就当不限」，那等于一查库出错全站放开。
  * 现在反过来——查不到限额就不给花。代价是 Supabase 抽风的那段时间全站 402，
  * 这个取舍是明示接受的（见 README「读不到限额就一律拦」）。
  * 注意「没配 Supabase」是另一回事：那时整个统计功能没开，转发按 statsEnabled() 走老路。
  *
- * 依赖方向：quota → keys / supabase / config，单向，不成环（不 import 账单/计量模块）。
- * 「这个人名下有哪些密钥」交给 keys.keyIdsOfUser：relay_keys 表只有 keys.ts 该知道怎么查。
+ * 依赖方向：quota → supabase / config，单向，不成环（不 import 账单/计量模块）。
+ * 也不再 import keys：限额只认账号，不需要知道这个人现在还有没有密钥。
  */
 
 /**
- * 分页拉全「有金额的调用记录」，按页回调。
+ * 分页拉全调用记录，按页回调。
  *
- * 为什么必须分页：PostgREST 单次查询有行数上限（低档项目 500 行），
- * 不翻页就会**静默截断**——少读的那些记录金额直接不算。
+ * 为什么必须分页：PostgREST 单次查询有行数上限（Supabase 默认 max-rows 1000，
+ * 低档项目还可能更小），不翻页就会**静默截断**——少读的那些记录金额直接不算。
  * 在「限额」这种拿钱做判断的地方，截断 = 让人超支，比报错危险得多。
  * 这个坑 pricing.ts 也踩过（单价表 500+ 条只读到前 500）。
  *
- * filter 可选，用来收窄到某个账号名下的密钥；不给就是全部记录（批量统计用）。
+ * 结束条件用「这一页是空」而不是「这页不满 1000」：前者不依赖 max-rows 的具体值。
+ * 如果哪天 Supabase 把 max-rows 调到比 1000 更小，`rows.length < PAGE_SIZE` 会在第一页
+ * 就误判「读完了」，剩下的金额全部漏掉；空页判定只多查一次，结果一定完整。
+ *
+ * userId 可选：给了就只算这个账号（单账号限额）；不给就是全表（管理页批量统计）。
  * 硬上限只是防御：真到了说明数据量异常，记一行日志而不是静默给个错数。
  */
 const PAGE_SIZE = 1000;
 const HARD_CAP = 2_000_000;
 
+interface CostRow {
+  id: number;
+  user_id: number | string | null;
+  cost_usd: number | string | null;
+  estimated_usd: number | string | null;
+}
+
+/**
+ * 一条记录参与限额的金额。
+ *
+ * 顺序：cost_usd → estimated_usd → 0。
+ * 两个字段都要用 `!= null` 判断：0 是合法金额（免费模型、精确抵扣到 0），
+ * 用 `||` 会把它当空值、错误地落到下一档，限额就被少算了。
+ */
+function rowCost(r: CostRow): number {
+  if (r.cost_usd != null) return Number(r.cost_usd);
+  if (r.estimated_usd != null) return Number(r.estimated_usd);
+  return 0;
+}
+
 async function sumCostPages(
-  filter: { keyIds: number[] } | null,
-  onRow?: (keyId: number, cost: number) => void,
+  userId: number | null,
+  onRow?: (userId: number, cost: number) => void,
 ): Promise<number> {
   let total = 0;
-  for (let from = 0; from < HARD_CAP; from += PAGE_SIZE) {
+  let from = 0;
+  while (from < HARD_CAP) {
     let q = adminClient()
       .from("relay_usage")
-      .select("id,key_id,cost_usd")
-      .not("cost_usd", "is", null)
+      .select("id,user_id,cost_usd,estimated_usd")
+      // 两个金额都空的记录贡献是 0，取回来也没用；过滤掉能少扫很多行，
+      // 也正好匹配迁移里建的 relay_usage_user_cost_idx 部分索引（谓词就是这个 or）。
+      .or("cost_usd.not.is.null,estimated_usd.not.is.null")
       .order("id", { ascending: true })
       // range 是闭区间 [from, to]，所以减 1；order 固定成 id 才能保证翻页不重不漏
       .range(from, from + PAGE_SIZE - 1);
-    if (filter) q = q.in("key_id", filter.keyIds);
+    if (userId != null) q = q.eq("user_id", userId);
 
     const { data, error } = await q;
     if (error) throw new Error(error.message);
-    const rows = (data ?? []) as { id: number; key_id: number | string | null; cost_usd: number | string | null }[];
+    const rows = (data ?? []) as CostRow[];
     for (const r of rows) {
-      const cost = Number(r.cost_usd ?? 0);
+      const cost = rowCost(r);
       total += cost;
-      if (onRow) onRow(Number(r.key_id), cost);
+      if (onRow) {
+        // user_id 为 null 的老记录（全局令牌时代）没法归属到人，批量统计里跳过
+        if (r.user_id == null) continue;
+        const uid = Number(r.user_id);
+        if (Number.isFinite(uid)) onRow(uid, cost);
+      }
     }
-    if (rows.length < PAGE_SIZE) return total;
+    if (rows.length === 0) return total;
+    // 前进量按**实际拿到的行数**走：PostgREST 的 max-rows 可能比 PAGE_SIZE 小，
+    // 写死 `from += PAGE_SIZE` 会把中间那一段（501..1000）直接跳过——静默漏钱。
+    from += rows.length;
   }
   console.error(`[quota] relay_usage 超过 ${HARD_CAP} 行，统计可能不准`);
   return total;
 }
 
 /**
- * 已经花掉多少（美元），算这个账号所有密钥。
+ * 已经花掉多少（美元），算这个账号。
  *
- * 两步查：先拿密钥 id 列表（每人最多 5 把），再按 in 分页取金额求和。
- * 一把密钥都没有直接返回 0——`.in("key_id", [])` 在有的 PostgREST 版本上
- * 会变成「不过滤」，那样就把全站的花费算到这个人头上了，必须提前返回。
+ * 直接按 user_id 分页求和，**不经过密钥表**：删掉密钥后历史记录仍带着 user_id，
+ * 金额继续算在这个账号头上，不会因为「一把密钥都没有」而清零。
  *
  * **结果缓存 2 秒（2026-12-01 加）**：这个函数在**每次转发前**都要跑一遍，
- * 要分页扫整张金额表，是全站最贵的查询之一。被脚本高频调用时会把 Supabase
+ * 要分页扫整个账号的记录，是全站最贵的查询之一。被脚本高频调用时会把 Supabase
  * 拖垮（也就拖垮所有调用方的转发）。限额判定对 2 秒的延迟不敏感——
  * 「允许最后一笔超额」本来就是调用前查、调用后记账，允许的余量远大于 2 秒内花掉的钱。
  *
  * 缓存键是 userId；放进全局 Map（同一实例内的请求共享）。容量有上限，
  * 超了整表清空（简单可靠，账不会算错，只是多查几次）。
  * 失败**不**写缓存：查库失败必须下一次重新查，不能把「读失败」固化 2 秒。
+ * 0 也照常缓存：现在 0 是「这个账号真没花过」，不再有「刚建号还没密钥」那种要绕开的情况。
  */
 const SPENT_TTL_MS = 2000;
 const SPENT_CACHE_MAX = 5000;
@@ -95,12 +135,7 @@ export async function spentByUser(userId: number): Promise<number> {
   const hit = spentCache.get(userId);
   if (hit && Date.now() - hit.at < SPENT_TTL_MS) return hit.usd;
 
-  const ids = await keyIdsOfUser(userId);
-  // 一把都没有直接返回 0，**不进缓存**：这通常是「刚建号还没建密钥」，
-  // 建完密钥立刻就该能算，不该被缓存的 0 卡 2 秒（0 会让判断更宽松，宁可别缓存）。
-  if (!ids.length) return 0;
-
-  const usd = round2(await sumCostPages({ keyIds: ids }));
+  const usd = round2(await sumCostPages(userId));
   if (spentCache.size >= SPENT_CACHE_MAX) spentCache.clear();
   spentCache.set(userId, { at: Date.now(), usd });
   return usd;
@@ -253,22 +288,18 @@ export async function totalAllocatedLimit(excludeId?: number): Promise<number> {
   return round2(total);
 }
 
-/** 批量取所有人的已花金额（管理页列表用） */
+/**
+ * 批量取所有人的已花金额（管理页列表用）。
+ *
+ * 和 spentByUser 同一口径：直接按记录上的 user_id 累加，**不再查密钥表做 key → 账号映射**。
+ * 以前那个映射在用户删 key 后同样会丢历史金额，管理页会和实际限额对不上。
+ */
 export async function spentByAllUsers(): Promise<Map<number, number>> {
   const out = new Map<number, number>();
   if (!statsEnabled()) return out;
   try {
-    // 密钥 → 账号的映射：一次取回（每人最多 5 把，全站几百行）
-    const { data: keys, error: kErr } = await adminClient().from("relay_keys").select("id,user_id");
-    if (kErr) throw new Error(kErr.message);
-    const keyToUser = new Map<number, number>();
-    for (const k of keys ?? []) keyToUser.set(Number(k.id), Number(k.user_id));
-    if (!keyToUser.size) return out;
-
     // 金额分页拉全，边读边按账号累加（不一次性堆在内存里）
-    await sumCostPages(null, (keyId, cost) => {
-      const uid = keyToUser.get(keyId);
-      if (uid == null) return;
+    await sumCostPages(null, (uid, cost) => {
       out.set(uid, (out.get(uid) ?? 0) + cost);
     });
     for (const [uid, v] of out) out.set(uid, round2(v));

@@ -136,6 +136,38 @@ export async function priceCost(
   return { usd: round6(usd), kind: "price" };
 }
 
+/**
+ * 没有 usage 时的**粗估**金额，只用于限额占位，不进正式账。
+ *
+ * 背景：有些上游 / 路径压根不回 token（流式没回 usage、或响应体里没有 usage 字段），
+ * 于是这次调用在限额里算 $0——白嫖。这里按字节数估算 token：
+ *   token ≈ ceil(bytes / 4)
+ * 4 字节一个 token 是英文为主的粗略经验值，中文、JSON 包装、SSE 的 data: 前缀
+ * 都会让误差更大，所以**只用来占位**，真实结算仍然靠 usage / 快照差值；
+ * 写库时只能写 estimated_usd，绝不能当 cost_usd。
+ *
+ * 模型在单价表里查不到时返回 null（没有单价就没法估），调用方据此不写这一列。
+ * 故意不复用 priceCost：那个函数在没有 token 时返回 null，且语义是「正式金额」。
+ */
+export async function estimateCostUsd(
+  model: string | null,
+  promptBytes: number,
+  completionBytes: number,
+): Promise<number | null> {
+  if (!model) return null;
+  const table = await loadPrices();
+  const price = lookup(table, model);
+  if (!price) return null;
+
+  const p = Math.ceil(Math.max(0, promptBytes) / 4);
+  const c = Math.ceil(Math.max(0, completionBytes) / 4);
+  // 两边都没字节：没有可估的东西，别写个 0 进去假装估过
+  if (p === 0 && c === 0) return null;
+
+  const usd = (p * price.prompt_per_mtok + c * price.completion_per_mtok) / 1_000_000;
+  return round6(usd);
+}
+
 /** 金额统一保留 6 位小数（上游计价精度到 $0.000001） */
 export function round6(n: number): number {
   return Math.round(n * 1_000_000) / 1_000_000;

@@ -22,6 +22,13 @@ export interface UsageRow {
   client_ip: string | null;
   /** 这次调用用的密钥；没带密钥（旧全局令牌时代）就是 null */
   key_id?: number | null;
+  /** 这次调用属于哪个账号：限额按它求和，删密钥不影响。null = 老记录 / 全局令牌 */
+  user_id?: number | null;
+  /**
+   * 没有 usage 时的临时估算金额（美元），只用于限额，不算正式金额。
+   * 结算出真实 cost_usd 后要清空，见 meter.ts。
+   */
+  estimated_usd?: number | null;
 }
 
 /**

@@ -1,4 +1,4 @@
-import { loadLedger, currentCharged } from "./billing";
+import { sumAllCharges } from "./billing";
 import { fetchUsage, type UpstreamUsage } from "./upstream";
 import { statsEnabled } from "./config";
 
@@ -51,7 +51,8 @@ export async function remainingBudget(): Promise<RemainingBudget> {
 
   let charged = 0;
   try {
-    charged = currentCharged(await loadLedger());
+    // 用全量求和，不能拿 loadLedger() 的最近 100 条算（第 101 笔起会被截掉）
+    charged = await sumAllCharges();
   } catch (e) {
     return {
       used_usd: null,

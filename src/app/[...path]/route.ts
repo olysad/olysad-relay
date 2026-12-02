@@ -1,12 +1,13 @@
 import { NextRequest, after } from "next/server";
 import { notFoundDocument } from "@/app/_components/notFoundPage";
 import { RELAY_TOKEN, relayTarget, statsEnabled } from "@/lib/config";
-import { trackCall } from "@/lib/usage";
-import { teeForUsage } from "@/lib/stream";
+import { CHAT_PATH, trackCall } from "@/lib/usage";
+import { teeForUsage, usageFromJson, type SSEUsage } from "@/lib/stream";
 import { authenticateRelayToken, looksLikeKey, readRelayKey, touchKey } from "@/lib/keys";
 import { getUpstreamKey } from "@/lib/settings";
 import { getCustomHeaders } from "@/lib/headers";
-import { isOverLimit, limitOfUser, spentByUser } from "@/lib/quota";
+import { invalidateSpent, isOverLimit, limitOfUser, spentByUser } from "@/lib/quota";
+import { estimateCostUsd } from "@/lib/pricing";
 import { hitRateLimit } from "@/lib/ratelimit";
 import { clientIp } from "@/lib/clientIp";
 
@@ -25,6 +26,53 @@ export const dynamic = "force-dynamic";
  * 缺了这个头（分块传输）就在读到超限时中断。
  */
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
+
+/**
+ * 这次调用要不要写一个「估算占位金额」。
+ *
+ * 只在同时满足下面几条时才估：
+ *   - 状态码 < 400（失败调用没有消耗，不该占用限额）；
+ *   - prompt / completion token 都没拿到（有真值就交给正常结算，别用粗估覆盖）；
+ *   - 路径是对话接口（`usage.ts` 的 `CHAT_PATH`）。
+ * 金额用 estimateCostUsd 按字节数粗估，模型没单价就返回 null（不写这一列）。
+ * **只写 estimated_usd，绝不写 cost_usd**：粗估只用来占限额，正式金额由结算流程定。
+ */
+async function estimateForRow(args: {
+  path: string;
+  status: number;
+  model: string | null;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  promptBytes: number;
+  completionBytes: number;
+}): Promise<number | null> {
+  if (args.status >= 400) return null;
+  if (args.promptTokens != null || args.completionTokens != null) return null;
+  if (args.path !== CHAT_PATH) return null;
+  // 字节封顶：带图请求的 base64 会让 body 暴涨（5MB 图 ≈ 125 万 token），
+  // 不封顶的话一次估算就能把用户永久顶到 402。64KB 只覆盖普通文本对话的占位，
+  // 不是精确计费；真实金额仍由管理员刷新账单时的 delta 决定。
+  const MAX_EST_BYTES = 64 * 1024;
+  const promptBytes = Math.min(Math.max(0, args.promptBytes), MAX_EST_BYTES);
+  const completionBytes = Math.min(Math.max(0, args.completionBytes), MAX_EST_BYTES);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // 估算要查单价表，Supabase 慢的时候不能拖住写库（否则连接/记录可能一起丢）。
+    // 1 秒拿不到结果就放弃这一列：少个估算只是限额宽松一点，比丢记录好。
+    return await Promise.race([
+      estimateCostUsd(args.model, promptBytes, completionBytes),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 1000);
+      }),
+    ]);
+  } catch (e) {
+    // 估算失败不影响记账本身，缺这一列只是限额少算一点
+    console.error("[relay] 估算金额失败:", (e as Error).message);
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function tooLarge(): Response {
   return Response.json(
@@ -271,7 +319,21 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     getCustomHeaders(),
   ]);
   if (userId != null && limit !== null) {
-    const spent = await spentByUser(userId);
+    let spent: number;
+    try {
+      spent = await spentByUser(userId);
+    } catch (e) {
+      // 读不到已花金额时**不能放行**：和「读不到限额按 0 拦」是同一套取舍。
+      // 这条查询现在带 user_id + estimated_usd，失败面比原来大，不能让它冒成 500。
+      console.error("[relay] 读取已花金额失败:", (e as Error).message);
+      return Response.json(
+        {
+          error: "usage limit unavailable",
+          detail: "额度状态暂时读不到，请稍后再试（这不是你的密钥问题）",
+        },
+        { status: 402 },
+      );
+    }
     if (isOverLimit(limit, spent)) {
       return Response.json(
         {
@@ -332,14 +394,28 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
 
   let model: string | null = null;
   let outBody: Uint8Array | undefined = rawBody ? new Uint8Array(rawBody) : undefined;
+  const reqPath = "/" + finalSegs.join("/");
   if (rawBody && req.headers.get("content-type")?.includes("json")) {
     try {
       const parsed = JSON.parse(new TextDecoder().decode(rawBody));
       if (typeof parsed?.model === "string") model = parsed.model;
-      // 流式请求默认不带 usage；补上 stream_options.include_usage，上游才会在
-      // 最后一个分片回 usage，token 统计才准。客户端自己传了 stream_options 就不动它。
-      if (parsed?.stream === true && parsed.stream_options == null) {
-        parsed.stream_options = { include_usage: true };
+      // 只要声明了流式，就**强制**带上 stream_options.include_usage——上游才会在
+      // 最后一个分片回 usage，token 统计才准，也才堵得住「不带 usage 白嫖」。
+      //
+      // 这里**不信任客户端参数**：以前客户端传 `{}` 或 `{"include_usage":false}`
+      // 就能阻止注入，流里没有 usage、按「无金额」结清 → 免费。现在客户端传什么都
+      // 关不掉，合法的其它字段（比如 future 的扩展项）仍然保留。
+      //
+      // 只对对话接口注入：`/v1/messages`、`/v1beta/...` 这些协议不一定认识
+      // `stream_options`，硬塞可能直接 400；它们自己的流式响应本来就带
+      // usage / usageMetadata，靠 stream.ts 的多格式解析就能记到 token。
+      // 安全取舍在对话主路径上覆盖全部，兼容性风险不扩散到整站。
+      if (parsed?.stream === true && reqPath === CHAT_PATH) {
+        const prev = parsed.stream_options;
+        parsed.stream_options = {
+          ...(prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {}),
+          include_usage: true,
+        };
         outBody = new TextEncoder().encode(JSON.stringify(parsed));
       }
     } catch {
@@ -348,13 +424,16 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
   }
 
   const baseRow = {
-    path: "/" + finalSegs.join("/"),
+    path: reqPath,
     prompt_tokens: null,
     completion_tokens: null,
     total_tokens: null,
     client_ip: clientIp(req),
     // 记账关联到密钥：用量页按密钥筛选靠这一列
     key_id: keyId,
+    // 记账关联到账号：限额按 user_id 求和，删密钥 / 换密钥都不会漏。
+    // 全局令牌和「路径里带密钥」的老用法不归属任何账号，正好是 null。
+    user_id: userId,
   };
 
   let res: Response;
@@ -368,22 +447,25 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     } as RequestInit);
   } catch (e) {
     // 转发失败也记一行（状态 502），但不算金额：这次调用没有产生消耗
-    after(() =>
-      trackCall({
+    after(async () => {
+      await trackCall({
         ...baseRow,
         model,
         status: 502,
         duration_ms: Date.now() - started,
         streamed: false,
-      }),
-    );
-    const err = e as Error & { cause?: { code?: string; message?: string } };
+      });
+      // 上面这行虽然没记金额，但清一次缓存无副作用且与其它写库点保持一致，
+      // 避免「刚有调用落库、spentByUser 却还读着 2 秒前的旧值」的窗口期。
+      if (userId != null) invalidateSpent(userId);
+    });
+    // 真实错误（含上游地址）只进服务端日志；响应体**不能**带任何上游细节，
+    // 否则等于把内网地址 / 上游域名直接告诉调用方。
+    console.error("[relay] 转发上游失败:", upstreamUrl, (e as Error).message);
     return Response.json(
       {
         error: "upstream unreachable",
-        detail: err.message,
-        cause: err.cause?.code ?? err.cause?.message ?? null,
-        upstream: upstreamUrl,
+        detail: "无法连接上游，请稍后重试",
       },
       { status: 502 },
     );
@@ -399,6 +481,17 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     // 不被 Vercel 在响应结束时提前掐掉。
     after(async () => {
       const u = await sniffDone;
+      const est = await estimateForRow({
+        path: baseRow.path,
+        status: res.status,
+        model: u.model ?? model,
+        promptTokens: u.prompt_tokens ?? null,
+        completionTokens: u.completion_tokens ?? null,
+        // 请求原始 body 的字节数；GET / HEAD 没有 body 就是 0
+        promptBytes: rawBody?.byteLength ?? 0,
+        // 上游没回 usage 时用「嗅探侧累计收到的字节」压低限；客户端中途断开也保留已读部分
+        completionBytes: u.bytes ?? 0,
+      });
       await trackCall({
         ...baseRow,
         // 从流里嗅到的是**上游真实回的模型名**（可能和请求里写的不一样，比如别名的展开），
@@ -411,23 +504,38 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
         total_tokens: u.total_tokens ?? null,
         duration_ms: Date.now() - started,
         streamed: true,
+        ...(est != null ? { estimated_usd: est } : {}),
       });
+      // 刚花掉的钱要立刻反映到限额判断里：spentByUser 有 2 秒缓存，不清的话
+      // 下一次调用可能还读着旧值，卡在限额边上的账号就能多过一笔。
+      if (userId != null) invalidateSpent(userId);
     });
     return response;
   }
 
   const buf = await res.arrayBuffer();
-  let usage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null = null;
+  // 非流式也走同一套多格式解析（OpenAI / Anthropic / Gemini），
+  // 不再只认 OpenAI 的 prompt_tokens/completion_tokens。
+  let usage: SSEUsage | null = null;
   if (ctype.includes("json")) {
     try {
-      usage = JSON.parse(new TextDecoder().decode(buf))?.usage ?? null;
+      usage = usageFromJson(JSON.parse(new TextDecoder().decode(buf)));
     } catch {
       /* 非 JSON 响应，不统计 token */
     }
   }
 
-  after(() =>
-    trackCall({
+  after(async () => {
+    const est = await estimateForRow({
+      path: baseRow.path,
+      status: res.status,
+      model,
+      promptTokens: usage?.prompt_tokens ?? null,
+      completionTokens: usage?.completion_tokens ?? null,
+      promptBytes: rawBody?.byteLength ?? 0,
+      completionBytes: buf.byteLength,
+    });
+    await trackCall({
       ...baseRow,
       model,
       status: res.status,
@@ -436,8 +544,11 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
       total_tokens: usage?.total_tokens ?? null,
       duration_ms: Date.now() - started,
       streamed: false,
-    }),
-  );
+      ...(est != null ? { estimated_usd: est } : {}),
+    });
+    // 同上：清掉 spentByUser 的 2 秒缓存，这笔花费下一请求就能看到
+    if (userId != null) invalidateSpent(userId);
+  });
 
   const outHeaders = new Headers();
   res.headers.forEach((v, k) => {

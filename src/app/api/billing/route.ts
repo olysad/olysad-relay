@@ -3,10 +3,9 @@ import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/api
 import { relayTarget, statsEnabled } from "@/lib/config";
 import {
   addCharge,
-  currentCharged,
   deleteCharge,
   loadLedger,
-  sumCharged,
+  sumAllCharges,
   type ChargeRow,
 } from "@/lib/billing";
 // 查上游已用金额走 upstream.ts：控制台账单和调用金额统计（meter.ts）共用同一个
@@ -29,16 +28,26 @@ export const dynamic = "force-dynamic";
  * 这里只调 upstream.ts，不再自己碰密钥。
  */
 
-/** 账单汇总。调用方已经过 requireApiAdmin，所以流水照给 */
-async function summarize(ledger: ChargeRow[], used: number | null, err: string | undefined) {
+/**
+ * 账单汇总。调用方已经过 requireApiAdmin，所以流水照给。
+ *
+ * charged 必须是 sumAllCharges() 的全量合计——ledger 只是最近 100 条展示用，
+ * 拿它求和会把充值额算少（第 101 笔起漏掉）。
+ */
+async function summarize(
+  ledger: ChargeRow[],
+  charged: number,
+  used: number | null,
+  err: string | undefined,
+) {
   // 没流水就是 0（不再有「初始充值额」兜底），页面上会提示先记一笔
-  const charged = currentCharged(ledger);
   const remaining = used === null ? null : Math.round((charged - used) * 10000) / 10000;
   return {
     used_usd: used,
     charged_usd: charged,
     remaining_usd: remaining,
     ledger,
+    // 语义保持：最近 100 条都没有，才提示先记一笔
     fallback_initial: !ledger.length,
     usage_source: used === null ? "unavailable" : "upstream",
     ...(err ? { usage_error: err } : {}),
@@ -65,9 +74,11 @@ export async function GET(req: NextRequest) {
     // 先结算再读流水：刚按差值结出来的金额要立刻出现在页面上。
     // 不单独调 fetchUsage：settleOnce 已经查过上游并推进了快照，再查一次是白跑。
     await settleOnce();
+    // 合计走全量求和；ledger 只是最近 100 条，给页面展示
+    const charged = await sumAllCharges();
     const ledger = await loadLedger();
     const usage = await fetchUsage();
-    const res = Response.json(await summarize(ledger, usage.used_usd, usage.error));
+    const res = Response.json(await summarize(ledger, charged, usage.used_usd, usage.error));
     // 上游结果放宽缓存，避免每次开控制台都打一次
     res.headers.set("Cache-Control", recheck ? "no-store" : "private, max-age=60");
     return res;
@@ -97,8 +108,8 @@ export async function POST(req: NextRequest) {
 
   try {
     if (typeof body.set === "number" && Number.isFinite(body.set)) {
-      const ledger = await loadLedger();
-      const current = currentCharged(ledger);
+      // 「当前值」也要全量求和，不能拿被截断的最近 100 条算差额
+      const current = await sumAllCharges();
       const diff = Math.round((body.set - current) * 10000) / 10000;
       if (Math.abs(diff) < 0.0001) {
         return Response.json({ ok: true, changed: false });
@@ -110,9 +121,10 @@ export async function POST(req: NextRequest) {
       return badRequest("amount 或 set 必须是有效数字");
     }
 
+    const charged = await sumAllCharges();
     const ledger = await loadLedger();
     const usage = await fetchUsage();
-    return Response.json(await summarize(ledger, usage.used_usd, usage.error));
+    return Response.json(await summarize(ledger, charged, usage.used_usd, usage.error));
   } catch (e) {
     return jsonError(500, "调整充值额失败", (e as Error).message);
   }
@@ -130,9 +142,10 @@ export async function DELETE(req: NextRequest) {
   }
   try {
     await deleteCharge(id);
+    const charged = await sumAllCharges();
     const ledger = await loadLedger();
     const usage = await fetchUsage();
-    return Response.json(await summarize(ledger, usage.used_usd, usage.error));
+    return Response.json(await summarize(ledger, charged, usage.used_usd, usage.error));
   } catch (e) {
     return jsonError(500, "撤回失败", (e as Error).message);
   }

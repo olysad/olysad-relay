@@ -18,7 +18,11 @@ create table if not exists public.relay_usage (
   cost_kind   text,
   settled_at  timestamptz,
   -- 这次调用用的密钥，见 migrations/20261202_accounts_keys.sql
-  key_id      bigint
+  key_id      bigint,
+  -- 这次调用属于哪个账号：限额按它求和，删密钥不影响，见 migrations/20261206
+  user_id     bigint,
+  -- 没有 usage 时的临时估算金额（只用于限额，不参与账单），见 migrations/20261206
+  estimated_usd numeric(12,6)
 );
 
 -- 面板按时间倒序查，这个索引必须有
@@ -96,10 +100,26 @@ create table if not exists public.relay_users (
   -- 超了转发接口回 402，见 migrations/20261203_user_limits.sql 和 20261204_limit_no_unlimited.sql
   credit_limit_usd numeric(12, 4) not null default 0
                    constraint relay_users_credit_limit_check check (credit_limit_usd >= 0),
+  -- 账号状态：active 正常 / banned 封禁（名下密钥立即失效），见 migrations/20261205
+  status           text        not null default 'active'
+                   constraint relay_users_status_check check (status in ('active', 'banned')),
   created_at       timestamptz not null default now()
 );
 
 alter table public.relay_users enable row level security;
+
+-- 账号状态索引。用 DO 判断列存在：老库如果没跑 20261205 迁移，
+-- 直接 create index 会报 column does not exist，把后面整段 schema 一起中断。
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+     where table_schema = 'public' and table_name = 'relay_users' and column_name = 'status'
+  ) then
+    execute 'create index if not exists relay_users_status_idx on public.relay_users (status)';
+  end if;
+end;
+$$;
 
 create table if not exists public.relay_keys (
   id           bigserial primary key,
@@ -165,3 +185,33 @@ $$;
 
 create index if not exists relay_usage_key_created_idx
   on public.relay_usage (key_id, created_at desc);
+
+-- relay_usage.user_id 的外键与限额索引（见 migrations/20261206）
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+     where table_schema = 'public' and table_name = 'relay_usage' and column_name = 'user_id'
+  ) and not exists (
+    select 1 from pg_constraint where conname = 'relay_usage_user_id_fkey'
+  ) then
+    alter table public.relay_usage
+      add constraint relay_usage_user_id_fkey
+      foreign key (user_id) references public.relay_users (id) on delete set null;
+  end if;
+end;
+$$;
+
+-- 限额求和的索引：同样要判列存在（老库可能没跑 20261206）。
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+     where table_schema = 'public' and table_name = 'relay_usage' and column_name = 'estimated_usd'
+  ) then
+    execute 'create index if not exists relay_usage_user_cost_idx
+               on public.relay_usage (user_id)
+               where cost_usd is not null or estimated_usd is not null';
+  end if;
+end;
+$$;

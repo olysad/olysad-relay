@@ -1126,8 +1126,14 @@ function renderBilling(b) {
   $('billnote').textContent = notes.join('；');
   $('billnote').style.display = notes.length ? 'block' : 'none';
 
+  // 只展示最近 100 条：金额合计（b.charged_usd）是后端按全部流水算的，这里说明一句，
+  // 免得管理员看到列表只有 100 行，以为总额也只算了这些
+  const ledgerTip = b.ledger.length >= 100
+    ? '<p class="hint" style="margin:0 0 8px">仅显示最近 100 条充值流水；金额合计已按全部流水计算</p>'
+    : '';
+
   $('ledger').innerHTML = b.ledger.length
-    ? '<table><tr><th>时间</th><th>调整</th><th>说明</th><th></th></tr>' +
+    ? ledgerTip + '<table><tr><th>时间</th><th>调整</th><th>说明</th><th></th></tr>' +
       b.ledger.slice().reverse().map(r =>
         '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="' +
         (r.amount < 0 ? 'bad' : 'ok') + '">' + (r.amount > 0 ? '+' : '') + usd(r.amount) +
