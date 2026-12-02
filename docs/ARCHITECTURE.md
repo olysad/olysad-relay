@@ -48,17 +48,17 @@ src/
     ├── keys.ts       # relay_keys 表：生成 / 查找 / 停用；鉴权时连带查账号是否被封
     ├── settings.ts   # relay_settings：上游密钥（加密）、单价数据源、服务费阶梯
     ├── ratelimit.ts  # 进程内限流（免登录接口用）
-    ├── billing.ts    # 账单流水
-    ├── meter.ts      # 调用金额结算（单价优先，差值兜底）
-    ├── pricing.ts    # 模型单价表 + 按 token 算金额
+    ├── billing.ts    # 账单流水（展示用最近 100 条 / 合计用全量分页）
+    ├── meter.ts      # 调用金额结算（单价优先，差值兜底；无 usage 先估算占额）
+    ├── pricing.ts    # 模型单价表 + 按 token 算金额 + 无 usage 的粗估
     ├── priceSync.ts  # 单价自动刷新：抓数据源、解析、比对差异（从不写库）+ SSRF 校验
     ├── serviceFee.ts # 充值服务费：阶梯校验 + 分段累进计算（只给人看，不参与扣款）
-    ├── stream.ts     # 流式响应 usage 嗅探
+    ├── stream.ts     # 流式响应 usage 嗅探（兼容 OpenAI / Anthropic / Gemini）+ 字节计数
     ├── supabase.ts   # service_role 客户端
     ├── upstream.ts   # 查上游累计用量（账单和金额结算共用）
     ├── headers.ts    # 自定义上游请求头（多条，加密存，所有上游请求都带）
     ├── budget.ts     # 剩余估算余额 + 分配限额的总额校核
-    ├── quota.ts      # 用量限额：判定层（限额、已花、是否超限）
+    ├── quota.ts      # 用量限额：判定层（按 relay_usage.user_id 求和，删 key 不清零）
     ├── selfUsage.ts  # 用量限额：展示层（给 /dashboard 的余额和百分比）
     └── usage.ts      # 记录、聚合、分页查询、按密钥查用量
 supabase/schema.sql             # 建表语句（全量，新库一次建完）
@@ -151,8 +151,7 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 
 ```
 转发路由 ──→ quota.ts（limitOfUser → spentByUser → isOverLimit）
-                ↑
-                ├── keys.ts（keyIdsOfUser：这个人名下有哪些密钥）
+                ↑   （直接按 relay_usage.user_id 分页求和，不经过密钥表）
                 │
 /dashboard ──→ selfUsage.ts（只加余额、百分比这些给人看的派生值）
 /admin 改限额 ──→ budget.ts ──→ billing.ts / upstream.ts
@@ -160,10 +159,13 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 
 - **`quota.ts` 是判定层，`selfUsage.ts` 是展示层**。后者只 import 前者，不反过来——
   「会不会被拦」永远只有一处定义，页面上看到的不可能和真实行为不一致。
+- **`quota.ts` 不再依赖 `keys.ts`**（2026-12-02）：限额按记录上的 `user_id` 求和，
+  跟这个人现在还有没有密钥无关。以前「先查现存 key 再按 key_id 求和」，
+  删 key 会把历史金额一起抹掉。**密钥是入口，不是归属**。
 - **`budget.ts` 只负责算余额和做分配校核**，不 import `quota.ts`；
   「谁分配、谁校验」是调用方的事，这样它也能被账单页直接复用。
-- **`keys.ts` 是 `relay_keys` 表的唯一入口**：`keyIdsOfUser` 原来在 `quota.ts` 和 `usage.ts`
-  里各写了一遍 SQL，现在收归一处——同一张表两处各写一遍，改的时候必然漏。
+- **`keys.ts` 是 `relay_keys` 表的唯一入口**：`keyIdsOfUser` 现在只给用量展示
+  （`usage.ts` 的可见范围）用，限额判定已经不走它。
 - **`headers.ts` → `settings.ts` 单向，`settings.ts` 不反向依赖**：键名在 `settings.ts` 里定义
   （它要把这个键登记进「加密存储」的白名单），`headers.ts` 反过来 import 它。
   一开始写成反向会成环，已经拆掉。
@@ -172,16 +174,16 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 
 ```
 转发路由 ──→ usage.ts ──(动态 import)──→ meter.ts ──→ pricing.ts / upstream.ts ──→ settings.ts
-账单路由 ──→ billing.ts ───────────────────────────────────────→ upstream.ts
+账单路由 ──→ billing.ts（合计走 sumAllCharges，列表走 loadLedger）──→ upstream.ts
 免登录接口 ──→ usage.ts（只调 loadKeyUsage）+ balance.ts（账号余额）
 ```
 
 - **转发路由只调 `trackCall()`**，不直接碰计量模块；计量内部出错只丢金额，不影响转发和记录。
   它另外直接依赖的几项（`config` / `stream` / `keys` / `settings` / `headers` / `quota` /
-  `ratelimit` / `clientIp`）都是只读配置或单点判定，没有横向依赖。
-  **2026-12 新增了一条前端依赖**：`route.ts` → `_components/notFoundPage.ts`，
-  只为了浏览器打错网址时回 404 页面。这条依赖是单向的（那个文件只依赖 `styles.ts`），
-  不会成环，也没有把任何业务逻辑带进转发路径——它只产出一个 HTML 字符串。
+  `ratelimit` / `clientIp` / `pricing`）都是只读配置或单点判定，没有横向依赖。
+  **2026-12 新增了两条依赖**：`route.ts` → `_components/notFoundPage.ts`（浏览器打错网址回 404），
+  以及 `route.ts` → `pricing.estimateCostUsd`（无 usage 时写 `estimated_usd` 占限额）。
+  两条都是单向、无环；估算只写一列，不参与结算决策。
 - **`usage.ts` 用动态 import + catch** 调 meter，meter 挂了也不影响写库。
 - **账单和计量各自依赖 `upstream.ts`**，不互相 import：账单功能坏了不影响金额统计，反之亦然。
 - **单价结算完全不碰上游**：上游账单接口连不上时，配了单价的模型照样精确结算。
@@ -206,10 +208,12 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 
 - 为什么：2026-12 踩过一次——「成功但没 token」的记录掉进分支缝里，
   永不结算、一直挂在「待定」，是把数字算歪了才发现的。这类问题从界面上很难看出。
+  2026-12-02 已经改成「无 token 先写 `estimated_usd` 占限额、参与 delta 结算」，
+  但**模型没配单价时估算为 null**，这类记录仍会一直待定（有上游差额时才结）。
 - 做法：管理页「上游账单」旁边显示一行「最近 7 天未结算 N 条」，
   N 超过阈值（比如 50）标红。数据直接查 `relay_usage` 里 `settled_at is null` 的行。
 - 更进一步的告警：单个模型连续 N 次都没 token（说明上游这个模型不带 usage），
-  也该提一句——不然每次调用都白算钱。
+  也该提一句——不然每次调用都只能靠粗估占额。
 
 **`/api/pricing` 在路由层写 SQL**（唯一一处，2026-12 记录）
 

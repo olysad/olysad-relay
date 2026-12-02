@@ -25,12 +25,17 @@
 
 - **按账号算**，不按密钥：他名下三把密钥加起来花的钱算一个数。
   三把 key 各花 $1.5，就是花了 $4.5。
+- **金额跟着账号走**：`relay_usage` 上记了 `user_id`，限额直接按它求和，
+  **删密钥不会清零已花额度**。以前只看 `key_id`，用户到限后删一把 key 再建一把
+  就能把「已花」归零继续刷，现在这条路堵上了。
 - **允许最后一笔超额**：判断发生在**调用前**、记账发生在**调用后**。
   所以卡在 $4.9 / $5 时，下一笔照常放行（可能冲到 $5.1），**再下一笔**才返回 `402` 暂停。
-- **累计口径**：不按时间窗口、不自动清零。累计的是 `relay_usage` 里**已经登记了金额**
-  的记录（`cost_usd not null`）。没配单价的调用在管理员刷新账单前一直是「待定」，
-  这段时间它还没贡献花费，所以限额判断会略微宽松（宁可晚拦，不乱拦）。
-  想让它更及时就配单价——配了单价的调用当场结算，数字立刻进限额。
+- **累计口径**：不按时间窗口、不自动清零。每条记录按 `cost_usd` 优先、
+  没有就按 `estimated_usd`（无 usage 时的临时估算，见 [BILLING.md](BILLING.md)），
+  两者都没有算 0。没配单价的调用在管理员刷新账单前是「待定」，这段时间
+  它还没贡献花费，限额判断会略微宽松（宁可晚拦，不乱拦）；想让它更及时就配单价。
+  **无 token 的成功调用也会先按估算占额度**，不会白嫖。
+
 - **恢复**：把限额调高，下一笔立即放行。**没有「取消限额」这个操作了**——
   留空保存 = 设成 $0，也就是停用。要停一个人就设 0；要恢复就给一个正数。
 - **限额 0 的判定**：`spent >= limit` → `0 >= 0` 成立，所以**一笔没花也会被拦**。
@@ -107,20 +112,23 @@ HTTP 402
 
 | 位置 | 管什么 |
 | --- | --- |
-| `src/lib/quota.ts` | 判定层：`limitOfUser` / `spentByUser` / `isOverLimit` / `totalAllocatedLimit` / `DEFAULT_LIMIT_USD`（= 0） |
+| `src/lib/quota.ts` | 判定层：`limitOfUser` / `spentByUser`（按 `user_id` 求和）/ `isOverLimit` / `totalAllocatedLimit` / `DEFAULT_LIMIT_USD`（= 0） |
 | `src/lib/budget.ts` | 剩余余额 `remainingBudget()` + 分配校核 `checkAllocation()` |
+| `src/lib/meter.ts` | 无 usage 的调用用 `estimated_usd` 临时占额，结算时换成 `cost_usd` |
 | `src/lib/selfUsage.ts` | 展示层：把判定结果整理成 dashboard 要的形状（余额、百分比） |
 | `src/lib/users.ts` | `adminCreateUser`——建号时把初始额度写进去（不传 = 0） |
-| `src/app/[...path]/route.ts` | 转发前的额度闸门（`402`） |
+| `src/app/[...path]/route.ts` | 转发前的额度闸门（`402`），记账时写 `user_id` |
 | `src/app/api/admin/users/route.ts` | 建号（带 `limit_usd`）+ 列表 |
 | `src/app/api/admin/users/[id]/route.ts` | 改限额 + 总额校核 |
 | `supabase/migrations/20261204_limit_no_unlimited.sql` | 回填 null → 0，列改 `not null default 0` |
+| `supabase/migrations/20261206_usage_user_estimate.sql` | 用量加 `user_id`（删 key 不清零）+ `estimated_usd`（无 usage 占位） |
 
 > **判定只写一处**：`isOverLimit()` 是唯一实现，转发拦截、后台标红、dashboard 进度条都调它。
 > 以前这类「两边各写一遍」的判断很容易改一处漏一处（项目里踩过鉴权判断错字段的坑）。
 >
 > **金额必须分页拉全**：PostgREST 单次查询有行数上限，不翻页会静默截断。
-> 在限额这种拿钱做判断的地方，少算 = 让人超支，比报错危险。`quota.ts` 里用 `range` 一页页翻。
+> 在限额这种拿钱做判断的地方，少算 = 让人超支，比报错危险。`quota.ts` 里用 `range` 一页页翻，
+> **结束条件是「这一页为空」**，不能靠「不满一页 = 到底」——max-rows 被调小会提前收工。
 
 ### 操作流程：建号时定额度
 
@@ -131,6 +139,18 @@ HTTP 402
 3. 之后任何时候点那一行的「限额」改额度（留空 = 改成 0 = 停用）。
 
 给额度时会做总额校核（见上）；给 0 不查上游，所以「停用某人」永远是秒回的。
+
+### 升级须知（2026-12-02 计费加固）
+
+这一版要**先跑迁移 `20261206_usage_user_estimate.sql`，再部署代码**：
+
+- 代码会往 `relay_usage` 写 `user_id` / `estimated_usd`，列不存在时 `recordUsage`
+  会静默丢记录（它吞异常），表现是「调用成功但统计里没有」；
+- 迁移会回填 `user_id`：**只回填密钥还在的记录**。迁移前已经被删 key 的历史记录
+  追不回来（`user_id` 保持 null），那部分不计入任何账号——这是已知且接受的损失，
+  迁移只能保证「从现在起删 key 不再清零」；
+- 如果不跑迁移，限额会按 `user_id` 查不到任何记录而全部算 0，全站会被放行。
+  所以**必须先迁移**。
 
 ### 升级须知（从「null = 不限」版本升上来）
 
