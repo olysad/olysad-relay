@@ -37,13 +37,20 @@ export async function resolveSession(cookieValue: string | undefined): Promise<U
     // 这一句是「封禁」对网站本身的立即生效点——不解这一刀，
     // 被封的人手里的 Cookie 还能继续进控制台，直到过期为止。
     if (isBanned(fresh)) return null;
+    // 会话版本对不上：签发之后改过密码 / 被管理员强制下线 / 自己退出过所有设备。
+    // 这一刀是「会话可撤销」的生效点，旧 Cookie 下一次请求就作废。
+    if (fresh.sessionVersion !== session.sessionVersion) return null;
     return fresh;
   } catch {
     // 查库失败（Supabase 抖了）：退回签名里的信息，宁可少拦一次，
     // 也不要因为数据库瞬断把所有人踢下线。
     //
+    // 这里是**降级信任签名**：签名里的 sessionVersion 原样带出去，
+    // 但这一期间**无法比对版本**——改密 / 强制下线在这里暂时拦不住，
+    // 等数据库恢复后下一次请求才会作废。这是已知取舍，可接受：
+    // 数据库都连不上时，本来也没法撤销任何东西。
+    //
     // 这里 status 只能是 active：签名里没有这个字段，也判断不了封没封。
-    // 这是故意的取舍——数据库都连不上时，会话校验本来就是「降级放行」；
     // 真正要紧的 key（转发）不依赖这条路，它每次都回库查，见 keys.ts。
     return { ...(session as SessionUser), status: "active", created_at: "" };
   }

@@ -142,6 +142,9 @@ export function signSession(user: SessionUser): string {
     id: user.id,
     username: user.username,
     role: user.role,
+    // 会话版本号：库里对不上就让这张令牌作废（改密 / 强制下线时 +1）。
+    // 字段名用 v 而不是 sessionVersion，纯粹是让 Cookie 短一点。
+    v: user.sessionVersion,
     exp: Date.now() + SESSION_TTL_MS,
   };
   const tokenPayload = b64url(Buffer.from(JSON.stringify(payload), "utf8"));
@@ -163,6 +166,7 @@ export function verifySession(value: string | undefined | null): SessionUser | n
       id?: unknown;
       username?: unknown;
       role?: unknown;
+      v?: unknown;
       exp?: unknown;
     };
     const id = Number(obj.id);
@@ -171,7 +175,11 @@ export function verifySession(value: string | undefined | null): SessionUser | n
     if (!Number.isInteger(id) || id <= 0) return null;
     if (!Number.isFinite(exp) || Date.now() >= exp) return null;
     if (typeof obj.username !== "string") return null;
-    return { id, username: obj.username, role };
+    // 老 Cookie 里没有 v：按 0 处理。这样上线时已有的登录不会被一刀切掉，
+    // 等库里 session_version 变成 1（改密 / 强制下线）后它们才会失效。
+    const rawV = Number(obj.v);
+    const sessionVersion = Number.isInteger(rawV) && rawV >= 0 ? rawV : 0;
+    return { id, username: obj.username, role, sessionVersion };
   } catch {
     return null;
   }

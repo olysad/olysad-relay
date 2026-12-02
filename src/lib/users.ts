@@ -22,11 +22,19 @@ interface UserRow {
   role: string;
   /** 账号状态；老库还没跑迁移时这个字段读不到，按 active 处理 */
   status?: string | null;
+  /** 会话版本；老库还没跑迁移时读不到，按 0 处理 */
+  session_version?: number | string | null;
   created_at: string;
   password_hash: string;
 }
 
-const COLS = "id,username,role,status,created_at,password_hash";
+const COLS = "id,username,role,status,session_version,created_at,password_hash";
+
+/** 库里的 session_version → 数字；缺失 / 非法一律当 0（兼容没跑迁移的库） */
+function toSessionVersion(raw: unknown): number {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : 0;
+}
 
 /** 库里的行 → 对外形状。status 走 userStatus.ts 的归一化，规则只有一份 */
 function toUser(row: UserRow): User {
@@ -35,6 +43,7 @@ function toUser(row: UserRow): User {
     username: String(row.username),
     role: row.role === "admin" ? "admin" : "user",
     status: toStatus(row.status),
+    sessionVersion: toSessionVersion(row.session_version),
     created_at: String(row.created_at),
   };
 }
@@ -71,7 +80,7 @@ async function findByUsernameWithHash(username: string): Promise<UserRow | null>
 export async function findUserById(id: number): Promise<User | null> {
   const { data, error } = await adminClient()
     .from("relay_users")
-    .select("id,username,role,status,created_at")
+    .select("id,username,role,status,session_version,created_at")
     .eq("id", id)
     .maybeSingle();
   if (error) throw new Error(error.message);
@@ -82,7 +91,7 @@ export async function findUserById(id: number): Promise<User | null> {
 export async function findUserByUsername(username: string): Promise<User | null> {
   const { data, error } = await adminClient()
     .from("relay_users")
-    .select("id,username,role,status,created_at")
+    .select("id,username,role,status,session_version,created_at")
     .eq("username", username)
     .maybeSingle();
   if (error) throw new Error(error.message);
@@ -133,7 +142,7 @@ const DUMMY_HASH =
 export async function listUsers(): Promise<User[]> {
   const { data, error } = await adminClient()
     .from("relay_users")
-    .select("id,username,role,status,created_at")
+    .select("id,username,role,status,session_version,created_at")
     .order("id", { ascending: true });
   if (error) throw new Error(error.message);
   return (data ?? []).map((r) => toUser(r as UserRow));
@@ -227,7 +236,7 @@ export async function adminCreateUser(input: {
       role: input.role,
       credit_limit_usd: limitUsd,
     })
-    .select("id,username,role,status,created_at")
+    .select("id,username,role,status,session_version,created_at")
     .maybeSingle();
 
   if (error) {
@@ -238,20 +247,77 @@ export async function adminCreateUser(input: {
   return { ok: true, user: toUser(data as UserRow) };
 }
 
+/** 读一个账号的当前会话版本；账号不存在返回 null（读失败照常抛） */
+async function readSessionVersion(id: number): Promise<number | null> {
+  const { data, error } = await adminClient()
+    .from("relay_users")
+    .select("session_version")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  return toSessionVersion((data as { session_version?: unknown }).session_version);
+}
+
 /**
  * 管理员重置密码。
  *
  * 密码不可逆：库里只有 scrypt 哈希，谁都查不回旧密码，管理员也只能「设一个新的」。
- * 旧密码从下一次登录起立即失效（登录是拿新哈希比对的，会话 Cookie 不受影响）。
+ * 旧密码从下一次登录起立即失效（登录是拿新哈希比对的）。
+ *
+ * **改密 = 踢掉所有旧会话**：同一次更新里把 session_version + 1。
+ * 只换哈希的话，已经登录的设备（包括可能泄露的 Cookie）还能继续用到 7 天过期；
+ * 版本一加，所有旧 Cookie 回库比对时对不上，下一秒就作废。
  */
 export async function adminSetPassword(id: number, password: string): Promise<void> {
   const hash = await hashPassword(password);
-  const { error } = await adminClient()
-    .from("relay_users")
-    .update({ password_hash: hash })
-    .eq("id", id)
-    .select("id");
-  if (error) throw new Error(error.message);
+  // 「读当前版本 → 写当前+1」必须带**版本条件**（乐观锁）：只按 id 更新的话，
+  // 并发强制下线把版本从 5 推到 7 时，这里可能把 6 写回去，让版本号回退、
+  // 某些旧会话又「复活」。条件不满足就重读重试，绝不写回旧值。
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const current = await readSessionVersion(id);
+    // 账号不存在：保留以前「静默 no-op」的行为（update 本来也不会命中）
+    if (current === null) return;
+
+    const { data, error } = await adminClient()
+      .from("relay_users")
+      .update({ password_hash: hash, session_version: current + 1 })
+      .eq("id", id)
+      .eq("session_version", current)
+      .select("id");
+    if (error) throw new Error(error.message);
+    // 命中 = 密码和新版本一起写成功
+    if (data && data.length) return;
+    // 0 行 = 版本被并发改过；重读再试
+  }
+  throw new Error("会话版本更新冲突，请重试");
+}
+
+/**
+ * 会话版本 +1：让这个账号**所有已签发的会话立即作废**。
+ *
+ * 用途：管理员强制下线（/api/admin/users/[id]/sessions）/
+ * 用户自己「退出所有设备」（/api/auth/logout-all）。
+ * 账号不存在返回 false；调用方据此回 404。
+ *
+ * 同样用「读 + 条件更新」的乐观锁：并发两次强制下线时，谁先写中谁生效，
+ * 没写中的重读再 +1——**版本号只能往前走，不能因为并发写回旧值**。
+ */
+export async function bumpSessionVersion(id: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const current = await readSessionVersion(id);
+    if (current === null) return false;
+
+    const { data, error } = await adminClient()
+      .from("relay_users")
+      .update({ session_version: current + 1 })
+      .eq("id", id)
+      .eq("session_version", current)
+      .select("id");
+    if (error) throw new Error(error.message);
+    if (data && data.length) return true;
+  }
+  throw new Error("会话版本更新冲突，请重试");
 }
 
 /** 改角色。是否允许降级、会不会把最后一个管理员降掉，由调用方（接口层）先判断 */
@@ -260,7 +326,7 @@ export async function setUserRole(id: number, role: Role): Promise<User | null> 
     .from("relay_users")
     .update({ role })
     .eq("id", id)
-    .select("id,username,role,status,created_at")
+    .select("id,username,role,status,session_version,created_at")
     .maybeSingle();
   if (error) throw new Error(error.message);
   return data ? toUser(data as UserRow) : null;
@@ -282,7 +348,7 @@ export async function setUserStatus(id: number, status: UserStatus): Promise<Use
     .from("relay_users")
     .update({ status })
     .eq("id", id)
-    .select("id,username,role,status,created_at")
+    .select("id,username,role,status,session_version,created_at")
     .maybeSingle();
   if (error) throw new Error(error.message);
   return data ? toUser(data as UserRow) : null;

@@ -26,6 +26,12 @@ export interface User {
   role: Role;
   /** 账号状态。缺失时按 active 处理（兼容还没跑迁移的库） */
   status: UserStatus;
+  /**
+   * 会话版本号。每次「改密码 / 强制下线 / 退出所有设备」都 +1，
+   * 会话里签的是签发时的值，回库比对不一致就让旧会话作废。
+   * 库里的列是 session_version，缺失时按 0 处理（兼容还没跑迁移的库）。
+   */
+  sessionVersion: number;
   created_at: string;
 }
 
@@ -34,4 +40,6 @@ export interface SessionUser {
   id: number;
   username: string;
   role: Role;
+  /** 签发会话时的版本号；Cookie 里字段名是 v，老 Cookie 没有它按 0 处理 */
+  sessionVersion: number;
 }
