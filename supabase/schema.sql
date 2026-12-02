@@ -103,6 +103,8 @@ create table if not exists public.relay_users (
   -- 账号状态：active 正常 / banned 封禁（名下密钥立即失效），见 migrations/20261205
   status           text        not null default 'active'
                    constraint relay_users_status_check check (status in ('active', 'banned')),
+  -- 会话版本：登录时签进 Cookie，改密码 / 强制下线时 +1，旧会话立即失效，见 migrations/20261207
+  session_version  integer     not null default 0,
   created_at       timestamptz not null default now()
 );
 
@@ -212,6 +214,75 @@ begin
     execute 'create index if not exists relay_usage_user_cost_idx
                on public.relay_usage (user_id)
                where cost_usd is not null or estimated_usd is not null';
+  end if;
+end;
+$$;
+
+-- ============================================================
+-- 审计日志与跨实例限流（见 migrations/20261208、20261209）
+-- ============================================================
+
+create table if not exists public.relay_audit_log (
+  id             bigserial primary key,
+  created_at     timestamptz not null default now(),
+  actor_id       bigint,
+  actor_username text,
+  action         text   not null,
+  target_type    text,
+  target_id      text,
+  detail         text,
+  client_ip      text
+);
+
+create index if not exists relay_audit_log_created_at_idx
+  on public.relay_audit_log (created_at desc);
+create index if not exists relay_audit_log_action_idx
+  on public.relay_audit_log (action, created_at desc);
+
+alter table public.relay_audit_log enable row level security;
+
+create table if not exists public.relay_rate_limits (
+  bucket   text primary key,
+  count    integer     not null default 0,
+  reset_at timestamptz not null
+);
+
+alter table public.relay_rate_limits enable row level security;
+
+create or replace function public.relay_rate_limit_hit(
+  p_bucket    text,
+  p_limit     integer,
+  p_window_ms integer
+) returns table (allowed boolean, current_count integer, reset_in integer)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_now timestamptz := clock_timestamp();
+  v_win interval := (p_window_ms || ' milliseconds')::interval;
+  v_row public.relay_rate_limits%rowtype;
+begin
+  insert into public.relay_rate_limits as t (bucket, count, reset_at)
+  values (p_bucket, 1, v_now + v_win)
+  on conflict (bucket) do update set
+    count = case when t.reset_at <= v_now then 1 else t.count + 1 end,
+    reset_at = case when t.reset_at <= v_now then v_now + v_win else t.reset_at end
+  returning t.* into v_row;
+
+  return query select
+    (v_row.count <= p_limit),
+    v_row.count,
+    greatest(1, ceil(extract(epoch from (v_row.reset_at - v_now))))::integer;
+end;
+$$;
+
+revoke all on function public.relay_rate_limit_hit(text, integer, integer) from public;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    execute 'grant execute on function public.relay_rate_limit_hit(text, integer, integer) to service_role';
   end if;
 end;
 $$;
