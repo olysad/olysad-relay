@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, statsDisabled } from "@/lib/apiAuth";
+import { logAudit } from "@/lib/audit";
 import { SESSION_COOKIE, sessionCookieOptions, serializeCookie, signSession } from "@/lib/auth";
 import { statsEnabled } from "@/lib/config";
 import { hitRateLimit } from "@/lib/ratelimit";
@@ -55,12 +56,40 @@ export async function POST(req: NextRequest) {
   try {
     const result = await login(username, password);
     if (!result.ok) {
+      // 登录失败留痕（审计旁路，包 try/catch：审计再怎么坏也不能把 401 变成 500）。
+      // detail 只记用户名，**绝不记密码**——哪怕是错的密码，也常是用户在别处的真实密码。
+      try {
+        await logAudit({
+          action: "auth.login_failed",
+          actor: null,
+          detail: { username },
+          req,
+        });
+      } catch {
+        // logAudit 内部已经吞过异常，这里再兜一层，杜绝任何改变响应的可能
+      }
       // 和 _components/LoginForm.tsx 的 401 文案**必须一致**：
       // 前端看到中文就直接显示，两边写法不同会在页面上露出两套说法。
       // 这句对「密码错 / 账号被封」是同一条，不泄露账号状态。
       return jsonError(401, "用户名或密码不对（如果账号已被停用，请联系管理员）");
     }
-    const res = Response.json({ ok: true, user: result.user });
+    // 登录成功留痕：actor 是刚验过的用户（id + 用户名快照）
+    await logAudit({
+      action: "auth.login",
+      actor: { id: result.user.id, username: result.user.username },
+      detail: null,
+      req,
+    });
+    // 响应里不要带内部的 sessionVersion（前端用不到，也不该成为对外契约的一部分）；
+    // 签名用的仍是完整 user（signSession 内部会取 sessionVersion）。
+    const publicUser = {
+      id: result.user.id,
+      username: result.user.username,
+      role: result.user.role,
+      status: result.user.status,
+      created_at: result.user.created_at,
+    };
+    const res = Response.json({ ok: true, user: publicUser });
     res.headers.append(
       "Set-Cookie",
       `${SESSION_COOKIE}=${encodeURIComponent(signSession(result.user))}; ${serializeCookie(

@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { adminClient } from "@/lib/supabase";
+import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
   badRequest,
@@ -108,7 +109,7 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   if (!statsEnabled()) return statsDisabled();
-  const { user, error } = await requireApiAdmin(req);
+  const { user: actor, error } = await requireApiAdmin(req);
   if (error) return error;
 
   let body: { model?: unknown; prompt_per_mtok?: unknown; completion_per_mtok?: unknown; note?: unknown };
@@ -147,6 +148,15 @@ export async function POST(req: NextRequest) {
 
     // 读缓存是模块级的，改完强制刷一次，免得接下来 5 分钟还按旧价算
     await loadPrices(true);
+    // 单价是公开数据（页面就能看到），审计里记模型名 + 价格没有泄露问题
+    await logAudit({
+      action: "pricing.upsert",
+      actor: { id: actor.id, username: actor.username },
+      targetType: "pricing",
+      targetId: model,
+      detail: { model, prompt_per_mtok: prompt, completion_per_mtok: completion },
+      req,
+    });
     return Response.json({ ok: true });
   } catch (e) {
     return jsonError(500, "保存单价失败", (e as Error).message);
@@ -156,7 +166,7 @@ export async function POST(req: NextRequest) {
 /** 删除一个模型的单价（仅管理员），?model=xxx。删掉之后这个模型退回按差值估算 */
 export async function DELETE(req: NextRequest) {
   if (!statsEnabled()) return statsDisabled();
-  const { user, error } = await requireApiAdmin(req);
+  const { user: actor, error } = await requireApiAdmin(req);
   if (error) return error;
 
   const model = req.nextUrl.searchParams.get("model");
@@ -165,6 +175,14 @@ export async function DELETE(req: NextRequest) {
     const { error: delError } = await adminClient().from("relay_pricing").delete().eq("model", model);
     if (delError) throw new Error(delError.message);
     await loadPrices(true);
+    await logAudit({
+      action: "pricing.delete",
+      actor: { id: actor.id, username: actor.username },
+      targetType: "pricing",
+      targetId: model,
+      detail: { model },
+      req,
+    });
     return Response.json({ ok: true });
   } catch (e) {
     return jsonError(500, "删除单价失败", (e as Error).message);

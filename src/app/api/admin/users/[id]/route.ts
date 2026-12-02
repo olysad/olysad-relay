@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, notFound, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { logAudit, type AuditAction } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
   adminSetPassword,
@@ -79,7 +80,7 @@ async function readLimit(id: number): Promise<number | null> {
 
 export async function PATCH(req: NextRequest, ctx: Ctx) {
   if (!statsEnabled()) return statsDisabled();
-  const { error } = await requireApiAdmin(req);
+  const { user: actor, error } = await requireApiAdmin(req);
   if (error) return error;
 
   const id = await parseId(ctx);
@@ -129,6 +130,12 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
     const target = await findUserById(id);
     if (!target) return notFound();
 
+    // 限额的「改前值」：审计要记 before/after；响应行的兜底也用它。
+    // 放在写操作**之前**读，改完再读就只能看到新值了。
+    // （wantsLimit 为 false 时这个值用来补全响应行，和原来写在后面读等价——
+    //   这条路径本来就不会改限额。）
+    const limitBefore = await readLimit(id);
+
     // 降级前的保护：目标现在是管理员、要变成 user，且全站只剩他一个管理员 → 拒绝
     if (role === "user" && target.role === "admin") {
       const admins = await countAdmins();
@@ -150,13 +157,31 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
       }
     }
 
-    if (wantsPassword) await adminSetPassword(id, password);
+    // 一次 PATCH 可能同时改多项（密码 + 角色 + 限额），**每成功一步就立刻写一条审计**，
+    // 而不是攒到最后统一写：攒着的话，密码已经改了、后面的角色/限额却失败返回，
+    // 这条实际发生过的改密就永远没有记录。审计是旁路，失败也不影响业务（logAudit 吞异常）。
+    const audit = (action: AuditAction, detail: Record<string, unknown>) =>
+      logAudit({
+        action,
+        actor: { id: actor.id, username: actor.username },
+        targetType: "user",
+        targetId: id,
+        detail,
+        req,
+      });
+
+    if (wantsPassword) {
+      await adminSetPassword(id, password);
+      // 密码只记「已修改」，前后值都不落库（哈希也不记）
+      await audit("user.password", { username: target.username, password: "已修改" });
+    }
 
     let user = target;
     if (role && role !== target.role) {
       const updated = await setUserRole(id, role);
       if (!updated) return notFound();
       user = updated;
+      await audit("user.role", { username: target.username, before: target.role, after: role });
     }
 
     // 封禁 / 解封。**不动 relay_keys**：key 保持原样，
@@ -166,6 +191,11 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
       const updated = await setUserStatus(id, status);
       if (!updated) return notFound();
       user = updated;
+      await audit(status === "banned" ? "user.ban" : "user.unban", {
+        username: target.username,
+        before: target.status,
+        after: status,
+      });
     }
 
     // 限额放在最后写：前面几步（改密码 / 改角色）失败时就不会把限额先改掉一半。
@@ -188,6 +218,7 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
         allocationWarning = check.warning;
       }
       await setUserLimit(id, limitRaw);
+      await audit("user.limit", { username: target.username, before: limitBefore, after: limitRaw });
     }
 
     // 返回的这一行和 GET /api/admin/users 的行同形（含限额三字段），
@@ -195,7 +226,7 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
     //
     // limit 为 null 只表示「没读到」（readLimit 的约定），这时不拿它做判断，
     // 已花也照常算——限额 0 也是限额，花了多少一样要显示出来。
-    const limit = wantsLimit ? limitRaw : await readLimit(id);
+    const limit = wantsLimit ? limitRaw : limitBefore;
     const spent = await spentByUser(id);
     const row: AdminUserWithQuota = {
       id: user.id,
@@ -223,7 +254,7 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
 
 export async function DELETE(req: NextRequest, ctx: Ctx) {
   if (!statsEnabled()) return statsDisabled();
-  const { error } = await requireApiAdmin(req);
+  const { user: actor, error } = await requireApiAdmin(req);
   if (error) return error;
 
   const id = await parseId(ctx);
@@ -242,6 +273,15 @@ export async function DELETE(req: NextRequest, ctx: Ctx) {
 
     const removed = await deleteUser(id);
     if (!removed) return notFound();
+    // 账号已经没了，用户名只能从删除前的 target 快照里取——这正是审计要留的
+    await logAudit({
+      action: "user.delete",
+      actor: { id: actor.id, username: actor.username },
+      targetType: "user",
+      targetId: id,
+      detail: { username: target.username, role: target.role },
+      req,
+    });
     // 调用记录不删（relay_usage.key_id 置空），只是不再归属任何人
     return Response.json({ ok: true });
   } catch (e) {

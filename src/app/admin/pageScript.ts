@@ -1416,6 +1416,7 @@ function renderUsers() {
         limBtn(u) +
         '<button class="link" data-act="reset" data-id="' + u.id + '">重置密码</button>' +
         roleBtn + banBtn +
+        '<button class="link" data-act="kick" data-id="' + u.id + '">下线</button>' +
         '<button class="del" data-act="delete" data-id="' + u.id + '">删除</button>' +
       '</td>' +
     '</tr>';
@@ -1448,6 +1449,7 @@ function renderUsers() {
         '<div class="macts">' +
           limBtn(u) +
           '<button class="link" data-act="reset" data-id="' + u.id + '">重置密码</button>' + roleBtn + banBtn +
+          '<button class="link" data-act="kick" data-id="' + u.id + '">下线</button>' +
           '<button class="del" data-act="delete" data-id="' + u.id + '">删除</button>' +
         '</div>' +
       '</div>';
@@ -1463,6 +1465,7 @@ function renderUsers() {
       else if (act === 'limit') openLimitModal(u);
       else if (act === 'ban') setBan(u, true);
       else if (act === 'unban') setBan(u, false);
+      else if (act === 'kick') forceLogout(u);
       else if (act === 'promote' || act === 'demote') changeRole(u, act === 'promote' ? 'admin' : 'user');
     });
   });
@@ -1620,6 +1623,30 @@ async function setBan(u, ban) {
   }
 }
 
+/**
+ * 强制下线（2026-12-02 加）：把该用户所有已登录会话踢下线。
+ * 跟封禁的区别要在确认框里说清楚：只清会话、不动账号状态，
+ * 他马上能重新登录，名下 API 密钥也不受任何影响。
+ */
+async function forceLogout(u) {
+  if (!confirm('强制下线账号「' + u.username + '」？\n\n' +
+      '他所有已登录的会话会立即失效，需要重新登录。\n' +
+      '账号本身不受影响（不封禁），名下 API 密钥照常能用。')) return;
+  try {
+    const res = await fetch('/api/admin/users/' + encodeURIComponent(u.id) + '/sessions', { method: 'POST' });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip('下线失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    await loadUsers();
+    tip('已踢下线：' + u.username + '（所有会话已失效，需重新登录）', 'ok');
+  } catch (e) {
+    tip('网络错误，稍后再试', 'err');
+  }
+}
+
 /** 删除账号：二次确认里写清楚「会连带删密钥、记录会保留」 */
 async function removeUser(u) {
   if (!confirm('删除账号「' + u.username + '」？\n\n' +
@@ -1638,6 +1665,128 @@ async function removeUser(u) {
   } catch (e) {
     tip('网络错误，稍后再试', 'err');
   }
+}
+
+/* ================= 审计日志（2026-12-02 加） ================= */
+/*
+ * 只读板块：GET /api/admin/audit 按时间倒序给记录，offset 分页、每次 50 条。
+ * 页面上没有任何修改入口；detail 由后端保证不含密码/密钥，这里原样展示（截断 + title 看全）。
+ *
+ * 动作中文映射只做展示用，也是动作下拉的唯一数据源（下拉选项由 initAudit 按它填充，
+ * 两边不会各写一份对不上）。未知动作原样显示，不做拦截。
+ */
+const AUDIT_ACTION_LABELS = {
+  'auth.login': '登录',
+  'auth.login_failed': '登录失败',
+  'auth.logout_all': '退出所有设备',
+  'user.create': '建号',
+  'user.password': '改密码',
+  'user.role': '改角色',
+  'user.ban': '封禁',
+  'user.unban': '解封',
+  'user.limit': '改限额',
+  'user.delete': '删号',
+  'user.force_logout': '强制下线',
+  'settings.update': '改站点设置',
+  'pricing.upsert': '改单价',
+  'pricing.delete': '删单价',
+  'pricing.sync': '应用费率',
+  'billing.charge': '调整充值',
+  'billing.delete': '撤回充值',
+};
+
+/** 审计分页状态：offset 累加，rows 是已加载的全部行（append 时往后拼） */
+const state = { auditOffset: 0, auditTotal: 0, auditRows: [] };
+
+/**
+ * 拉审计记录。append=false 是重新加载（刷新 / 换筛选），true 是「加载更多」。
+ * 失败只在列表里显示一行「加载失败」（append 失败用顶部提示条，别把已加载的清掉），
+ * offset 只在成功后累加，失败后还能原样重试。
+ */
+async function loadAudit(append) {
+  const list = $('audit-list');
+  if (!list) return;
+  if (!append) { state.auditOffset = 0; state.auditRows = []; }
+  const action = $('audit-action') ? $('audit-action').value : '';
+  const more = $('audit-more');
+  if (more) more.disabled = true;
+  try {
+    const res = await fetch('/api/admin/audit?limit=50&offset=' + state.auditOffset +
+      '&action=' + encodeURIComponent(action), { cache: 'no-store' });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      if (append) tip('审计加载失败：' + (e.error || res.status), 'err');
+      else list.innerHTML = '<p class="dim">加载失败：' + esc(e.error || res.status) + '</p>';
+      return;
+    }
+    const d = await res.json();
+    const rows = Array.isArray(d.rows) ? d.rows : [];
+    state.auditRows = append ? state.auditRows.concat(rows) : rows;
+    state.auditTotal = Number(d.total) || 0;
+    state.auditOffset += rows.length;
+    renderAudit();
+  } catch (e) {
+    if (append) tip('网络错误，稍后再试', 'err');
+    else list.innerHTML = '<p class="dim">加载失败：网络错误，稍后再试</p>';
+  } finally {
+    if (more) more.disabled = false;
+  }
+}
+
+/** 渲染已加载的审计行 + 计数 + 「加载更多」显隐。所有文本走 esc() */
+function renderAudit() {
+  const list = $('audit-list');
+  if (!list) return;
+  const rows = state.auditRows;
+  const cnt = $('audit-count');
+  if (cnt) cnt.textContent = '已显示 ' + rows.length + ' / 共 ' + state.auditTotal + ' 条';
+  const more = $('audit-more');
+  if (more) more.style.display = rows.length < state.auditTotal ? '' : 'none';
+
+  if (!rows.length) {
+    list.innerHTML = '<p class="dim">没有审计记录</p>';
+    return;
+  }
+  list.innerHTML =
+    '<table class="chgtable"><tr><th>时间</th><th>操作者</th><th>动作</th><th>目标</th><th>来源 IP</th><th>详情</th></tr>' +
+    rows.map(r => {
+      // 目标：target_type#target_id；缺哪块就省哪块，全缺显示「—」
+      const hasType = r.target_type !== null && r.target_type !== undefined && r.target_type !== '';
+      const hasId = r.target_id !== null && r.target_id !== undefined && r.target_id !== '';
+      const target = hasType
+        ? String(r.target_type) + (hasId ? '#' + r.target_id : '')
+        : (hasId ? '#' + r.target_id : '—');
+      // 详情截断 80 字符，鼠标悬停 title 看全（title 里的引号由 esc 转义）
+      const detail = String(r.detail ?? '');
+      const short = detail.length > 80 ? detail.slice(0, 80) + '…' : detail;
+      return '<tr>' +
+        '<td>' + esc(new Date(r.created_at).toLocaleString('zh-CN')) + '</td>' +
+        '<td>' + esc(r.actor_username || '—') + '</td>' +
+        '<td>' + esc(AUDIT_ACTION_LABELS[r.action] || r.action || '—') + '</td>' +
+        '<td class="mono">' + esc(target) + '</td>' +
+        '<td class="mono">' + esc(r.client_ip || '—') + '</td>' +
+        '<td title="' + esc(detail) + '">' + esc(short || '—') + '</td>' +
+      '</tr>';
+    }).join('') + '</table>';
+}
+
+/** 填动作下拉（选项来自上面那份映射，第一项「全部动作」在 page.tsx 里）+ 绑事件 + 首次加载 */
+function initAudit() {
+  const sel = $('audit-action');
+  if (sel) {
+    Object.keys(AUDIT_ACTION_LABELS).forEach((act) => {
+      const opt = document.createElement('option');
+      opt.value = act;
+      opt.textContent = AUDIT_ACTION_LABELS[act];
+      sel.appendChild(opt);
+    });
+    // 换筛选 = 重新从第一页拉
+    sel.addEventListener('change', () => loadAudit(false));
+  }
+  $('audit-refresh').addEventListener('click', () => loadAudit(false));
+  $('audit-more').addEventListener('click', () => loadAudit(true));
+  loadAudit(false);
 }
 
 /* ---- 重置密码弹窗 ---- */
@@ -1982,6 +2131,9 @@ function init() {
 
   loadUsers();
   });
+
+  /* ---- 审计日志 ---- */
+  safeInit('审计日志', initAudit);
 }
 
 if (document.readyState === 'loading') {

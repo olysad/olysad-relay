@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
   SETTING_KEYS,
@@ -56,7 +57,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   if (!statsEnabled()) return statsDisabled();
-  const { user, error } = await requireApiAdmin(req);
+  const { user: actor, error } = await requireApiAdmin(req);
   if (error) return error;
 
   let body: {
@@ -72,6 +73,8 @@ export async function POST(req: NextRequest) {
   }
 
   const tasks: Promise<void>[] = [];
+  // 审计只记「本次改了哪些字段名」，**不记值**：这里全是密钥 / 请求头这类东西
+  const changedFields: string[] = [];
   const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
 
   // 上游密钥：空串表示清除。长度做个下限，防止手滑把「sk-」这种半截存进去
@@ -80,6 +83,7 @@ export async function POST(req: NextRequest) {
     const v = text(body.aihubmix_api_key);
     if (v && (v.length < 8 || /\s/.test(v))) return badRequest("密钥看起来不对（至少 8 位且不含空格）");
     tasks.push(setSetting(SETTING_KEYS.upstreamKey, v));
+    changedFields.push("aihubmix_api_key");
   }
 
   if (body.headers !== undefined) {
@@ -87,6 +91,7 @@ export async function POST(req: NextRequest) {
     const parsed = normalizeHeaders(body.headers);
     if (!parsed.ok) return badRequest(parsed.error);
     tasks.push(setCustomHeaders(parsed.headers));
+    changedFields.push("headers");
   }
 
   // 单价数据源：**写库前必须过 SSRF 校验**。这个地址之后会被服务端 fetch，
@@ -101,6 +106,7 @@ export async function POST(req: NextRequest) {
     } else {
       tasks.push(setPricingSourceUrl(null));
     }
+    changedFields.push("pricing_source_url");
   }
 
   // 充值服务费阶梯：**整份覆盖**，传 [] / 空 表示恢复默认阶梯。
@@ -116,11 +122,20 @@ export async function POST(req: NextRequest) {
       if (!parsed.ok) return badRequest(`服务费阶梯不合法：${parsed.error}`);
       tasks.push(setServiceFeeTiersRaw(serializeTiers(parsed.tiers)));
     }
+    changedFields.push("service_fee_tiers");
   }
 
   if (!tasks.length) return badRequest("没有要改的设置");
   try {
     await Promise.all(tasks);
+    await logAudit({
+      action: "settings.update",
+      actor: { id: actor.id, username: actor.username },
+      targetType: "settings",
+      targetId: null,
+      detail: { fields: changedFields },
+      req,
+    });
     return Response.json({
       settings: await settingsSummary(),
       headers: publicHeaders(await getCustomHeaders()),

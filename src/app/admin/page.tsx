@@ -103,6 +103,7 @@ function AdminView({ username }: { username: string }) {
           <button type="button" className="tab" data-tab="billing">收费管理</button>
           <button type="button" className="tab" data-tab="site">网站设置</button>
           <button type="button" className="tab" data-tab="users">用户管理</button>
+          <button type="button" className="tab" data-tab="audit">审计</button>
         </nav>
 
         <p id="tip" className="tip info" style={{ display: "none" }}></p>
@@ -474,6 +475,38 @@ function AdminView({ username }: { username: string }) {
         </div>
 
         {/*
+          ===== 审计日志（2026-12-02 加）=====
+          只读板块：记录管理员操作和登录相关动作，页面上没有任何修改入口。
+          数据来自 GET /api/admin/audit（按时间倒序，offset 分页，每次 50 条）。
+          动作下拉的选项由 pageScript.ts 按中文映射表填充（映射只维护那一份），
+          这里只放第一项「全部动作」。detail 由后端保证不含密码/密钥。
+        */}
+        <div className="panel" data-panel="audit">
+        <section>
+          <div className="billhead">
+            <h2>审计日志</h2>
+          </div>
+          <p className="hint" style={{ margin: "0 0 12px" }}>
+            只读、不可修改；记录管理员与登录相关操作。
+          </p>
+
+          <div className="adjust">
+            <select id="audit-action" className="admin-select" aria-label="按动作筛选">
+              <option value="">全部动作</option>
+            </select>
+            <button id="audit-refresh" className="ghost" type="button">刷新</button>
+            <span className="dim" id="audit-count"></span>
+          </div>
+
+          <div id="audit-list"><p className="dim">加载中…</p></div>
+
+          <div className="adjust" style={{ marginTop: 12 }}>
+            <button id="audit-more" className="ghost" type="button" style={{ display: "none" }}>加载更多</button>
+          </div>
+        </section>
+        </div>
+
+        {/*
           重置密码弹窗：同样是「随机生成只填框、保存才提交」。
           放页面上隐藏，点按钮再显示，比每次用 prompt() 更好看也更好用。
         */}
@@ -775,6 +808,13 @@ tr.banned .uname-cell { color: #8b949e; }
         border: 1px solid #e1e4e8; border-radius: 8px; }
 .qsum b { color: #1f2328; font-variant-numeric: tabular-nums; }
 .qsum .over { color: #cf222e; }
+
+/* ---- 审计日志（2026-12-02）----
+ * 表格复用 .chgtable 的样式，这里只补两点：
+ * 窄屏横向滚动（6 列在手机上放不下），时间列不折行。 */
+#audit-list { overflow-x: auto; }
+#audit-list .chgtable td { vertical-align: top; }
+#audit-list .chgtable td:first-child { white-space: nowrap; }
 
 /* ---- 重置密码弹窗 ---- */
 .pwmask { position: fixed; inset: 0; z-index: 1100; background: rgba(15,23,42,.38);

@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { logAudit } from "@/lib/audit";
 import { relayTarget, statsEnabled } from "@/lib/config";
 import {
   addCharge,
@@ -107,6 +108,8 @@ export async function POST(req: NextRequest) {
   const note = typeof body.note === "string" && body.note.trim() ? body.note.trim().slice(0, 100) : null;
 
   try {
+    // 审计要记「这次到底动了多少」：set 模式记目标值与实际差额，amount 模式记入账金额
+    let auditDetail: Record<string, unknown> | null = null;
     if (typeof body.set === "number" && Number.isFinite(body.set)) {
       // 「当前值」也要全量求和，不能拿被截断的最近 100 条算差额
       const current = await sumAllCharges();
@@ -115,10 +118,26 @@ export async function POST(req: NextRequest) {
         return Response.json({ ok: true, changed: false });
       }
       await addCharge(diff, note ?? `直接调整到 $${body.set}`);
+      auditDetail = { set: body.set, delta: diff, note };
     } else if (typeof body.amount === "number" && Number.isFinite(body.amount) && body.amount !== 0) {
-      await addCharge(Math.round(body.amount * 10000) / 10000, note);
+      const amount = Math.round(body.amount * 10000) / 10000;
+      await addCharge(amount, note);
+      auditDetail = { amount, note };
     } else {
       return badRequest("amount 或 set 必须是有效数字");
+    }
+
+    // 流水已经写进去了，先留痕再读汇总：
+    // 后面读上游 / 流水若失败会返回 500，但调账这个动作其实已经发生，不能因此漏记。
+    if (auditDetail) {
+      await logAudit({
+        action: "billing.charge",
+        actor: { id: user.id, username: user.username },
+        targetType: "billing",
+        targetId: null,
+        detail: auditDetail,
+        req,
+      });
     }
 
     const charged = await sumAllCharges();
@@ -142,6 +161,15 @@ export async function DELETE(req: NextRequest) {
   }
   try {
     await deleteCharge(id);
+    // 撤回也已经发生，先留痕再读汇总（理由同 POST）
+    await logAudit({
+      action: "billing.delete",
+      actor: { id: user.id, username: user.username },
+      targetType: "billing",
+      targetId: id,
+      detail: { id },
+      req,
+    });
     const charged = await sumAllCharges();
     const ledger = await loadLedger();
     const usage = await fetchUsage();

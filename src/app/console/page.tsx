@@ -544,6 +544,26 @@ async function doDelete(id) {
   }
 }
 
+/* ---------------- 退出所有设备 ---------------- */
+
+/**
+ * 把当前账号所有会话踢下线（后端顺带清 Cookie），成功后回登录页。
+ * 走统一的 api() 包装：401 会被它直接送去登录页，其余失败弹提示、留在本页。
+ */
+async function logoutAll() {
+  const btn = $('logout-all');
+  btn.disabled = true;
+  try {
+    const { res, data } = await api('/api/auth/logout-all', { method: 'POST' });
+    if (!res.ok) { alert('退出失败：' + (data.error || res.status)); return; }
+    location.href = '/login';
+  } catch (e) {
+    if (String(e && e.message) !== '需要登录') alert(String(e && e.message || '退出失败'));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 /* ---------------- 事件 ---------------- */
 
 /** 列表区用事件委托，重渲染后不用重新绑 */
@@ -610,6 +630,7 @@ document.addEventListener('DOMContentLoaded', () => {
   bindList();
   bindModal();
   $('refresh').addEventListener('click', () => load());
+  $('logout-all').addEventListener('click', logoutAll);
   load();
 });
 `;
@@ -626,6 +647,8 @@ function ConsoleView() {
           </div>
           <div className="acts">
             <button id="refresh" className="ghost">刷新</button>
+            {/* 退出所有设备：踢掉当前账号的全部会话（含本机），成功后回登录页 */}
+            <button id="logout-all" className="ghost" title="让所有已登录的设备退出，需要重新登录">退出所有设备</button>
           </div>
         </div>
 

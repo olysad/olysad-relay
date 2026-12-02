@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
   adminCreateUser,
@@ -133,7 +134,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   if (!statsEnabled()) return statsDisabled();
-  const { error } = await requireApiAdmin(req);
+  const { user: actor, error } = await requireApiAdmin(req);
   if (error) return error;
 
   let body: { username?: unknown; password?: unknown; role?: unknown; limit_usd?: unknown };
@@ -179,6 +180,15 @@ export async function POST(req: NextRequest) {
   try {
     const result = await adminCreateUser({ username, password, role: finalRole, limitUsd });
     if (!result.ok) return jsonError(409, "用户名已存在");
+    // 建号留痕：**不含密码**，只记用户名 / 角色 / 初始限额
+    await logAudit({
+      action: "user.create",
+      actor: { id: actor.id, username: actor.username },
+      targetType: "user",
+      targetId: result.user.id,
+      detail: { username: result.user.username, role: finalRole, limit_usd: limitUsd },
+      req,
+    });
     // 响应带上限额：前端就不用再猜这个新账号能花多少（0 的话还要提示「先分配额度」）
     const payload = {
       user: { ...result.user, credit_limit_usd: limitUsd, spent_usd: 0, over_limit: limitUsd <= 0, key_count: 0 },

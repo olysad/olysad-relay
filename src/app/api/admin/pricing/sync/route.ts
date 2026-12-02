@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import { getPricingSourceUrl } from "@/lib/settings";
 import {
@@ -112,7 +113,7 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   if (!statsEnabled()) return statsDisabled();
-  const { error } = await requireApiAdmin(req);
+  const { user: actor, error } = await requireApiAdmin(req);
   if (error) return error;
 
   let body: { models?: unknown; auto?: unknown };
@@ -155,12 +156,22 @@ export async function POST(req: NextRequest) {
     }
 
     if (!toWrite.length) {
+      // applied 0：没有任何写入，不算一次「应用费率」，不留审计
       return Response.json({ ok: true, applied: 0, message: "没有匹配到要写入的变动" });
     }
 
     const r = await applyPriceChanges(toWrite);
     // 双保险：applyPriceChanges 内部已经刷过缓存，这里再刷一次以防它中途出错
     await loadPrices(true);
+    // 单价直接关钱，留下「谁在什么时候批量应用了多少个模型的价格」
+    await logAudit({
+      action: "pricing.sync",
+      actor: { id: actor.id, username: actor.username },
+      targetType: "pricing",
+      targetId: null,
+      detail: { applied: r.applied, mode: auto ? "auto" : "selected" },
+      req,
+    });
     return Response.json({ ok: true, applied: r.applied, models: toWrite.map((m) => m.model) });
   } catch (e) {
     return jsonError(500, "写入单价失败", (e as Error).message);
