@@ -1,9 +1,10 @@
 import { NextRequest } from "next/server";
 import { statsEnabled } from "@/lib/config";
 import { findKeyByToken, looksLikeKey, readRelayKey } from "@/lib/keys";
-import { hitRateLimit } from "@/lib/ratelimit";
+import { hitRateLimitShared } from "@/lib/ratelimit";
 import { loadKeyUsage, KeyUsageDays } from "@/lib/usage";
 import { balanceOfKey } from "@/lib/balance";
+import { findUserById, isBanned } from "@/lib/users";
 
 export const dynamic = "force-dynamic";
 
@@ -32,7 +33,11 @@ export const dynamic = "force-dynamic";
  */
 
 /**
- * 每把 key 每分钟最多查 60 次；进程内计数，多实例各数各的（原因见 ratelimit.ts）。
+ * 每把 key 每分钟最多查 60 次。
+ *
+ * 用 `hitRateLimitShared`：计数存在数据库里，多实例共享同一份额度，
+ * 不会再出现「实例数 × 60」的放行量。RPC 故障时它会自动退回进程内计数，
+ * 不因为这个接口把查询打成 5xx（见 ratelimit.ts）。
  *
  * 故意**不做成环境变量可调**（2026-12-01 决定）：这是一道公开接口的防护闸门，
  * 做成开关就等于给「不经意配错 / 被误改」留了一个把线上限流关掉的口子——
@@ -67,9 +72,20 @@ export async function GET(req: NextRequest) {
   // 不存在、或已被停用，一律 401（停用等于「这把不带路了」）
   if (!key || key.status !== "active") return unauthorized();
 
+  // 账号是否被封：`relay_keys` 在封禁时**不会**被改，失效靠鉴权时多查这一道。
+  // 转发路由（keys.ts）已经这样做了，balance 以前漏了——被封的人还能拿 key
+  // 查余额和用量。查询失败按 401 处理，和「查库失败一律拒」同一套保守取舍。
+  try {
+    const owner = await findUserById(key.user_id);
+    if (!owner || isBanned(owner)) return unauthorized();
+  } catch (e) {
+    console.error("[balance] 校验账号状态失败:", (e as Error).message);
+    return unauthorized();
+  }
+
   // 到这一步 key 是有效的，才开始计数：
   // 拿乱码来刷的人连一个计数桶都占不到，也就刷不了别人的额度
-  const limit = hitRateLimit(`balance:${key.id}`, LIMIT_PER_MINUTE);
+  const limit = await hitRateLimitShared(`balance:${key.id}`, LIMIT_PER_MINUTE);
   if (!limit.allowed) {
     return Response.json(
       { error: "too many requests", detail: `每分钟最多 ${LIMIT_PER_MINUTE} 次，${limit.resetInSeconds} 秒后再试` },

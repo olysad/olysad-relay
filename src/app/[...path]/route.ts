@@ -8,7 +8,7 @@ import { getUpstreamKey } from "@/lib/settings";
 import { getCustomHeaders } from "@/lib/headers";
 import { invalidateSpent, isOverLimit, limitOfUser, spentByUser } from "@/lib/quota";
 import { estimateCostUsd } from "@/lib/pricing";
-import { hitRateLimit } from "@/lib/ratelimit";
+import { hitRateLimit, hitRateLimitShared } from "@/lib/ratelimit";
 import { clientIp } from "@/lib/clientIp";
 
 // Vercel Hobby 上限 5 分钟
@@ -250,10 +250,13 @@ function resolveUpstreamAuth(
  *      「一次请求一次 Supabase 查询 + 一次上游调用」的放大攻击。
  *      注意 `spentByUser` 每次都要分页扫一遍金额表，高频调用会把它打爆，
  *      这是最需要挡住的一类滥用。
+ *      用 `hitRateLimitShared`：计数在数据库里，多实例共享，阈值才是真的 300。
  *   2. **无效密钥的失败次数**（全局一个桶）：
  *      100 次 / 分钟。挡「拿假密钥狂刷」——每个假密钥都会先过 looksLikeKey，
  *      长得像的就要查一次库；不挡的话，一轮随机串就能把 Supabase 的查询配额烧掉。
- *      并发放量受实例数影响（进程内计数），这是有意的取舍，见 ratelimit.ts 文件头。
+ *      **故意仍用进程内计数**（`hitRateLimit`）：这是攻击者最容易打的路径，
+ *      每次失败都写一次数据库等于帮对方放大攻击，还会把限流本身变成数据库的负担。
+ *      代价是多实例时实际放行量 ≈ 实例数 × 100，这个取舍见 ratelimit.ts 文件头。
  *
  * 一律按「攻击者改不了的东西」做键（密钥 id / 固定桶名），不按 IP——
  * x-forwarded-for 是请求头，可以随便伪造，拿它当键等于把绕过方法直接告诉对方。
@@ -281,6 +284,7 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     }
     // 无效密钥计数：OPTIONS 预检不计数（它本来就不带密钥，线上浏览器会先打一次），
     // 其余一律记一笔。超了就 429——文案还是那句 401 的，免得给探测者额外信号。
+    // **这里保持内存计数**：这是攻击者最容易打的路径，每次失败都写库会帮对方放大攻击。
     const bad = hitRateLimit("relay:invalid-key", INVALID_KEY_RATE_PER_MINUTE);
     if (!bad.allowed) return tooManyRequests(bad.resetInSeconds);
 
@@ -296,7 +300,11 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
 
   // 已通过鉴权：按密钥限流。全局令牌（keyId 为 null）没有密钥 id，用固定桶名，
   // 全站共用一个额度——它本来就该只给服务器间调用用，量很小。
-  const rl = hitRateLimit(keyId != null ? `relay:key:${keyId}` : "relay:global", KEY_RATE_PER_MINUTE);
+  // 计数在数据库里（hitRateLimitShared），多实例共享同一份额度。
+  const rl = await hitRateLimitShared(
+    keyId != null ? `relay:key:${keyId}` : "relay:global",
+    KEY_RATE_PER_MINUTE,
+  );
   if (!rl.allowed) return tooManyRequests(rl.resetInSeconds);
 
   // 额度闸门：这个账号所有密钥累计花掉的钱 >= 管理员设的限额，就暂停服务。
