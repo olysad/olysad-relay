@@ -8,7 +8,10 @@
  * 注意：日志正文里不能出现反引号，也不能出现 `${`（会被当成插值）。
  */
 
+import { TOAST_HELPER_JS } from "../../_components/toastHelper";
+
 export const BODY = String.raw`
+${TOAST_HELPER_JS}
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? '-').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -33,6 +36,11 @@ const keyTag = (r) => r.key_prefix
 const LIMIT = 30;
 let cur = 1;
 let pages = 1;
+/**
+ * 连续失败期间只弹一次 toast：翻页、换筛选、切回标签页都可能连着打同一个失败的接口，
+ * 每次弹会把屏幕刷满；成功一次后重置，下次真失败再提醒。
+ */
+let failToasted = false;
 
 /** 筛选条件从页面上的 select 现读，加维度只要多一个 select[data-filter] */
 function currentQuery(page) {
@@ -140,21 +148,48 @@ function bindPagers() {
 }
 
 async function load(page) {
+  // 上一次失败过就先恢复「加载中…」：失败文案一直挂着，用户会以为重试没生效
+  if (failToasted) $('list').innerHTML = '<p class="dim">加载中…</p>';
   $('status').textContent = '加载中…';
-  const res = await fetch('/api/calls?' + currentQuery(page));
+  let res;
+  try {
+    res = await fetch('/api/calls?' + currentQuery(page));
+  } catch {
+    // 断网/服务没起来时 fetch 直接 reject。以前这里没人接，列表永远停在上一页或「加载中…」
+    listError('网络错误，请检查网络后重试');
+    return;
+  }
   if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); return; }
   if (!res.ok) {
     const e = await res.json().catch(() => ({}));
-    $('status').textContent = '加载失败：' + (e.error || res.status);
+    listError(e.error || ('HTTP ' + res.status));
     return;
   }
   const d = await res.json();
+  failToasted = false;
   cur = d.page;
   pages = d.pages;
   $('status').textContent = '共 ' + d.total + ' 条 · 每页 ' + d.limit + ' 条';
   renderList(d.rows);
   updatePagers();
   window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+/**
+ * 列表请求失败（首屏 / 翻页 / 换筛选 / 手动刷新 / 切回标签页都走这里）。
+ *
+ * 以前只把顶部 #status 改成「加载失败」一行小字，数据区却留着「加载中…」或上一页
+ * 的旧内容，用户既看不出失败、也不知道该干什么。现在数据区直接写失败态：
+ * 原因 + 下一步（刷新 / 换筛选），并补一次顶部 toast——手机上数据区可能已经滚出屏幕。
+ * 分页和筛选失败不做特殊处理：请求本身就带不过去，用户能做的动作是同一套。
+ */
+function listError(msg) {
+  $('status').textContent = '加载失败：' + msg;
+  $('list').innerHTML = '<p class="dim">加载失败：' + esc(msg) + '。点右上「刷新」重试，或换个筛选条件。</p>';
+  if (!failToasted) {
+    failToasted = true;
+    toastErr('调用记录加载失败：' + msg + '，点右上「刷新」重试');
+  }
 }
 
 document.addEventListener('DOMContentLoaded', () => {

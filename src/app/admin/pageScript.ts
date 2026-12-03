@@ -6,7 +6,10 @@
  *
  * 注意：本文件正文里不能出现反引号，也不能出现 "${"（会被当成插值）。
  */
+import { TOAST_HELPER_JS } from "../_components/toastHelper";
+
 export const BODY = String.raw`
+${TOAST_HELPER_JS}
 const $ = (id) => document.getElementById(id);
 /** 上一次拿到的 settings，用来判断「有没有改过」 */
 let last = null;
@@ -182,7 +185,7 @@ async function remove(model) {
   const res = await fetch('/api/pricing?model=' + encodeURIComponent(model), { method: 'DELETE' });
   if (!res.ok) {
     const e = await res.json().catch(() => ({}));
-    alert('删除失败：' + (e.error || res.status));
+    toastErr('删除失败：' + (e.error || res.status));
     return;
   }
   loadPricesPage();
@@ -823,7 +826,7 @@ function renderSyncResult(r) {
   if (bigBtn) bigBtn.addEventListener('click', () => {
     const picked = Array.from(document.querySelectorAll('.big-pick'))
       .filter(cb => cb.checked).map(cb => cb.dataset.model);
-    if (!picked.length) { alert('一个都没勾，没什么可应用的。'); return; }
+    if (!picked.length) { toastErr('一个都没勾，没什么可应用的。'); return; }
     applySync({ models: picked }, bigBtn);
   });
 }
@@ -939,13 +942,18 @@ function collectHeaders() {
   return { list: out };
 }
 
-/** 顶部提示条：type = ok | err | info */
+/**
+ * 统一提示入口：一律走顶部 toast（toast 由插在脚本顶部的 TOAST_HELPER_JS 提供，
+ * 底下是 window.__relayToast，见 _components/ToastBridge.tsx）。
+ *
+ * 为什么不再往页面里塞一条 #tip：以前提示写在文档流顶部，用户滚到页面中下部
+ * （比如点了某个用户行的「限额」）时根本看不见；弹窗类操作又会被遮罩盖住。
+ * toast 是 fixed + 最高层级，哪里触发都能看到，也和 /orders 页的行为一致。
+ * 保留 tip 这个名字是因为全页几十处调用，改名没收益、还容易漏改。
+ * type 语义不变：ok = 成功、err = 错误、info = 中性说明（缺省按 info）。
+ */
 function tip(msg, type) {
-  const el = $('tip');
-  if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
-  el.className = 'tip ' + (type || 'info');
-  el.textContent = msg;
-  el.style.display = 'block';
+  toast(msg, type || 'info');
 }
 
 async function loadSettings() {
@@ -2269,13 +2277,13 @@ function init() {
   $('bill-refresh').addEventListener('click', refreshBilling);
   $('chg-add').addEventListener('click', () => {
     const v = Number($('chg-input').value);
-    if (!Number.isFinite(v) || v === 0) { alert('请输入一个非 0 的数字'); return; }
+    if (!Number.isFinite(v) || v === 0) { toastErr('请输入一个非 0 的数字'); return; }
     adjustBilling({ amount: v, note: v > 0 ? '充值' : '扣减' });
     $('chg-input').value = '';
   });
   $('chg-set').addEventListener('click', () => {
     const v = Number($('chg-input').value);
-    if (!Number.isFinite(v) || v < 0) { alert('请输入一个非负数字'); return; }
+    if (!Number.isFinite(v) || v < 0) { toastErr('请输入一个非负数字'); return; }
     if (!confirm('把充值额直接调整成 ' + usd(v) + '？')) return;
     adjustBilling({ set: v, note: '直接调整' });
     $('chg-input').value = '';

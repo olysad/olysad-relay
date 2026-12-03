@@ -1,8 +1,10 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { requireUser } from "@/lib/session";
-import { KeyFilter, extraCss } from "../KeyFilter";
+import { KeyFilter } from "../KeyFilter";
+import { extraCss } from "../keyfilterCss";
 import { BODY as PAGE_SCRIPT } from "./PageScript";
+import ToastBridge from "../../_components/ToastBridge";
 import { css } from "../styles";
 
 export const metadata: Metadata = { title: "调用记录 · olysad-relay" };
@@ -25,6 +27,8 @@ function CallsView() {
   return (
     <>
       <script dangerouslySetInnerHTML={{ __html: script }} />
+      {/* 提示统一走顶部 toast：脚本里的失败提示由它挂到 window.__relayToast */}
+      <ToastBridge />
       <main>
         <div className="head">
           <div>

@@ -1,3 +1,6 @@
+import ToastBridge from "../_components/ToastBridge";
+import { TOAST_HELPER_JS } from "../_components/toastHelper";
+
 /**
  * 控制台：API 密钥管理。
  *
@@ -7,6 +10,10 @@
  * 和别的页面不同，这里的样式是**内联写在本文件里**的，没有往
  * dashboard/styles.ts 末尾追加——那个文件同时有好几个人在改，
  * 追加段容易互相覆盖。
+ *
+ * 提示统一走顶部 toast（toastify-js，见 _components/ToastBridge.tsx）：
+ * 本页有「新建 / 弹窗」这类流程，以前的 .toast / #err 提示条写在文档流里，
+ * 模态遮罩一开就被压在下面，用户根本看不到失败原因；改成浮层后一定盖在遮罩之上。
  */
 export const metadata = { title: "控制台 · olysad-relay" };
 export const dynamic = "force-dynamic";
@@ -71,13 +78,12 @@ tr:last-child td { border-bottom: 0; }
 .quota.full { border-color: #f0b8b3; background: #fff8f7; }
 .quota.full .qmsg { color: #cf222e; }
 
-/* ---- 顶部提示条：新建成功、停用成功这类一次性反馈 ---- */
-.toast { display: none; border-radius: 6px; padding: 9px 12px; font-size: 13px; margin: 0 0 16px;
-         border: 1px solid #b7e4b9; background: #f0fbf0; color: #1a7f37; }
+/* ---- 提示统一走顶部 toast（toastify-js，见 ToastBridge.tsx） ----
+ * 以前这里有两块文档流提示条（.toast / #err），模态遮罩（z-index: 50）一开
+ * 就把它们盖住，失败原因用户看不见。现在全部归一化到顶部浮层，
+ * 不再往页面里插提示 DOM。 */
 
 /* ---- 列表 ---- */
-#err { display: none; border-radius: 6px; padding: 9px 12px; font-size: 13px; margin: 0 0 16px;
-       border: 1px solid #f0b8b3; background: #fff5f4; color: #cf222e; }
 .keyname { font-weight: 500; }
 .kmask { font-size: 12.5px; color: #57606a; letter-spacing: .2px; }
 
@@ -171,6 +177,7 @@ tr.confirming .confirmbar { display: block; margin-top: 6px; }
 `;
 
 const script = `
+${TOAST_HELPER_JS}
 const $ = (id) => document.getElementById(id);
 /** 密钥上限：以 GET /api/keys 返回的 limit 为准，拿不到才用兜底值 */
 let LIMIT = ${KEY_LIMIT_DEFAULT};
@@ -219,18 +226,9 @@ function toLogin() {
   location.href = '/login?next=' + encodeURIComponent('/console');
 }
 
-function toast(msg) {
-  const t = $('toast');
-  t.textContent = msg;
-  t.style.display = msg ? 'block' : 'none';
-  clearTimeout(toast._t);
-  if (msg) toast._t = setTimeout(() => { t.style.display = 'none'; }, 4000);
-}
-
-function showErr(msg) {
-  $('err').textContent = msg || '';
-  $('err').style.display = msg ? 'block' : 'none';
-}
+/* 本页原来的 toast() / showErr() 已删除：统一用宿主注入的 TOAST_HELPER_JS
+ * （toast / toastErr）。原来的 #err 提示条还承担「常驻到下次操作」的语义，
+ * 现在 toast 会自己消失；长期状态（加载中 / 共 N 把密钥）仍写在页面顶部的 #status 里。 */
 
 /**
  * 统一的请求包装：返 {res, data}；401 直接跳登录，网络错误抛出去由调用方兜底。
@@ -343,15 +341,17 @@ function render() {
 
 /* ---------------- 数据 ---------------- */
 
-async function load(keepToast) {
-  showErr('');
-  if (!keepToast) toast('');
+/**
+ * 拉列表。失败只弹 toast、不改变已有列表——网络抖一下不该把用户眼前的密钥清空；
+ * 长期状态仍写 #status，用户随时能看见「加载失败」而不是靠一条会自动消失的提示。
+ */
+async function load() {
   $('status').textContent = '加载中…';
   try {
     const { res, data } = await api('/api/keys');
     if (!res.ok) {
       $('status').textContent = '加载失败';
-      showErr('密钥列表加载失败：' + (data.error || res.status));
+      toastErr('密钥列表加载失败：' + (data.error || res.status));
       return;
     }
     // 接口：{ keys: ApiKey[], limit: n }
@@ -361,7 +361,7 @@ async function load(keepToast) {
     $('status').textContent = '共 ' + rows.length + ' 把密钥 · 上限 ' + LIMIT + ' 把';
   } catch (e) {
     $('status').textContent = '加载失败';
-    if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '加载失败'));
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '加载失败'));
   }
 }
 
@@ -387,7 +387,8 @@ function openModal(stage) {
 }
 
 function closeModal() {
-  // 关掉「只显示一次」的弹窗 = 明文从此拿不回来，这是有意的；不再二次确认，免得太吵
+  // 只负责关窗和清状态；「明文弹窗要不要先确认」由调用方决定（见 canCloseModal），
+  // 因为「我已保存」按钮本身就是确认，不该再弹一次。
   $('modal').classList.remove('open');
   document.body.style.overflow = '';
   $('m-name').value = '';
@@ -397,6 +398,15 @@ function closeModal() {
   modalStage = null;
   if (lastFocus && typeof lastFocus.focus === 'function') lastFocus.focus();
   lastFocus = null;
+}
+
+/**
+ * 关窗前的守卫：明文弹窗一关，密钥就再也拿不回来了。
+ * 所以除了「我已保存」这个明确的确认动作，点遮罩、按 Esc 这类顺手关闭都要
+ * 先问一句——两条路径用同一套确认，避免「Esc 会拦、点遮罩不拦」的不一致。
+ */
+function canCloseModal() {
+  return modalStage !== 'secret' || confirm('关掉就看不到这把密钥了，确定已经保存好了吗？');
 }
 
 /** 复制明文：优先 Clipboard API；http 环境下它会不可用，退回 execCommand */
@@ -456,7 +466,7 @@ async function createKey() {
       // 429 = 到上限：后端给了中文话术，原样显示
       errEl.textContent = data.error || ('创建失败（' + res.status + '）');
       // 到上限说明本地列表过期了，顺手拉一次让按钮正确变灰
-      if (res.status === 429) load(true);
+      if (res.status === 429) load();
       return;
     }
     $('m-plain').textContent = plain;
@@ -465,7 +475,7 @@ async function createKey() {
     $('m-copy-msg').textContent = '';
     openModal('secret');
     // 本地先补一行占位，真正的数据随后拉一次（拿后端给的 id / 掩码 / 时间）
-    load(true);
+    load();
   } catch (e) {
     const m = String(e && e.message || '');
     if (m === '需要登录') return;
@@ -484,7 +494,6 @@ async function toggleStatus(id) {
   if (!k) return;
   const next = k.status === 'active' ? 'disabled' : 'active';
   const label = next === 'active' ? '启用' : '停用';
-  showErr('');
   try {
     // 接口：PATCH /api/keys/<id>，id 在路径里
     const { res, data } = await api('/api/keys/' + encodeURIComponent(k.id), {
@@ -492,16 +501,16 @@ async function toggleStatus(id) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ status: next }),
     });
-    if (!res.ok) { showErr(label + '失败：' + (data.error || res.status)); return; }
+    if (!res.ok) { toastErr(label + '失败：' + (data.error || res.status)); return; }
     // 本地先改，界面立刻有反馈；再拉一次确认后端值
     rows = rows.map(r => String(r.id) === String(id) ? Object.assign({}, r, { status: next }) : r);
     confirming = null;
     render();
     toast((next === 'active' ? '已启用「' : '已停用「') + (k.name || maskOf(k)) + '」' +
       (next === 'active' ? '，可以继续用了' : '，用它发请求会被拒绝'));
-    load(true);
+    load();
   } catch (e) {
-    if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '请求失败'));
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '请求失败'));
   }
 }
 
@@ -524,12 +533,11 @@ async function doDelete(id) {
   const k = rows.find(r => String(r.id) === String(id));
   const btn = document.querySelector('[data-act="del-ok"][data-id="' + id + '"]');
   if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
-  showErr('');
   try {
     // 接口：DELETE /api/keys/<id>
     const { res, data } = await api('/api/keys/' + encodeURIComponent(id), { method: 'DELETE' });
     if (!res.ok) {
-      showErr('删除失败：' + (data.error || res.status));
+      toastErr('删除失败：' + (data.error || res.status));
       if (btn) { btn.disabled = false; btn.textContent = '确认删除'; }
       return;
     }
@@ -537,9 +545,9 @@ async function doDelete(id) {
     confirming = null;
     render();
     toast('已删除「' + (k ? (k.name || maskOf(k)) : '') + '」' + (k ? '，这把密钥立刻失效' : ''));
-    load(true);
+    load();
   } catch (e) {
-    if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '请求失败'));
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '请求失败'));
     if (btn) { btn.disabled = false; btn.textContent = '确认删除'; }
   }
 }
@@ -555,10 +563,10 @@ async function logoutAll() {
   btn.disabled = true;
   try {
     const { res, data } = await api('/api/auth/logout-all', { method: 'POST' });
-    if (!res.ok) { alert('退出失败：' + (data.error || res.status)); return; }
+    if (!res.ok) { toastErr('退出失败：' + (data.error || res.status)); return; }
     location.href = '/login';
   } catch (e) {
-    if (String(e && e.message) !== '需要登录') alert(String(e && e.message || '退出失败'));
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '退出失败'));
   } finally {
     btn.disabled = false;
   }
@@ -602,6 +610,7 @@ function bindModal() {
     openModal('create');
   });
   $('m-cancel').addEventListener('click', closeModal);
+  // 「我已保存」就是这个弹窗的确认动作，不用再问一遍
   $('m-close').addEventListener('click', closeModal);
   $('m-copy').addEventListener('click', copySecret);
   $('m-save').addEventListener('click', createKey);
@@ -609,12 +618,14 @@ function bindModal() {
     if (e.key === 'Enter') { e.preventDefault(); createKey(); }
     if (e.key === 'Escape') { e.preventDefault(); closeModal(); }
   });
-  // 点遮罩（不是点里面的弹窗）关闭
-  $('modal').addEventListener('click', (e) => { if (e.target === $('modal')) closeModal(); });
-  // Esc 关闭；但明文弹窗要拦一下——关了就拿不回来了，别手滑
+  // 点遮罩（不是点里面的弹窗）关闭；和 Esc 走同一个守卫，明文弹窗先确认
+  $('modal').addEventListener('click', (e) => {
+    if (e.target === $('modal') && canCloseModal()) closeModal();
+  });
+  // Esc 关闭；明文弹窗要拦一下——关了就拿不回来了，别手滑
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || !$('modal').classList.contains('open')) return;
-    if (modalStage === 'secret' && !confirm('关掉就看不到这把密钥了，确定已经保存好了吗？')) return;
+    if (!canCloseModal()) return;
     closeModal();
   });
   // 离开页面前拦一下：明文还在屏幕上没复制走，提醒一句
@@ -639,6 +650,8 @@ function ConsoleView() {
   return (
     <>
       <script dangerouslySetInnerHTML={{ __html: script }} />
+      {/* 提示统一走顶部 toast（toastify-js），不再往文档流里插提示条 */}
+      <ToastBridge />
       <main>
         <div className="head">
           <div>
@@ -667,9 +680,6 @@ function ConsoleView() {
             <button id="open-create" className="primary">新建密钥</button>
           </div>
         </div>
-
-        <div className="toast" id="toast"></div>
-        <div id="err"></div>
 
         <section>
           <h2>我的密钥</h2>

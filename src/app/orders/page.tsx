@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { requireUser } from "@/lib/session";
+import ToastBridge from "../_components/ToastBridge";
+import { TOAST_HELPER_JS } from "../_components/toastHelper";
 
 /**
  * 我的订单：爱发电充值（下单 + 订单列表 + 查单/取消）。
@@ -54,11 +56,10 @@ button:disabled { opacity: .5; cursor: default; }
 section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
           padding: 18px 20px; margin-bottom: 20px; }
 
-/* ---- 顶部提示条 ---- */
-.toast { display: none; border-radius: 6px; padding: 9px 12px; font-size: 13px; margin: 0 0 16px;
-         border: 1px solid #b7e4b9; background: #f0fbf0; color: #1a7f37; }
-#err { display: none; border-radius: 6px; padding: 9px 12px; font-size: 13px; margin: 0 0 16px;
-       border: 1px solid #f0b8b3; background: #fff5f4; color: #cf222e; }
+/* ---- 提示统一走顶部 toast（toastify-js，见 ToastBridge.tsx） ----
+ * 以前这里有两块内联提示条（.toast / #err）插在文档流里，付款遮罩（z-index:1000）
+ * 一开就被盖住，「没查到支付记录」这类关键反馈用户根本看不见。现在全部
+ * 归一化到顶部浮层提示，不再往页面里插提示 DOM。 */
 
 /* ---- 新建充值：美元额度输入 + 支付按钮 ---- */
 .newpay { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
@@ -70,8 +71,6 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 .field input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
 .newpay .primary { padding: 9px 16px; }
 .hint { color: #8b949e; font-size: 12px; line-height: 1.6; margin: 10px 0 0; }
-.msg { color: #656d76; font-size: 12.5px; min-height: 18px; margin: 8px 0 0; }
-.msg a { color: #0969da; }
 
 /* ---- 实时报价：服务费 / 应付 / 汇率 ---- */
 .quote { font-size: 12.5px; color: #57606a; min-height: 18px; margin: 8px 0 0;
@@ -163,6 +162,7 @@ body.modalopen { overflow: hidden; }
 `;
 
 const script = `
+${TOAST_HELPER_JS}
 const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = ${PAGE_SIZE};
 const AMOUNT_MIN = ${AMOUNT_MIN};
@@ -240,18 +240,6 @@ function toLogin() {
   location.href = '/login?next=' + encodeURIComponent('/orders');
 }
 
-function toast(msg) {
-  const t = $('toast');
-  t.textContent = msg;
-  t.style.display = msg ? 'block' : 'none';
-  clearTimeout(toast._t);
-  if (msg) toast._t = setTimeout(() => { t.style.display = 'none'; }, 4000);
-}
-
-function showErr(msg) {
-  $('err').textContent = msg || '';
-  $('err').style.display = msg ? 'block' : 'none';
-}
 
 /**
  * 统一请求包装：返 {res, data}；401 直接跳登录，网络错误抛出去由调用方兜底。
@@ -294,8 +282,8 @@ function openPay(url) {
     try { win.opener = null; } catch (e) { /* 部分浏览器只读，忽略 */ }
     return true;
   }
-  $('create-msg').innerHTML = '浏览器拦截了新窗口，请 <a href="' + esc(url) +
-    '" target="_blank" rel="noopener noreferrer">点这里打开付款页</a>';
+  toast('浏览器拦截了新窗口，请 <a href="' + esc(url) +
+    '" target="_blank" rel="noopener noreferrer">点这里打开付款页</a>', 'err', true);
   return false;
 }
 
@@ -352,7 +340,8 @@ function showPayModal(o, payUrl) {
     (o.remark ? kvHtml('留言码', o.remark, true) : '');
   $('paymodal-tip').style.display = '';
   $('paymodal-tip').textContent = '付款页在新窗口打开；没看到的话再点一次「去这里付款」。'
-    + '「取消」只关闭这个提示，订单会保留为已取消，可在下方订单卡片继续操作。';
+    + '「取消」会先查单：确认未支付才把订单置为已取消（记录保留，可在下方卡片删除）；'
+    + '已经付过款的会先入账、不能取消。';
   $('paymodal-open').style.display = payModalPayUrl ? '' : 'none';
   setPayModalButtons(false);
   $('paymask').classList.add('open');
@@ -401,7 +390,7 @@ function checkLabel(o) {
 function checkBtnHtml(o) {
   const cooling = cooldownUntil[o.id] > Date.now();
   return '<button class="primary" data-act="check" data-id="' + esc(o.id) + '"' +
-    (cooling ? ' disabled' : '') + '>' + (cooling ? '查询中…' : checkLabel(o)) + '</button>';
+    (cooling ? ' disabled' : '') + '>' + (cooling ? '稍后可再查' : checkLabel(o)) + '</button>';
 }
 
 /**
@@ -485,13 +474,12 @@ function render() {
 /* ---------------- 数据 ---------------- */
 
 async function load(p) {
-  showErr('');
   $('status').textContent = '加载中…';
   try {
     const { res, data } = await api('/api/pay/afdian/orders?page=' + encodeURIComponent(String(p)));
     if (!res.ok) {
       $('status').textContent = '加载失败';
-      showErr('订单加载失败：' + (data.error || ('HTTP ' + res.status)));
+      toastErr('订单加载失败：' + (data.error || ('HTTP ' + res.status)));
       return;
     }
     orders = Array.isArray(data.orders) ? data.orders : [];
@@ -501,7 +489,7 @@ async function load(p) {
     $('status').textContent = total ? '共 ' + total + ' 笔充值订单' : '还没有订单';
   } catch (e) {
     $('status').textContent = '加载失败';
-    if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '加载失败'));
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '加载失败'));
   }
 }
 
@@ -580,18 +568,16 @@ function scheduleQuote() {
 /* ---------------- 新建充值 ---------------- */
 
 async function create() {
-  const msg = $('create-msg');
-  msg.textContent = '';
   // 输入是「目标美元额度」，不是人民币；人民币金额由服务端按报价算出
   const usdAmount = Number($('amount').value);
   if (!Number.isFinite(usdAmount) || usdAmount < AMOUNT_MIN || usdAmount > AMOUNT_MAX) {
-    msg.textContent = '额度要在 $' + AMOUNT_MIN + '–$' + AMOUNT_MAX + ' 之间';
+    toastErr('额度要在 $' + AMOUNT_MIN + '–$' + AMOUNT_MAX + ' 之间');
     $('amount').focus();
     return;
   }
   // 预览已经算过同一档输入、但应付超上限：这里直接拦住，别等到了爱发电付款页才发现付不了
   if (lastQuote && lastQuoteUsd === usdAmount && Number(lastQuote.cny) > CNY_LIMIT) {
-    msg.textContent = '应付 ' + cny(lastQuote.cny) + ' 超出爱发电单笔上限 ¥' + CNY_LIMIT + '，请调低额度';
+    toastErr('应付 ' + cny(lastQuote.cny) + ' 超出爱发电单笔上限 ¥' + CNY_LIMIT + '，请调低额度');
     $('amount').focus();
     return;
   }
@@ -617,21 +603,19 @@ async function create() {
     if (!res.ok) {
       // 403 = 充值未启用：后端给了中文说明，原样显示
       hidePayModal();
-      msg.textContent = data.error || ('创建失败（HTTP ' + res.status + '）');
+      toastErr(data.error || ('创建失败（HTTP ' + res.status + '）'));
       return;
     }
     if (!data.pay_url) {
       hidePayModal();
-      msg.textContent = '订单已创建，但没拿到付款页地址，请刷新列表后重试';
+      toastErr('订单已创建，但没拿到付款页地址，请刷新列表后重试');
       await load(1);
       return;
     }
-    // 建单会重新取一次汇率（可能比预览时新），把最终应付回显出来；对不上就明说
+    // 建单会重新取一次汇率（可能比预览时新）；对不上就明说，避免用户照预览价付款
     const finalCny = data.order ? Number(data.order.amountCny) : NaN;
     if (lastQuote && Number.isFinite(finalCny) && Math.abs(finalCny - Number(lastQuote.cny)) >= 0.01) {
-      msg.textContent = '汇率刚刚更新，本次应付 ' + cny(finalCny) + '（预览 ' + cny(lastQuote.cny) + '），以付款页金额为准。';
-    } else {
-      msg.textContent = '订单已创建，正在打开爱发电付款页…';
+      toast('汇率刚刚更新，本次应付 ' + cny(finalCny) + '（预览 ' + cny(lastQuote.cny) + '），以付款页金额为准。', 'info');
     }
     // 「正在创建订单」至少展示 CREATE_MIN_SHOW_MS，再切换成订单信息
     const wait = CREATE_MIN_SHOW_MS - (Date.now() - startedAt);
@@ -643,7 +627,7 @@ async function create() {
     await load(1);
   } catch (e) {
     hidePayModal();
-    if (String(e && e.message) !== '需要登录') msg.textContent = String(e && e.message || '创建失败');
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '创建失败'));
   } finally {
     btn.disabled = false;
     btn.textContent = '去爱发电支付';
@@ -665,14 +649,29 @@ function restoreCheck(id) {
  * 查询期间和之后 30 秒都禁用。
  * 每次查询都会打爱发电接口：冷却既是防连点，也给「支付到账延迟」留时间——
  * 刚付完立刻查经常还查不到，30 秒后再试成功率更高。
+ *
+ * 冷却一开始就把按钮文案从「查询中…」换掉：否则用户要对着「查询中…」等满 30 秒，
+ * 以为页面卡死（付款引导弹窗里的按钮更明显，它就在眼前）。
  */
 function startCooldown(id) {
   cooldownUntil[id] = Date.now() + COOLDOWN_MS;
+  setCoolingButtons(id);
   window.setTimeout(() => {
     delete cooldownUntil[id];
     restoreCheck(id);
     restorePayModalCheck(id);
   }, COOLDOWN_MS);
+}
+
+/** 冷却期按钮：列表卡片和付款弹窗里的「我已付款」一起锁住并说明还要等 */
+function setCoolingButtons(id) {
+  const listBtn = document.querySelector('[data-act="check"][data-id="' + String(id) + '"]');
+  if (listBtn) { listBtn.disabled = true; listBtn.textContent = '稍后可再查'; }
+  if (payModalOrderId != null && String(payModalOrderId) === String(id)) {
+    const b = $('paymodal-check');
+    b.disabled = true;
+    b.textContent = '稍后可再查';
+  }
 }
 
 async function check(id, btnEl) {
@@ -687,13 +686,14 @@ async function check(id, btnEl) {
   // 没有就按 data-act 找列表里那个（保持原有调用方式不变）。
   const btn = btnEl || document.querySelector('[data-act="check"][data-id="' + String(id) + '"]');
   if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
-  showErr('');
   try {
     const { res, data } = await api('/api/pay/afdian/orders/' +
       encodeURIComponent(String(id)) + '/check', { method: 'POST' });
     if (!res.ok) {
-      showErr('查询失败：' + (data.error || ('HTTP ' + res.status)));
-      restoreCheck(id);
+      // 查询失败也进冷却：连续失败时用户会反复点，每次都打爱发电接口，
+      // 既容易被平台限流，也会让「限流 429 → 再点 → 再 429」自我放大。
+      startCooldown(id);
+      toastErr('查询失败：' + (data.error || ('HTTP ' + res.status)));
       return;
     }
     const result = data.result;
@@ -705,13 +705,13 @@ async function check(id, btnEl) {
     }
     if (result === 'pending') {
       startCooldown(id);
-      toast('暂未查到支付记录，可能是到账延迟，1 分钟后再试');
+      toast('暂未查到支付记录，可能还没到账，30 秒后可再试');
       return;
     }
     if (result === 'expired') {
       // 补查后仍然没有支付记录：保持过期，冷却后再试或重新下单
       startCooldown(id);
-      toast('仍未查到支付记录');
+      toast('仍未查到支付记录，30 秒后可再试');
       // 原是待支付却收到 expired = 被并发标过期，刷新成真实状态
       if (fromStatus !== 'expired') await load(page);
       return;
@@ -720,7 +720,7 @@ async function check(id, btnEl) {
       startCooldown(id);
       if (fromStatus === 'cancelled') {
         // 点之前就是「已取消」：说明补查没查到已付款记录（后端会从 cancelled 补查入账）
-        toast('仍未查到支付记录');
+        toast('仍未查到支付记录，30 秒后可再试');
       } else {
         // 其它状态收到 cancelled = 被并发取消，刷新成真实状态
         toast('这笔订单已经取消了');
@@ -738,7 +738,8 @@ async function check(id, btnEl) {
     hidePayModal();
     await load(page);
   } catch (e) {
-    if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '查询失败'));
+    // 网络错误这类可以立刻重试，不进 30 秒冷却；按钮直接恢复可点
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '查询失败'));
     restoreCheck(id);
     restorePayModalCheck(id);
   }
@@ -753,12 +754,11 @@ async function doCancel(id, fromModal) {
   if (!window.confirm('取消前会先查单，已支付的订单不能取消。确认取消订单 ' + o.orderNo + ' 吗？')) return;
   const btn = document.querySelector('[data-act="cancel"][data-id="' + String(id) + '"]');
   if (btn) { btn.disabled = true; btn.textContent = '取消中…'; }
-  showErr('');
   try {
     const { res, data } = await api('/api/pay/afdian/orders/' +
       encodeURIComponent(String(id)) + '/cancel', { method: 'POST' });
     if (!res.ok) {
-      showErr('取消失败：' + (data.error || ('HTTP ' + res.status)));
+      toastErr('取消失败：' + (data.error || ('HTTP ' + res.status)));
       if (btn) { btn.disabled = false; btn.textContent = '取消订单'; }
       return;
     }
@@ -769,7 +769,7 @@ async function doCancel(id, fromModal) {
     if (fromModal) hidePayModal();
     await load(page);
   } catch (e) {
-    if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '取消失败'));
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '取消失败'));
     if (btn) { btn.disabled = false; btn.textContent = '取消订单'; }
   }
 }
@@ -790,12 +790,11 @@ async function doDelete(id) {
   if (!window.confirm(tip)) return;
   const btn = document.querySelector('[data-act="delete"][data-id="' + String(id) + '"]');
   if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
-  showErr('');
   try {
     const { res, data } = await api('/api/pay/afdian/orders/' + encodeURIComponent(String(id)),
       { method: 'DELETE' });
     if (!res.ok) {
-      showErr('删除失败：' + (data.error || ('HTTP ' + res.status)));
+      toastErr('删除失败：' + (data.error || ('HTTP ' + res.status)));
       if (btn) { btn.disabled = false; btn.textContent = '删除订单'; }
       return;
     }
@@ -814,7 +813,7 @@ async function doDelete(id) {
       await load(page);
     }
   } catch (e) {
-    if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '删除失败'));
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '删除失败'));
     if (btn) { btn.disabled = false; btn.textContent = '删除订单'; }
   }
 }
@@ -834,7 +833,7 @@ function reorder(id) {
     fill = Math.round((Number(o.amountCny) / Number(o.rateUsdCny)) * 100) / 100;
   }
   $('amount').value = String(Number.isFinite(fill) && fill > 0 ? Math.max(fill, AMOUNT_MIN) : ${AMOUNT_MIN});
-  $('create-msg').textContent = '已把额度填回上面，点「去爱发电支付」重新下单';
+  toast('已把额度填回上面，点「去爱发电支付」重新下单', 'info');
   const input = $('amount');
   if (input.scrollIntoView) input.scrollIntoView({ block: 'center', behavior: 'smooth' });
   // preventScroll：滚动已经在做，聚焦时别再跳一次，避免手机上页面抖两下
@@ -859,7 +858,7 @@ function onListClick(e) {
       // 打开已有订单的付款页也弹引导：用户从爱发电回来同样需要看到「我已付款」
       showPayModal(o);
     } else {
-      showErr('当前未启用爱发电充值，暂时无法打开付款页');
+      toastErr('当前未启用爱发电充值，暂时无法打开付款页');
     }
     return;
   }
@@ -912,6 +911,8 @@ export default async function OrdersPage() {
     <>
       <style dangerouslySetInnerHTML={{ __html: css }} />
       <script dangerouslySetInnerHTML={{ __html: script }} />
+      {/* 提示统一走顶部 toast（toastify-js），不再往文档流里插提示条 */}
+      <ToastBridge />
       <main>
         <div className="head">
           <div>
@@ -949,14 +950,10 @@ export default async function OrdersPage() {
             到账额度 = 你输入的美元本金；若在付款页改了金额，按「实付 / 应付」比例折算。
             多付不退、不多给（到账不超过目标本金），请按报价金额支付。
             金额以爱发电实际付款为准。付款页的「订单留言」REL-… 是到账凭证，请勿修改。
-            付款完成后回到本页点「我已支付」入账；到账可能有延迟，查不到时稍等 1 分钟再试
+            付款完成后回到本页点「我已支付」入账；到账可能有延迟，查不到时等 30 秒再试
             （已过期 / 已取消的订单也能点「我已支付，补查」补入账）。
           </p>
-          <p className="msg" id="create-msg"></p>
         </section>
-
-        <div className="toast" id="toast"></div>
-        <div id="err"></div>
 
         <section>
           <div className="listhead">
@@ -981,7 +978,7 @@ export default async function OrdersPage() {
             <div className="modalloading" id="paymodal-loading">
               <span className="modalspin" aria-hidden="true"></span>
               <p className="modalloadtext">稍等，正在为您创建订单…</p>
-              <p className="modalloadsub">创建好之后会自动打开爱发电付款页</p>
+              <p className="modalloadsub">创建好之后在弹窗里点「去这里付款」</p>
             </div>
             <p className="modallead" id="paymodal-lead"></p>
             <div className="modalkv" id="paymodal-kv"></div>

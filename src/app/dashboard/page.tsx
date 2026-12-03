@@ -23,8 +23,10 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { requireUser } from "@/lib/session";
 import { StatsCharts } from "./Charts";
-import { KeyFilter, extraCss } from "./KeyFilter";
+import { KeyFilter } from "./KeyFilter";
+import { extraCss } from "./keyfilterCss";
 import { BODY as PAGE_SCRIPT } from "./pageScript";
+import ToastBridge from "../_components/ToastBridge";
 import { css, quotaCss } from "./styles";
 
 export const metadata: Metadata = { title: "用量信息 · olysad-relay" };
@@ -51,6 +53,8 @@ function DataView() {
   return (
     <>
       <script dangerouslySetInnerHTML={{ __html: dataScript }} />
+      {/* 提示统一走顶部 toast：脚本里的失败提示由它挂到 window.__relayToast */}
+      <ToastBridge />
       <main>
         <div className="head">
           <div>
@@ -85,6 +89,13 @@ function DataView() {
             <button data-days="30">30 天</button>
           </div>
         </div>
+
+        {/*
+          统计加载失败横幅：由脚本填内容（原因 + 下一步），成功后自动隐藏。
+          放在数据区顶部而不是只改 #status：#status 是标题下的一行小字，容易被忽略，
+          失败后卡片还会停在「-」，用户会以为页面一直在加载。
+        */}
+        <div id="load-error" className="err" hidden></div>
 
         <div className="cards">
           <div className="card"><div className="lbl">调用次数</div><div className="val" id="calls">-</div></div>

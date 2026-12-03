@@ -13,6 +13,10 @@
  *
  * 样式全部内联在本组件的 <style> 里（前缀 kf-），不往 styles.ts 里加，
  * 免得和同事改同一个文件打架。
+ *
+ * 注意：页面级的补充样式（keybar / keytag / billowner）已经拆到 keyfilterCss.ts。
+ * 本文件是 "use client"，从这里 export 的字符串常量被服务端页面 import 到的是
+ * client 代理函数、不是字符串，拼进 <style>/<script> 会变成垃圾（2026-12 实证）。
  */
 "use client";
 
@@ -279,25 +283,3 @@ const keyFilterCss = `
 }
 `;
 
-/**
- * 页面上给「用量信息」这一族页面补的几条样式：全部内联 inject 在这几个组件的 <style> 里，
- * 不改 styles.ts（那文件同事也在追加）。前缀 key / keybar，撞概率极低。
- */
-export const extraCss = `
-/* 密钥列的小标签：sk-oly- 后面的 4 位，一眼能看出是哪把 */
-.keytag { display: inline-block; font-family: ui-monospace, Menlo, monospace; font-size: 11px;
-          color: #57606a; background: #f3f4f6; border-radius: 4px; padding: 1px 6px; }
-/* 账单区块：普通用户看不到调整控件，只留一句淡色说明 */
-.billowner { margin: 2px 0 0; padding: 8px 12px; background: #f6f8fa; border-radius: 6px;
-             font-size: 12.5px; color: #656d76; }
-/* 用量页顶部：密钥筛选 + 周期切换。手机上分两行，各自铺满，指头好点 */
-.keybar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-bottom: 18px; }
-.keybar .tabs { margin: 0; }
-@media (max-width: 520px) {
-  .keybar { flex-direction: column; align-items: stretch; gap: 10px; }
-  .keybar > * { width: 100%; }
-  .keybar .kf-wrap { flex-wrap: wrap; }
-  .keybar .kf-btn { flex: 1 1 auto; justify-content: space-between; }
-  .keybar .tabs button { flex: 1; padding: 8px 0; font-size: 14px; }
-}
-`;

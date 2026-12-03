@@ -28,6 +28,7 @@ import { requireUser } from "@/lib/session";
 import { css } from "../dashboard/styles";
 import { BODY as ADMIN_SCRIPT } from "./pageScript";
 import { AdminBoot } from "./AdminBoot";
+import ToastBridge from "../_components/ToastBridge";
 
 export const metadata: Metadata = { title: "管理员设置 · olysad-relay" };
 export const dynamic = "force-dynamic";
@@ -39,6 +40,14 @@ export default async function AdminPage() {
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: css + adminCss }} />
+      {/*
+        提示统一走顶部 toast（toastify-js，见 _components/ToastBridge.tsx）。
+        以前这里是文档流里的一条 #tip 提示条：用户滚到页面中下部时看不见，
+        弹窗（#pw-modal / #limit-modal，z-index 1100）上的反馈更是直接被遮罩盖住。
+        现在 ToastBridge 在客户端把 window.__relayToast 挂好，页面脚本统一调它，
+        页面里不再保留 #tip 节点和 .tip 样式。
+      */}
+      <ToastBridge />
       {me.role === "admin" ? <AdminView username={me.username} /> : <NoPermission />}
     </>
   );
@@ -106,7 +115,10 @@ function AdminView({ username }: { username: string }) {
           <button type="button" className="tab" data-tab="audit">审计</button>
         </nav>
 
-        <p id="tip" className="tip info" style={{ display: "none" }}></p>
+        {/*
+          这里原来有一条 <p id="tip">，提示统一改成顶部 toast 后删掉了。
+          页面脚本里 tip(msg, type) 保留同名函数、只换了实现（见 pageScript.ts）。
+        */}
 
         <div className="panel active" data-panel="bill">
         <section className="bill">
@@ -728,10 +740,8 @@ const adminCss = `
 .masked { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; background: #f6f8fa;
           border: 1px solid #e1e4e8; border-radius: 5px; padding: 1px 7px; color: #1f2328; }
 .hint.at { margin: 0 0 10px; }
-.tip { border-radius: 6px; padding: 9px 12px; font-size: 13px; margin: 0 0 16px; }
-.tip.ok { background: #e6f6ea; border: 1px solid #b7e1c0; color: #1a7f37; }
-.tip.err { background: #fff0ef; border: 1px solid #f5c2c0; color: #cf222e; }
-.tip.info { background: #f0f6ff; border: 1px solid #c8dcff; color: #0969da; }
+/* 提示统一走顶部 toast（toastify-js，见 _components/ToastBridge.tsx），
+   .tip 的文档流样式已随 #tip 节点一起删掉，别再加回来。 */
 .ghost.danger { color: #cf222e; border-color: #f5c2c0; }
 .ghost.danger:hover { background: #fff5f5; }
 .primary:disabled, .ghost:disabled { opacity: .5; cursor: default; }

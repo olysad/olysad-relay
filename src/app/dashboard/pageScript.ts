@@ -9,10 +9,22 @@
  * 页面顶部只有一块：#quota-*，「自己的额度」（限额 / 已用 / 余额），数据来自 /api/me/quota。
  * 管理员也一样——上游全站账单已整个搬到 /admin，这个页面不再请求 /api/billing。
  */
+import { TOAST_HELPER_JS } from "../_components/toastHelper";
+
 export const BODY = String.raw`
+${TOAST_HELPER_JS}
 const $ = (id) => document.getElementById(id);
 /** 当前选中的统计周期（天）。点「刷新」时按这个周期重新拉，不会被重置回 7 天 */
 let currentDays = 7;
+/** 统计是否成功渲染过一次：决定失败时「清空成失败态」还是「保留上次数据 + 顶部报错」 */
+let statsLoaded = false;
+/**
+ * 连续失败期间只弹一次 toast：切周期、换密钥、点刷新都可能反复打同一个失败的接口，
+ * 每次都弹会把屏幕刷满；成功一次后重置，下次真失败再提醒。
+ */
+let statsFailToasted = false;
+/** 额度块的连续失败同样只 toast 一次；额度是局部信息，内联提示才是主要反馈 */
+let quotaFailToasted = false;
 /** 当前筛选的密钥 id；null = 全部密钥。来源是地址栏 ?key_id=，由 KeyFilter 维护 */
 const keyId = () => {
   const raw = new URLSearchParams(location.search).get('key_id');
@@ -57,18 +69,55 @@ const dur = (ms) => {
 };
 /** 花费卡片的标题跟着统计周期变：1 天 / 7 天 / 30 天（一个月） */
 const costLabel = (days) => days === 1 ? '今日花费（估算）' : '最近 ' + days + ' 天花费（估算）';
+
+/**
+ * 统计加载失败：顶部 #status 说原因，数据区 #load-error 给下一步，再弹一次 toast。
+ *
+ * 为什么不能只改 #status：以前失败后卡片还是「-」、最近调用还是「加载中…」，
+ * 用户分不清是「还在加载」还是「已经失败」，只能干等。所以首次失败必须把数据区
+ * 换成明确的失败态；已经有过成功数据时只挂横幅、保留旧数字——把用户刚看到的
+ * 内容擦掉比留着旧数据更让人困惑。
+ */
+function statsError(msg) {
+  $('status').textContent = '加载失败：' + msg;
+  const banner = $('load-error');
+  if (banner) {
+    banner.textContent = '加载失败：' + msg + '。请点右上「刷新」重试。';
+    banner.hidden = false;
+  }
+  if (!statsLoaded) {
+    $('recent').innerHTML = '<p class="dim">加载失败，点右上「刷新」重试。</p>';
+  }
+  if (!statsFailToasted) {
+    statsFailToasted = true;
+    toastErr('统计加载失败：' + msg + '，点右上「刷新」重试');
+  }
+}
+
 async function load(days) {
   // 记住当前周期，「刷新」按钮按这个周期重新拉
   currentDays = days;
   const k = keyId();
-  const res = await fetch('/api/stats?days=' + days + (k ? '&key_id=' + encodeURIComponent(k) : ''));
+  let res;
+  try {
+    res = await fetch('/api/stats?days=' + days + (k ? '&key_id=' + encodeURIComponent(k) : ''));
+  } catch {
+    // 断网/服务没起来时 fetch 直接 reject。以前这里没人接，页面永远停在「加载中…」
+    statsError('网络错误，请检查网络后重试');
+    return;
+  }
   if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); return; }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    $('status').textContent = '加载失败：' + (err.error || res.status);
+    statsError(err.error || ('HTTP ' + res.status));
     return;
   }
   const s = await res.json();
+  // 成功：收起失败横幅，并允许下一次失败重新弹提示
+  statsLoaded = true;
+  statsFailToasted = false;
+  const banner = $('load-error');
+  if (banner) banner.hidden = true;
 
   // 图表和表格都由 React 组件渲染，这里只派发数据
   window.dispatchEvent(new CustomEvent('relay:stats', { detail: s }));
@@ -164,21 +213,37 @@ function renderQuota(q) {
   }
 }
 
-/** 拉自己的额度。失败不弹窗，只在提示行里说一声，不影响下面的统计 */
+/** 拉自己的额度。失败只影响这一块：内联提示 + 一次 toast，不动下面的统计 */
 async function loadQuota() {
   try {
     const res = await fetch('/api/me/quota', { cache: 'no-store' });
     if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); return; }
     if (!res.ok) {
       const e = await res.json().catch(() => ({}));
-      $('quota-note').textContent = '额度加载失败：' + (e.error || res.status);
-      $('quota-note').className = 'hint';
+      quotaError('额度加载失败：' + (e.error || res.status));
       return;
     }
     renderQuota(await res.json());
+    // 成功后允许下一次失败再提示
+    quotaFailToasted = false;
   } catch {
-    $('quota-note').textContent = '额度加载失败：网络错误';
-    $('quota-note').className = 'hint';
+    quotaError('额度加载失败：网络错误');
+  }
+}
+
+/**
+ * 额度加载失败的处理。
+ *
+ * 为什么 #quota-note 的内联提示继续保留：额度只是页面局部信息，失败不影响统计和最近调用，
+ * 用一整块错误页去盖住已经拿到的数据反而更糟。但内联提示藏在页面中段、容易被忽略
+ * （尤其是刷新后没有任何视觉变化），所以再补一次顶部 toast；连续失败只弹一次，别刷屏。
+ */
+function quotaError(msg) {
+  $('quota-note').textContent = msg;
+  $('quota-note').className = 'hint';
+  if (!quotaFailToasted) {
+    quotaFailToasted = true;
+    toastErr(msg + '（只影响本块额度信息，点右上「刷新」可重试）');
   }
 }
 
