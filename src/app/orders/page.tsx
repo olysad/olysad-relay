@@ -124,8 +124,8 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 .modalkv { border-top: 1px solid #eef0f2; border-bottom: 1px solid #eef0f2;
            padding: 10px 0; margin-bottom: 16px; font-variant-numeric: tabular-nums; }
 .modalkv .kv { font-size: 13px; padding: 3px 0; }
-.modalacts { display: flex; gap: 10px; }
-.modalacts .primary, .modalacts .ghost { flex: 1; padding: 11px 12px; font-size: 14px; }
+.modalacts { display: flex; gap: 8px; }
+.modalacts .primary, .modalacts .ghost { flex: 1; min-width: 0; padding: 11px 8px; font-size: 13.5px; white-space: nowrap; }
 .modaltip { color: #8b949e; font-size: 12px; line-height: 1.6; margin: 12px 0 0; }
 /* 加载态：转圈 + 一句等待文案，别让用户对着空白卡片等 */
 .modalloading { display: none; flex-direction: column; align-items: center; padding: 34px 0 24px; }
@@ -277,26 +277,24 @@ function findOrder(id) {
 /* ---------------- 打开付款页 ---------------- */
 
 /**
- * 把已经打开的占位窗口导航到付款页。
+ * 打开付款页：**当前页不跳走**，用新窗口打开（等价 a[target=_blank]）。
+ *
+ * 这条必须在**用户点击的同步调用栈**里执行：异步回调里调 window.open 会被浏览器
+ * 当弹窗拦掉（Safari / Chrome 都会）。所以流程是「先弹模态 → 用户看到订单信息 →
+ * 再尝试打开付款页」，被拦了就由页面上的「打开付款页」按钮兜底（那一次是同步点击）。
  * 断开 opener：付款页是外部站点，不给它通过 window.opener 回到本站上下文的机会。
- * 返回 false = 这个窗口已经不可用（用户关掉了 / 浏览器不允许导航），调用方自己兜底。
- */
-function navigatePayWin(win, url) {
-  if (!win || win.closed) return false;
-  try { win.opener = null; } catch (e) { /* 部分浏览器只读，忽略 */ }
-  try { win.location.href = url; return true; } catch (e) { return false; }
-}
-
-/**
- * 同步打开付款页（「打开付款页」按钮用：在点击的同步调用栈里开窗，不会被拦截）。
- * 真被拦了就给一个可点的链接，别让用户以为点了没反应。
+ * 返回 false = 被拦截，调用方负责提示。
  */
 function openPay(url) {
   let win = null;
-  try { win = window.open('about:blank', '_blank'); } catch (e) { win = null; }
-  if (navigatePayWin(win, url)) return;
+  try { win = window.open(url, '_blank'); } catch (e) { win = null; }
+  if (win) {
+    try { win.opener = null; } catch (e) { /* 部分浏览器只读，忽略 */ }
+    return true;
+  }
   $('create-msg').innerHTML = '浏览器拦截了新窗口，请 <a href="' + esc(url) +
     '" target="_blank" rel="noopener noreferrer">点这里打开付款页</a>';
+  return false;
 }
 
 /* ---------------- 付款引导弹窗 ---------------- */
@@ -311,9 +309,12 @@ function openPay(url) {
  * 取消订单仍然走订单卡片上那个按钮（它带「先查单」的确认）。
  */
 let payModalOrderId = null;
+/** 弹窗对应订单的付款页地址（「打开付款页」按钮 + 自动跳转用） */
+let payModalPayUrl = null;
 
 /** 弹窗按钮整体可用性（创建中禁用，避免用户点到一个还没建好的单） */
 function setPayModalButtons(disabled) {
+  $('paymodal-open').disabled = disabled;
   $('paymodal-check').disabled = disabled;
   $('paymodal-cancel').disabled = disabled;
   $('paymodal-close').disabled = disabled;
@@ -322,6 +323,7 @@ function setPayModalButtons(disabled) {
 /** 建单请求发出到返回之间：先占住屏幕，告诉用户「正在创建、别关页面」 */
 function showPayModalLoading() {
   payModalOrderId = null;
+  payModalPayUrl = null;
   $('paymodal').classList.add('loading');
   $('paymodal-title').textContent = '正在创建订单…';
   $('paymodal-lead').textContent = '';
@@ -332,10 +334,11 @@ function showPayModalLoading() {
   document.body.classList.add('modalopen');
 }
 
-/** 弹窗展示订单信息 + 两个按钮：我已付款 / 取消（取消只关弹窗） */
-function showPayModal(o) {
+/** 弹窗展示订单信息 + 三个按钮：打开付款页 / 我已付款 / 取消（取消只关弹窗） */
+function showPayModal(o, payUrl) {
   if (!o || o.id == null) return;
   payModalOrderId = o.id;
+  payModalPayUrl = payUrl || o.pay_url || null;
   $('paymodal').classList.remove('loading');
   $('paymodal-title').textContent = '订单已创建';
   $('paymodal-lead').textContent = '请在新窗口完成付款，然后回到本页点「我已付款」。';
@@ -346,8 +349,9 @@ function showPayModal(o) {
     kvHtml('应付', cny(o.amountCny)) +
     (o.remark ? kvHtml('留言码', o.remark, true) : '');
   $('paymodal-tip').style.display = '';
-  $('paymodal-tip').textContent = '付款页已在新窗口打开，没看到新窗口的话可能被浏览器拦截了。'
-    + '「取消」只关闭这个提示，订单会保留，可在下方订单卡片继续操作。';
+  $('paymodal-tip').textContent = '付款页在新窗口打开；没看到的话点「打开付款页」重新打开。'
+    + '「取消」只关闭这个提示，订单会保留为已取消，可在下方订单卡片继续操作。';
+  $('paymodal-open').style.display = payModalPayUrl ? '' : 'none';
   setPayModalButtons(false);
   $('paymask').classList.add('open');
   document.body.classList.add('modalopen');
@@ -355,6 +359,7 @@ function showPayModal(o) {
 
 function hidePayModal() {
   payModalOrderId = null;
+  payModalPayUrl = null;
   $('paymodal').classList.remove('loading');
   $('paymask').classList.remove('open');
   document.body.classList.remove('modalopen');
@@ -589,26 +594,14 @@ async function create() {
     return;
   }
 
-  // 跳转时机（2026-12-03 定）：点击后当前页**不跳走**，先弹「正在创建订单」模态；
-  // 建单成功后把模态换成订单信息，等模态真的渲染出来（下一帧）才把新窗口导航到付款页。
-  // 新窗口仍必须在「点击的同步调用栈」里先开一个 about:blank 占位，否则异步跳转会被拦截。
-  let payWin = null;
-  try { payWin = window.open('about:blank', '_blank'); } catch (e) { payWin = null; }
-  try {
-    // 占位窗口别让用户看白屏，先写一句「正在打开付款页」
-    if (payWin && payWin.document) {
-      payWin.document.title = '正在打开爱发电付款页…';
-      payWin.document.body.innerHTML =
-        '<p style="font:14px -apple-system,PingFang SC,sans-serif;padding:24px;color:#57606a">正在打开爱发电付款页…</p>';
-    }
-  } catch (e) { /* 窗口已关 / 浏览器限制，忽略 */ }
+  // 跳转顺序（2026-12-03 修）：
+  //   ① 点击后**不在当前页做跳转、也不预开 about:blank**——之前预开占位窗口会把焦点
+  //      切到一个空白页上，用户不手动切回来就永远看不到模态，也看不到爱发电页面；
+  //   ② 当前页弹「正在创建订单」模态 → 建单成功 → 换成订单信息模态（等它渲染完成）；
+  //   ③ 模态出来之后才去开爱发电付款页。异步栈里的 window.open 可能被浏览器拦截，
+  //      模态里的「打开付款页」按钮就是兜底（用户点它 = 同步手势，一定放行）。
   showPayModalLoading();
   const startedAt = Date.now();
-  const closePayWin = () => {
-    if (!payWin) return;
-    try { payWin.close(); } catch (e) { /* 已经关了 */ }
-    payWin = null;
-  };
 
   const btn = $('create');
   btn.disabled = true;
@@ -621,13 +614,11 @@ async function create() {
     });
     if (!res.ok) {
       // 403 = 充值未启用：后端给了中文说明，原样显示
-      closePayWin();
       hidePayModal();
       msg.textContent = data.error || ('创建失败（HTTP ' + res.status + '）');
       return;
     }
     if (!data.pay_url) {
-      closePayWin();
       hidePayModal();
       msg.textContent = '订单已创建，但没拿到付款页地址，请刷新列表后重试';
       await load(1);
@@ -643,8 +634,8 @@ async function create() {
     // 「正在创建订单」至少展示 CREATE_MIN_SHOW_MS，再切换成订单信息
     const wait = CREATE_MIN_SHOW_MS - (Date.now() - startedAt);
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    if (data.order) showPayModal(data.order);
-    // 等模态渲染完（下一帧）再跳转：对应「模态展示成功之后才去爱发电」
+    if (data.order) showPayModal(data.order, data.pay_url);
+    // 等模态渲染完（下一帧）再尝试打开付款页：对应「模态展示成功之后才跳转」
     await new Promise((resolve) => {
       if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => requestAnimationFrame(resolve));
@@ -652,15 +643,13 @@ async function create() {
         setTimeout(resolve, 0);
       }
     });
-    if (!navigatePayWin(payWin, data.pay_url)) {
-      closePayWin();
-      // 占位窗口不可用（被用户关掉 / 浏览器不允许导航）：退回同步开窗，再不行给可点的链接
-      openPay(data.pay_url);
+    if (!openPay(data.pay_url)) {
+      // 被浏览器拦了：告诉用户点模态里的「打开付款页」（那一次是同步点击，不会被拦）
+      $('paymodal-lead').textContent = '浏览器拦截了新窗口，请点下方「打开付款页」继续付款。';
     }
     // 新订单按创建时间倒序排在最前：回第 1 页刷新
     await load(1);
   } catch (e) {
-    closePayWin();
     hidePayModal();
     if (String(e && e.message) !== '需要登录') msg.textContent = String(e && e.message || '创建失败');
   } finally {
@@ -901,6 +890,12 @@ document.addEventListener('DOMContentLoaded', () => {
   $('next').addEventListener('click', () => load(page + 1));
   // 付款引导弹窗：关闭 / 取消订单（保留记录）/ 我已付款
   $('paymodal-close').addEventListener('click', hidePayModal);
+  $('paymodal-open').addEventListener('click', () => {
+    if (payModalPayUrl == null) return;
+    // 这一次是「用户点击的同步调用栈」，浏览器一定放行（自动跳转被拦时就靠它）
+    openPay(payModalPayUrl);
+    $('paymodal-lead').textContent = '请在付款页完成支付，然后回到本页点「我已付款」。';
+  });
   $('paymodal-cancel').addEventListener('click', () => {
     if (payModalOrderId == null) return;
     // 模态里的「取消」= 把订单置为已取消（不删记录）+ 关闭模态
@@ -998,6 +993,7 @@ export default async function OrdersPage() {
             <p className="modallead" id="paymodal-lead"></p>
             <div className="modalkv" id="paymodal-kv"></div>
             <div className="modalacts">
+              <button className="ghost" id="paymodal-open" disabled>打开付款页</button>
               <button className="primary" id="paymodal-check" disabled>我已付款</button>
               <button className="ghost" id="paymodal-cancel" disabled>取消</button>
             </div>
