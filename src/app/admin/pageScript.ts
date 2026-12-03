@@ -1552,15 +1552,18 @@ function limBtn(u) {
  * 为什么放在这里：给谁设限额之前，管理员得先知道总共还剩多少钱能分
  * （后端 PATCH 会用这个数字硬拦，这里只是提前让人看见，省得点保存才报错）。
  * 余额查不到时显示「未知」并说明原因——那是上游接口没回应，不是数据错。
+ *
+ * **超没超只认后端算好的 q.over**：余额是 4 位小数、页面只显示 2 位，
+ * 前端自己比会出「两个 $19.85 却提示超支」的假警报（之前就是这么错的）。
+ * 判定口径必须和保存时的 checkAllocation 是同一份（按分比较），所以只在服务端做。
  */
 function renderQuotaSummary(q) {
   const box = $('quota-summary');
   if (!box || !q) return;
-  const alloc = usdLim(q.allocated_usd || 0);
   const remain = q.remaining_usd === null || q.remaining_usd === undefined ? null : q.remaining_usd;
-  const over = remain !== null && (q.allocated_usd || 0) > remain;
+  const over = q.over === true;
   box.innerHTML =
-    '<span>已分配限额 <b>' + alloc + '</b></span>' +
+    '<span>已分配限额 <b>' + usdLim(q.allocated_usd || 0) + '</b></span>' +
     '<span>剩余估算余额 <b class="' + (over ? 'over' : '') + '">' + (remain === null ? '未知' : usdLim(remain)) + '</b></span>' +
     (over ? '<span class="over">已分配超过余额，请调低某些人的限额或先充值</span>' : '') +
     (remain === null && q.error ? '<span class="dim">（' + esc(q.error) + '）</span>' : '');

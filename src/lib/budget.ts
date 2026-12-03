@@ -94,11 +94,41 @@ export async function remainingBudget(): Promise<RemainingBudget> {
   return { used_usd: used, charged_usd: charged, remaining_usd: remaining, ...(error ? { error } : {}) };
 }
 
+/** 金额按「分」取整——页面显示、限额保存、分配校核都用这个粒度 */
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * 「已分配限额」是否真的超过「剩余估算余额」。
+ *
+ * **判定粒度是分**：差额不足 1 分按「相等」处理。
+ *
+ * 为什么必须有这一层：剩余余额是「充值额 − 上游已用」算出来的 4 位小数
+ * （实测余额 19.8461、管理页显示 $19.85），而限额只精确到分。拿两串
+ * 4 位小数直接比大小，会出现「页面显示两个 $19.85，却红字提示已超支」的假警报
+ * （2026-12-03 修）。`checkAllocation()` 的保存校核和 `/api/admin/users`
+ * 顶部的汇总共用这一个函数，避免「保存放行、汇总报超」两处口径打架。
+ *
+ * 查不到余额（null）不算超：交给界面显示「未知」，别拿未知当已知。
+ */
+export function isOverAllocated(allocated: number, remaining: number | null): boolean {
+  if (remaining === null) return false;
+  return round2(allocated - remaining) > 0;
+}
+
 /**
  * 分配限额前的前置检查：所有人的限额加起来不能超过剩余余额，否则多的部分就是我们在垫钱。
  *
+ * **调用方只有两个：管理员建号时给初始限额（`POST /api/admin/users`）、
+ * 管理员改限额（`PATCH /api/admin/users/[id]`）。** 用户充值入账（爱发电订单）
+ * 走数据库事务 `relay_afdian_credit_order` 直接加额度，**不经过这里**——
+ * 钱是用户真金白银付的，不能因为「估算余额不够」被卡（先垫资、后补仓）。
+ * 往充值路径加这个校核会让用户付了钱到不了账；`tests/allocation-guard.test.ts`
+ * 钉住这条边界，加错地方 CI 会直接红。
+ *
  * 判定**严格**：`已分配（不含本人）+ 新限额 > 剩余` 就拒绝。
- * 恰好等于剩余是允许的（等于就是刚好花完，不垫钱）。
+ * 恰好等于剩余是允许的（等于就是刚好花完，不垫钱）；精度按分（见 isOverAllocated）。
  *
  * 拿不到余额（上游挂了 / 没配上游密钥）时**放行**，但带上 warning——
  * 这个校验是为了防手滑，不该因为上游一时抽风就让人完全没法调限额；
@@ -140,11 +170,9 @@ export async function checkAllocation(
     };
   }
 
-  if (requested > remaining) {
-    // 浮点减出来会是 0.010000000000001563 这种尾巴，先按分取整再比较，
-    // 只有真超过 1 分钱才算超（免得显示一句吓人的长小数）
-    const over = Math.round((requested - remaining) * 100) / 100;
-    if (over <= 0) return { ok: true, requested_total: requested, remaining_usd: remaining };
+  if (isOverAllocated(requested, remaining)) {
+    // 先按分取整再算差额，只有真超过 1 分钱才算超（免得显示一句吓人的长小数）
+    const over = round2(requested - remaining);
     return {
       ok: false,
       requested_total: requested,

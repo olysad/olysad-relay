@@ -224,11 +224,11 @@ create table if not exists public.relay_redeem_codes (
 两种解法，建议用第一种：
 
 1. **用数据库原子自增**：`update relay_users set credit_limit_usd = credit_limit_usd + N where id = ?`。
-   这需要给 `quota.ts` 加一个 `addUserLimit(userId, delta)`，
-   并且**必须在写之前**跑 `checkAllocation`（总额校核），否则并发下总额会被突破。
-   注意 `checkAllocation` 本身也是「读余额 → 判断」，严格来说仍需串行化；
-   实操上的缓解是：**兑换接口按用户串行**（同一用户的兑换加锁），
-   跨用户的并发超额风险由「余额本身留有余量」吸收。
+   现成入口是 `quota.ts` 的 `addUserLimit(userId, delta)`（原子 RPC，已写好、目前无业务调用）。
+   **加额度时不要跑 `checkAllocation`**：兑换码和爱发电入账同口径——钱已经收了、
+   先垫资后补仓，用户兑换属于充值路径，不能因为估算余额不够被卡；
+   余额校核只在管理员手动分配额度时做（见 [../QUOTA.md](../QUOTA.md) 与 [../AFDIAN.md](../AFDIAN.md)）。
+   生成码时管理员先查一次余额，那是「发码前确认」，不是兑换时的闸门。
 2. 给 `credit_limit_usd` 加乐观锁（版本号列），失败重试。改动更大，不建议第一期做。
 
 > 这条是**实施时最容易出错的地方**：看起来只是「加个数字」，实际是并发写。
@@ -328,7 +328,7 @@ create table if not exists public.relay_redeem_codes (
 | 查看明文（管理员） | `api/admin/redeem/<id>/reveal`，GET | 单条解密，返回完整码。**必须留日志**：谁、何时、看了哪张 |
 | 防重用锁 | Redis `redeem:<sha256(码)>`，`SET NX EX 2592000` | 只做原子占位，不放业务数据 |
 | 迁移 | 新文件 `supabase/migrations/20261206_redeem_codes.sql` | ~~先跑迁移再部署~~，这次吸取上次教训：迁移**必须**先跑 |
-| 加额度 | `lib/quota.ts` 新增 `addUserLimit()` + 复用 `checkAllocation` | 见上面「竞态点」 |
+| 加额度 | `lib/quota.ts` 的 `addUserLimit()`（原子自增，**不校核余额**） | 见上面「竞态点」 |
 | 限流 | 按用户 | 兑换接口是登录后接口，仍要挡刷码 |
 | 审计 | 复用 `relay_redeem_codes` 的 `used_by` / `used_at` | 不再另开表：兑换记录本身就是审计，同一份数据不要存两处 |
 

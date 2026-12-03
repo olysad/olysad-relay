@@ -274,6 +274,10 @@ async function markIgnored(
  * 到账金额用订单行快照算，不用实时汇率：新单按「实付 / 应付」比例折算目标本金
  * （proRateUsd，应付 = amount_cny），旧单回退「实付 / 汇率快照」（cnyToUsd）。
  * 付款前后汇率或用户改价都不影响订单快照，账才对得上。
+ *
+ * ⚠️ **这里不做、也不许加「剩余余额」校核**：用户已经付过钱，入账不能因为
+ * 估算余额不足被拦（先垫资、后补仓）。余额校核只属于管理员手动分配额度
+ * （`lib/budget.ts` 的 checkAllocation，见 tests/allocation-guard.test.ts）。
  */
 async function creditPaidOrder(
   row: AfdianOrderRow,

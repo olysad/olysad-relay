@@ -10,7 +10,7 @@ import {
   validUsername,
 } from "@/lib/users";
 import { isOverLimit, limitsOfAllUsers, spentByAllUsers, totalAllocatedLimit } from "@/lib/quota";
-import { checkAllocation, remainingBudget } from "@/lib/budget";
+import { checkAllocation, isOverAllocated, remainingBudget } from "@/lib/budget";
 import type { Role, UserStatus } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -119,11 +119,15 @@ export async function GET(req: NextRequest) {
     for (const u of users) {
       if (u.credit_limit_usd != null) allocated += u.credit_limit_usd;
     }
+    // 超没超**在这里算一次**（按分比较，与保存时的 checkAllocation 同一口径）：
+    // 页面只负责显示。以前前端拿 4 位小数自己比，会把 19.8461 和 19.85
+    // 之间不足 1 分的差说成「已分配超过余额」（2026-12-03 修）。
     return Response.json({
       users,
       quota: {
         allocated_usd: Math.round(allocated * 10000) / 10000,
         remaining_usd: budget.remaining_usd,
+        over: isOverAllocated(allocated, budget.remaining_usd),
         ...(budget.error ? { error: budget.error } : {}),
       },
     });

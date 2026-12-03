@@ -357,6 +357,10 @@ create table public.relay_afdian_orders (
   事后还能靠 cancelled 补入账救回（见「状态机 → 竞态自愈」）。
 - 额度自增用数据库函数 `update ... set x = x + d`（行锁内原子），
   **禁止**服务端 read-modify-write——并发下会丢更新。
+- **入账不查余额（故意的）**：`relay_afdian_credit_order` 只做 CAS + 原子加额度，
+  不调用 `checkAllocation` / `remainingBudget`——用户已经付过钱，不能因为
+  「估算余额不够」被卡，先垫资、后补仓。余额校核只属于管理员手动分配额度
+  （见 [QUOTA.md](QUOTA.md) 与 `tests/allocation-guard.test.ts`）。
 
 ## 失败处理
 
