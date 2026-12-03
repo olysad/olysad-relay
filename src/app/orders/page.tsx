@@ -102,6 +102,49 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 .oacts .ghost, .oacts .primary { padding: 6px 12px; font-size: 12.5px; }
 .empty { color: #8b949e; text-align: center; padding: 30px 0; font-size: 13px; margin: 0; }
 
+/* ---- 付款引导弹窗：建单 / 打开付款页后留在当前页，用户从爱发电切回来一眼看到 ---- */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 1000; display: none;
+  align-items: center; justify-content: center; padding: 20px;
+  background: rgba(15, 20, 30, .45);
+}
+.modal-mask.open { display: flex; }
+.modal {
+  width: 100%; max-width: 420px; background: #fff; border-radius: 12px;
+  padding: 22px 24px 20px; box-shadow: 0 16px 48px rgba(0, 0, 0, .28);
+  animation: modalin .18s ease-out;
+}
+@keyframes modalin { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+.modalhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.modalhead h2 { font-size: 18px; margin: 0; }
+.modal-x { border: 0; background: transparent; color: #8b949e; font-size: 22px;
+           line-height: 1; padding: 0 2px; cursor: pointer; }
+.modal-x:hover { color: #1f2328; }
+.modallead { color: #57606a; font-size: 13px; line-height: 1.6; margin: 8px 0 14px; }
+.modalkv { border-top: 1px solid #eef0f2; border-bottom: 1px solid #eef0f2;
+           padding: 10px 0; margin-bottom: 16px; font-variant-numeric: tabular-nums; }
+.modalkv .kv { font-size: 13px; padding: 3px 0; }
+.modalacts { display: flex; gap: 10px; }
+.modalacts .primary, .modalacts .ghost { flex: 1; padding: 11px 12px; font-size: 14px; }
+.modaltip { color: #8b949e; font-size: 12px; line-height: 1.6; margin: 12px 0 0; }
+/* 加载态：转圈 + 一句等待文案，别让用户对着空白卡片等 */
+.modalloading { display: none; flex-direction: column; align-items: center; padding: 34px 0 24px; }
+.modal.loading .modalloading { display: flex; }
+.modal.loading .modalhead,
+.modal.loading .modallead,
+.modal.loading .modalkv,
+.modal.loading .modalacts,
+.modal.loading .modaltip { display: none; }
+.modalspin {
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 3px solid #e5e7eb; border-top-color: #1f2328;
+  animation: modalspin .8s linear infinite;
+}
+@keyframes modalspin { to { transform: rotate(360deg); } }
+.modalloadtext { margin: 16px 0 0; font-size: 14px; font-weight: 500; color: #1f2328; letter-spacing: .01em; }
+.modalloadsub { margin: 6px 0 0; font-size: 12px; color: #8b949e; }
+body.modalopen { overflow: hidden; }
+
 /* ---- 分页 ---- */
 .pager { display: flex; justify-content: center; align-items: center; gap: 14px; margin-top: 18px; }
 .pager .ghost { padding: 6px 14px; }
@@ -124,6 +167,8 @@ const AMOUNT_MIN = ${AMOUNT_MIN};
 const AMOUNT_MAX = ${AMOUNT_MAX};
 const CNY_LIMIT = ${CNY_LIMIT};
 const COOLDOWN_MS = ${COOLDOWN_MS};
+/** 点击 → 订单信息模态展示：至少留这么久给用户看「正在创建订单」，再展示订单并跳转 */
+const CREATE_MIN_SHOW_MS = 2500;
 /** 输入变化到报价请求的 debounce：400ms 既够快，又不会每敲一个键就打一次接口 */
 const QUOTE_DEBOUNCE_MS = 400;
 
@@ -254,6 +299,76 @@ function openPay(url) {
     '" target="_blank" rel="noopener noreferrer">点这里打开付款页</a>';
 }
 
+/* ---------------- 付款引导弹窗 ---------------- */
+
+/**
+ * 建单 / 打开付款页后弹的引导弹窗。
+ *
+ * 为什么要有：用户在新窗口付完款、切回本页时经常不知道下一步干什么，
+ * 也找不到「我已付款」在哪。这里用遮罩 + 居中卡片把订单信息和按钮怼到眼前：
+ * 从爱发电切回来一眼就能看到。弹窗**不自动消失**，直到用户点「我已付款」
+ * （成功后自动关）或点「取消 / ×」手动关。「取消」只关提示，不取消订单——
+ * 取消订单仍然走订单卡片上那个按钮（它带「先查单」的确认）。
+ */
+let payModalOrderId = null;
+
+/** 弹窗按钮整体可用性（创建中禁用，避免用户点到一个还没建好的单） */
+function setPayModalButtons(disabled) {
+  $('paymodal-check').disabled = disabled;
+  $('paymodal-cancel').disabled = disabled;
+  $('paymodal-close').disabled = disabled;
+}
+
+/** 建单请求发出到返回之间：先占住屏幕，告诉用户「正在创建、别关页面」 */
+function showPayModalLoading() {
+  payModalOrderId = null;
+  $('paymodal').classList.add('loading');
+  $('paymodal-title').textContent = '正在创建订单…';
+  $('paymodal-lead').textContent = '';
+  $('paymodal-kv').innerHTML = '';
+  $('paymodal-tip').style.display = 'none';
+  setPayModalButtons(true);
+  $('paymask').classList.add('open');
+  document.body.classList.add('modalopen');
+}
+
+/** 弹窗展示订单信息 + 两个按钮：我已付款 / 取消（取消只关弹窗） */
+function showPayModal(o) {
+  if (!o || o.id == null) return;
+  payModalOrderId = o.id;
+  $('paymodal').classList.remove('loading');
+  $('paymodal-title').textContent = '订单已创建';
+  $('paymodal-lead').textContent = '请在新窗口完成付款，然后回到本页点「我已付款」。';
+  $('paymodal-kv').innerHTML =
+    kvHtml('订单号', o.orderNo) +
+    (o.usdAmount != null ? kvHtml('目标额度', usd2(o.usdAmount)) : '') +
+    (o.feeUsd != null ? kvHtml('服务费', usd2(o.feeUsd)) : '') +
+    kvHtml('应付', cny(o.amountCny)) +
+    (o.remark ? kvHtml('留言码', o.remark, true) : '');
+  $('paymodal-tip').style.display = '';
+  $('paymodal-tip').textContent = '付款页已在新窗口打开，没看到新窗口的话可能被浏览器拦截了。'
+    + '「取消」只关闭这个提示，订单会保留，可在下方订单卡片继续操作。';
+  setPayModalButtons(false);
+  $('paymask').classList.add('open');
+  document.body.classList.add('modalopen');
+}
+
+function hidePayModal() {
+  payModalOrderId = null;
+  $('paymodal').classList.remove('loading');
+  $('paymask').classList.remove('open');
+  document.body.classList.remove('modalopen');
+  setPayModalButtons(false);
+}
+
+/** 30 秒冷却结束后，恢复弹窗里的「我已付款」按钮（只恢复仍对应同一订单的弹窗） */
+function restorePayModalCheck(id) {
+  if (payModalOrderId == null || (id != null && payModalOrderId !== id)) return;
+  const b = $('paymodal-check');
+  b.disabled = false;
+  b.textContent = '我已付款';
+}
+
 /* ---------------- 渲染 ---------------- */
 
 function badgeHtml(o) {
@@ -282,21 +397,30 @@ function checkBtnHtml(o) {
     (cooling ? ' disabled' : '') + '>' + (cooling ? '查询中…' : checkLabel(o)) + '</button>';
 }
 
-/** 待支付可付款/查单/取消；过期和已取消不能付款但可补查、重新下单；已到账什么都不给 */
+/**
+ * 订单卡片按钮：
+ *   - pending：打开付款页 / 我已支付 / 取消订单 / 删除订单（删除 = 先取消、再删除）；
+ *   - cancelled / expired：重新下单 / 我已支付（补查）/ 删除订单；
+ *   - ignored（0 元单）：删除订单；
+ *   - credited：什么都不给（对账依据，不能删）。
+ */
 function actsHtml(o) {
+  const del = '<button class="ghost danger" data-act="delete" data-id="' + esc(o.id) + '">删除订单</button>';
   if (o.status === 'pending') {
     const noPay = !o.pay_url;
     return '<button class="ghost" data-act="pay" data-id="' + esc(o.id) + '"' +
         (noPay ? ' disabled title="当前未启用爱发电充值"' : '') + '>打开付款页</button>' +
       checkBtnHtml(o) +
-      '<button class="ghost danger" data-act="cancel" data-id="' + esc(o.id) + '">取消订单</button>';
+      '<button class="ghost danger" data-act="cancel" data-id="' + esc(o.id) + '">取消订单</button>' +
+      del;
   }
   if (canRecheck(o)) {
     // 过期 / 已取消也要留「我已支付」：后端的查单入账对这两种状态同样适用，
     // 不补这一刀，用户付了款但由于到账延迟 / 取消竞态，钱就悬空了。
     return '<button class="ghost" data-act="reorder" data-id="' + esc(o.id) + '">重新下单</button>' +
-      checkBtnHtml(o);
+      checkBtnHtml(o) + del;
   }
+  if (o.status === 'ignored') return del;
   return '';
 }
 
@@ -465,10 +589,21 @@ async function create() {
     return;
   }
 
-  // 付款页必须在「点击的同步调用栈」里开窗，否则会被弹窗拦截（Safari 尤其严格）：
-  // 先占一个空白窗口，建单成功后把地址改成 pay_url；失败就把占位窗口关掉。
+  // 跳转时机（2026-12-03 定）：点击后当前页**不跳走**，先弹「正在创建订单」模态；
+  // 建单成功后把模态换成订单信息，等模态真的渲染出来（下一帧）才把新窗口导航到付款页。
+  // 新窗口仍必须在「点击的同步调用栈」里先开一个 about:blank 占位，否则异步跳转会被拦截。
   let payWin = null;
   try { payWin = window.open('about:blank', '_blank'); } catch (e) { payWin = null; }
+  try {
+    // 占位窗口别让用户看白屏，先写一句「正在打开付款页」
+    if (payWin && payWin.document) {
+      payWin.document.title = '正在打开爱发电付款页…';
+      payWin.document.body.innerHTML =
+        '<p style="font:14px -apple-system,PingFang SC,sans-serif;padding:24px;color:#57606a">正在打开爱发电付款页…</p>';
+    }
+  } catch (e) { /* 窗口已关 / 浏览器限制，忽略 */ }
+  showPayModalLoading();
+  const startedAt = Date.now();
   const closePayWin = () => {
     if (!payWin) return;
     try { payWin.close(); } catch (e) { /* 已经关了 */ }
@@ -487,11 +622,13 @@ async function create() {
     if (!res.ok) {
       // 403 = 充值未启用：后端给了中文说明，原样显示
       closePayWin();
+      hidePayModal();
       msg.textContent = data.error || ('创建失败（HTTP ' + res.status + '）');
       return;
     }
     if (!data.pay_url) {
       closePayWin();
+      hidePayModal();
       msg.textContent = '订单已创建，但没拿到付款页地址，请刷新列表后重试';
       await load(1);
       return;
@@ -503,6 +640,18 @@ async function create() {
     } else {
       msg.textContent = '订单已创建，正在打开爱发电付款页…';
     }
+    // 「正在创建订单」至少展示 CREATE_MIN_SHOW_MS，再切换成订单信息
+    const wait = CREATE_MIN_SHOW_MS - (Date.now() - startedAt);
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (data.order) showPayModal(data.order);
+    // 等模态渲染完（下一帧）再跳转：对应「模态展示成功之后才去爱发电」
+    await new Promise((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => requestAnimationFrame(resolve));
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
     if (!navigatePayWin(payWin, data.pay_url)) {
       closePayWin();
       // 占位窗口不可用（被用户关掉 / 浏览器不允许导航）：退回同步开窗，再不行给可点的链接
@@ -512,6 +661,7 @@ async function create() {
     await load(1);
   } catch (e) {
     closePayWin();
+    hidePayModal();
     if (String(e && e.message) !== '需要登录') msg.textContent = String(e && e.message || '创建失败');
   } finally {
     btn.disabled = false;
@@ -540,10 +690,11 @@ function startCooldown(id) {
   window.setTimeout(() => {
     delete cooldownUntil[id];
     restoreCheck(id);
+    restorePayModalCheck(id);
   }, COOLDOWN_MS);
 }
 
-async function check(id) {
+async function check(id, btnEl) {
   const o = findOrder(id);
   // pending 和 expired/cancelled 都允许查单：后两种是「补查补入账」，
   // 过期只是展示态、取消也可能是竞态（用户取消后其实已经付了款）。
@@ -551,7 +702,9 @@ async function check(id) {
   if (!o || o.status === 'credited' || o.status === 'ignored') return;
   if (cooldownUntil[id] > Date.now()) return;
   const fromStatus = o.status;
-  const btn = document.querySelector('[data-act="check"][data-id="' + String(id) + '"]');
+  // 列表卡片和弹窗里的「我已付款」共用这个函数：优先操作传进来的按钮，
+  // 没有就按 data-act 找列表里那个（保持原有调用方式不变）。
+  const btn = btnEl || document.querySelector('[data-act="check"][data-id="' + String(id) + '"]');
   if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
   showErr('');
   try {
@@ -565,6 +718,7 @@ async function check(id) {
     const result = data.result;
     if (result === 'credited') {
       toast('已到账，额度已经加上');
+      hidePayModal();
       await load(page);
       return;
     }
@@ -593,18 +747,25 @@ async function check(id) {
       }
       return;
     }
-    if (result === 'ignored') { toast('这笔订单金额为 0，未计入额度'); await load(page); return; }
+    if (result === 'ignored') {
+      toast('这笔订单金额为 0，未计入额度');
+      hidePayModal();
+      await load(page);
+      return;
+    }
     toast('订单状态：' + result);
+    hidePayModal();
     await load(page);
   } catch (e) {
     if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '查询失败'));
     restoreCheck(id);
+    restorePayModalCheck(id);
   }
 }
 
 /* ---------------- 取消订单 ---------------- */
 
-async function doCancel(id) {
+async function doCancel(id, fromModal) {
   const o = findOrder(id);
   if (!o) return;
   // 文案必须说清「先查单」：已付款但还没点「我已支付」的订单取消时会先入账，不能取消
@@ -620,13 +781,60 @@ async function doCancel(id) {
       if (btn) { btn.disabled = false; btn.textContent = '取消订单'; }
       return;
     }
-    if (data.result === 'cancelled') toast('订单已取消');
+    if (data.result === 'cancelled') toast('订单已取消（记录会保留在下方，可随时删除）');
     else if (data.result === 'credited') toast('这笔订单已经付款到账，不能取消');
     else toast('订单状态已变化，已刷新列表');
+    // 从弹窗点「取消」：关掉遮罩，订单留成已取消状态（不删记录）
+    if (fromModal) hidePayModal();
     await load(page);
   } catch (e) {
     if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '取消失败'));
     if (btn) { btn.disabled = false; btn.textContent = '取消订单'; }
+  }
+}
+
+/* ---------------- 删除订单 ---------------- */
+
+/**
+ * 删除订单：先查单确认没付款才删（后端做），已付款的会先入账、然后拒绝删除。
+ * 未付款且未取消的订单（pending）删除 = 先取消、再删除。
+ * 删完如果当前页空了，自动回上一页，别让用户停在一页空白上。
+ */
+async function doDelete(id) {
+  const o = findOrder(id);
+  if (!o) return;
+  const tip = o.status === 'pending'
+    ? '这笔订单还没付款。删除会先取消、再删除记录，删除后无法恢复。确认删除 ' + o.orderNo + ' 吗？'
+    : '删除会先查单确认没付款，删除后无法恢复。确认删除 ' + o.orderNo + ' 吗？';
+  if (!window.confirm(tip)) return;
+  const btn = document.querySelector('[data-act="delete"][data-id="' + String(id) + '"]');
+  if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
+  showErr('');
+  try {
+    const { res, data } = await api('/api/pay/afdian/orders/' + encodeURIComponent(String(id)),
+      { method: 'DELETE' });
+    if (!res.ok) {
+      showErr('删除失败：' + (data.error || ('HTTP ' + res.status)));
+      if (btn) { btn.disabled = false; btn.textContent = '删除订单'; }
+      return;
+    }
+    if (data.result === 'deleted') {
+      toast('订单已删除');
+      hidePayModal();
+      // 当前页删空时回上一页（最后一页删完的常见情况）
+      const nextPage = orders.length <= 1 && page > 1 ? page - 1 : page;
+      await load(nextPage);
+    } else if (data.result === 'credited') {
+      toast('这笔订单已经付款到账，不能删除');
+      hidePayModal();
+      await load(page);
+    } else {
+      toast('订单状态已变化，已刷新列表');
+      await load(page);
+    }
+  } catch (e) {
+    if (String(e && e.message) !== '需要登录') showErr(String(e && e.message || '删除失败'));
+    if (btn) { btn.disabled = false; btn.textContent = '删除订单'; }
   }
 }
 
@@ -665,12 +873,18 @@ function onListClick(e) {
   if (!Number.isFinite(id)) return;
   if (act === 'pay') {
     const o = findOrder(id);
-    if (o && o.pay_url) openPay(o.pay_url);
-    else showErr('当前未启用爱发电充值，暂时无法打开付款页');
+    if (o && o.pay_url) {
+      openPay(o.pay_url);
+      // 打开已有订单的付款页也弹引导：用户从爱发电回来同样需要看到「我已付款」
+      showPayModal(o);
+    } else {
+      showErr('当前未启用爱发电充值，暂时无法打开付款页');
+    }
     return;
   }
   if (act === 'check') { check(id); return; }
   if (act === 'cancel') { doCancel(id); return; }
+  if (act === 'delete') { doDelete(id); return; }
   if (act === 'reorder') { reorder(id); return; }
 }
 
@@ -685,6 +899,17 @@ document.addEventListener('DOMContentLoaded', () => {
   $('amount').addEventListener('input', scheduleQuote);
   $('prev').addEventListener('click', () => { if (page > 1) load(page - 1); });
   $('next').addEventListener('click', () => load(page + 1));
+  // 付款引导弹窗：关闭 / 取消订单（保留记录）/ 我已付款
+  $('paymodal-close').addEventListener('click', hidePayModal);
+  $('paymodal-cancel').addEventListener('click', () => {
+    if (payModalOrderId == null) return;
+    // 模态里的「取消」= 把订单置为已取消（不删记录）+ 关闭模态
+    doCancel(payModalOrderId, true);
+  });
+  $('paymodal-check').addEventListener('click', () => {
+    if (payModalOrderId == null) return;
+    check(payModalOrderId, $('paymodal-check'));
+  });
   load(1);
   // 首屏就把默认额度（$10）的报价算出来，用户不用先改一次输入
   loadQuote();
@@ -757,6 +982,28 @@ export default async function OrdersPage() {
             <button id="next" className="ghost" disabled>下一页 ›</button>
           </div>
         </section>
+
+        {/* 付款引导弹窗：创建订单 / 打开付款页后弹出；用户从爱发电切回来一眼看到「我已付款」 */}
+        <div className="modal-mask" id="paymask">
+          <div className="modal" id="paymodal" role="dialog" aria-modal="true" aria-labelledby="paymodal-title">
+            <div className="modalhead">
+              <h2 id="paymodal-title">正在创建订单…</h2>
+              <button className="modal-x" id="paymodal-close" aria-label="关闭">×</button>
+            </div>
+            <div className="modalloading" id="paymodal-loading">
+              <span className="modalspin" aria-hidden="true"></span>
+              <p className="modalloadtext">稍等，正在为您创建订单…</p>
+              <p className="modalloadsub">创建好之后会自动打开爱发电付款页</p>
+            </div>
+            <p className="modallead" id="paymodal-lead"></p>
+            <div className="modalkv" id="paymodal-kv"></div>
+            <div className="modalacts">
+              <button className="primary" id="paymodal-check" disabled>我已付款</button>
+              <button className="ghost" id="paymodal-cancel" disabled>取消</button>
+            </div>
+            <p className="modaltip" id="paymodal-tip"></p>
+          </div>
+        </div>
       </main>
     </>
   );

@@ -30,6 +30,14 @@
 | `pricing.upsert` / `pricing.delete` | 改 / 删模型单价 | 模型名、价格 |
 | `pricing.sync` | 应用费率刷新 | 应用数量、模式 |
 | `billing.charge` / `billing.delete` | 调整 / 撤回充值 | 金额 / 流水 id、备注 |
+| `afdian.order_created` | 用户创建充值订单（爱发电） | 订单号、目标额度、服务费、应付人民币、汇率快照 |
+| `afdian.order_credited` | 充值入账（查单确认 / 取消或删除时发现已付款） | 订单号、实付、到账额度、爱发电单号 |
+| `afdian.order_cancelled` | 用户取消充值订单 | 订单号、目标额度、应付人民币 |
+| `afdian.order_deleted` | 用户删除充值订单 | 订单号、删除前状态、目标额度、应付人民币 |
+
+> 管理动作的 actor 是管理员；`afdian.*` 这几个是**用户自己**的充值动作，
+> actor 记的是下单人（`target_type = afdian_order`、`target_id` 是 relay 订单号），
+> 管理员在审计 Tab 里也能按这些动作筛出来。
 
 ## 隐私红线（写埋点前必看）
 

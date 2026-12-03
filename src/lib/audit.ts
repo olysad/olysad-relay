@@ -35,7 +35,11 @@ export type AuditAction =
   | "pricing.delete"
   | "pricing.sync"
   | "billing.charge"
-  | "billing.delete";
+  | "billing.delete"
+  | "afdian.order_created"
+  | "afdian.order_credited"
+  | "afdian.order_cancelled"
+  | "afdian.order_deleted";
 
 /**
  * 全部合法动作。两个用途：
@@ -60,6 +64,10 @@ export const AUDIT_ACTIONS: readonly AuditAction[] = [
   "pricing.sync",
   "billing.charge",
   "billing.delete",
+  "afdian.order_created",
+  "afdian.order_credited",
+  "afdian.order_cancelled",
+  "afdian.order_deleted",
 ];
 
 /** 判断一个字符串是不是白名单里的动作（审计查询的 ?action= 用它） */

@@ -1911,6 +1911,10 @@ const AUDIT_ACTION_LABELS = {
   'pricing.sync': '应用费率',
   'billing.charge': '调整充值',
   'billing.delete': '撤回充值',
+  'afdian.order_created': '创建充值订单',
+  'afdian.order_credited': '充值入账',
+  'afdian.order_cancelled': '取消充值订单',
+  'afdian.order_deleted': '删除充值订单',
 };
 
 /** 审计分页状态：offset 累加，rows 是已加载的全部行（append 时往后拼） */

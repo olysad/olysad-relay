@@ -3,6 +3,7 @@ import { buildPayUrl } from "@/lib/afdian";
 import { badRequest, jsonError, requireApiUser, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { createOrder, listOrders } from "@/lib/orderStore";
+import { logAudit } from "@/lib/audit";
 import { hitRateLimit } from "@/lib/ratelimit";
 import { getAfdianSettings } from "@/lib/settings";
 
@@ -122,6 +123,21 @@ export async function POST(req: NextRequest) {
 
   try {
     const { order, payUrl } = await createOrder(user.id, usd);
+    // 充值订单创建留痕：谁、充多少、应付多少、汇率快照多少（不记任何凭据）
+    await logAudit({
+      action: "afdian.order_created",
+      actor: { id: user.id, username: user.username },
+      targetType: "afdian_order",
+      targetId: order.orderNo,
+      detail: {
+        orderNo: order.orderNo,
+        usdAmount: order.usdAmount,
+        feeUsd: order.feeUsd,
+        amountCny: order.amountCny,
+        rateUsdCny: order.rateUsdCny,
+      },
+      req,
+    });
     return Response.json({ order, pay_url: payUrl });
   } catch (e) {
     const msg = (e as Error).message ?? String(e);

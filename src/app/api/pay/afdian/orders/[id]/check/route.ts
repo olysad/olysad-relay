@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, requireApiUser, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
+import { logAudit } from "@/lib/audit";
 import { checkAndCreditOrder } from "@/lib/orderStore";
 import { hitRateLimit } from "@/lib/ratelimit";
 
@@ -67,6 +68,22 @@ export async function POST(req: NextRequest, ctx: Ctx) {
 
   try {
     const { order, result } = await checkAndCreditOrder(user.id, id);
+    // 只有真正入账才留痕；pending / cancelled 这些「没查到」不记，避免刷屏
+    if (result === "credited") {
+      await logAudit({
+        action: "afdian.order_credited",
+        actor: { id: user.id, username: user.username },
+        targetType: "afdian_order",
+        targetId: order.orderNo,
+        detail: {
+          orderNo: order.orderNo,
+          paidAmountCny: order.paidAmountCny,
+          creditedUsd: order.creditedUsd,
+          outTradeNo: order.outTradeNo,
+        },
+        req,
+      });
+    }
     return Response.json({ order, result });
   } catch (e) {
     return orderError(e);

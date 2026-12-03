@@ -10,7 +10,10 @@ import { AUDIT_ACTIONS, isAuditAction } from "../src/lib/audit";
 
 describe("审计动作白名单", () => {
   it("合法动作能被识别", () => {
-    for (const action of ["auth.login", "user.ban", "user.limit", "settings.update", "billing.charge"]) {
+    for (const action of [
+      "auth.login", "user.ban", "user.limit", "settings.update", "billing.charge",
+      "afdian.order_created", "afdian.order_credited", "afdian.order_cancelled", "afdian.order_deleted",
+    ]) {
       assert.equal(isAuditAction(action), true, action);
     }
   });

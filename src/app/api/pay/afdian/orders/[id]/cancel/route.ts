@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { badRequest, jsonError, requireApiUser, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
+import { logAudit } from "@/lib/audit";
 import { cancelOrder } from "@/lib/orderStore";
 import { hitRateLimit } from "@/lib/ratelimit";
 
@@ -68,6 +69,31 @@ export async function POST(req: NextRequest, ctx: Ctx) {
 
   try {
     const { order, result } = await cancelOrder(user.id, id);
+    if (result === "cancelled") {
+      await logAudit({
+        action: "afdian.order_cancelled",
+        actor: { id: user.id, username: user.username },
+        targetType: "afdian_order",
+        targetId: order.orderNo,
+        detail: { orderNo: order.orderNo, amountCny: order.amountCny, usdAmount: order.usdAmount },
+        req,
+      });
+    } else if (result === "credited") {
+      // 取消前查单发现已经付了款：按入账处理，和 check 入账同一种动作
+      await logAudit({
+        action: "afdian.order_credited",
+        actor: { id: user.id, username: user.username },
+        targetType: "afdian_order",
+        targetId: order.orderNo,
+        detail: {
+          orderNo: order.orderNo,
+          paidAmountCny: order.paidAmountCny,
+          creditedUsd: order.creditedUsd,
+          outTradeNo: order.outTradeNo,
+        },
+        req,
+      });
+    }
     return Response.json({ order, result });
   } catch (e) {
     return orderError(e);

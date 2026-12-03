@@ -554,3 +554,74 @@ export async function cancelOrder(
     result: toStatus(fresh.status) === "credited" ? "credited" : "not_available",
   };
 }
+
+/**
+ * 删除订单（2026-12-03 加）。
+ *
+ * 规则（用户确认过的口径）：
+ *   - **已到账（credited）不能删**：那是对账依据，删了账单和额度对不上；
+ *   - **已取消 / 过期 / 已忽略可以删**；
+ *   - **待支付（pending）删除 = 先取消、再删除**（未付款且未取消的单）；
+ *   - **删之前一定先查单**：cancelled / expired / pending 都可能其实已经付过款
+ *     （晚付款、取消与查单的竞态），直接删记录会让这笔钱永远无法入账。
+ *     查到已付款就先按正常路径入账（返回 credited），这张单就不能删了。
+ *
+ * 删除用**带状态条件的 DELETE**（`status in (...)`）：从「取消」到「删除」之间
+ * 如果被并发的查单入账了（状态变 credited），这条 DELETE 会删 0 行，改为返回
+ * 「已到账、不能删」——不会出现「额度加了但订单记录没了」的悬空。
+ *
+ * 返回的 order 是**删除前的快照**（成功时也会带），给审计留订单号 / 金额用。
+ */
+export async function deleteOrder(
+  userId: number,
+  orderId: number,
+): Promise<{ order: OrderView | null; result: "deleted" | "credited" | "not_allowed" }> {
+  const row = await fetchOrderRow(userId, orderId);
+  if (row.status === "credited") {
+    return { order: toOrderView(row), result: "credited" };
+  }
+
+  // 删前查单：防「已付款但还没入账」的单被删掉，钱悬空
+  const matched = await findPaidByRemark(row.remark);
+  if (matched) {
+    const credited = await creditPaidOrder(row, matched);
+    if (credited.result === "credited") {
+      return { order: credited.order, result: "credited" };
+    }
+    // 其余结果（ignored 等）：不是真入账，可以继续删
+  }
+
+  // 未付款且还没取消：先取消再删（用户要求「删除就等于直接取消并删除」）
+  if (row.status === "pending" || row.status === "expired") {
+    try {
+      const updated = await casUpdateActive(row.id, { status: "cancelled" });
+      if (updated.length === 0) {
+        // 并发改了状态：可能刚被别的请求入账了
+        const fresh = await fetchOrderRow(userId, orderId);
+        return {
+          order: toOrderView(fresh),
+          result: fresh.status === "credited" ? "credited" : "not_allowed",
+        };
+      }
+    } catch (e) {
+      throw new Error(`删除前取消失败：${(e as Error).message}`);
+    }
+  }
+
+  const { error, count } = await adminClient()
+    .from("relay_afdian_orders")
+    .delete({ count: "exact" })
+    .eq("id", row.id)
+    .eq("user_id", userId)
+    .in("status", ["pending", "expired", "cancelled", "ignored"]);
+  if (error) throw new Error(`删除订单失败：${error.message}`);
+  if (!count) {
+    // 删除条件没命中 = 期间被并发入账（或已不存在），重读给真实状态
+    const fresh = await fetchOrderRow(userId, orderId);
+    return {
+      order: toOrderView(fresh),
+      result: fresh.status === "credited" ? "credited" : "not_allowed",
+    };
+  }
+  return { order: toOrderView(row), result: "deleted" };
+}
