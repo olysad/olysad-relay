@@ -14,6 +14,7 @@ src/
 │   ├── login/page.tsx              # 登录
 │   ├── register/page.tsx           # 注册已关闭的说明页
 │   ├── console/page.tsx            # 控制台：管自己的密钥
+│   ├── orders/page.tsx             # 我的订单：爱发电充值（建单 / 付款引导弹窗 / 查单入账 / 取消 / 删除）
 │   ├── dashboard/                  # 用量信息
 │   │   ├── page.tsx                # 概览（卡片 + 图表 + 最近调用）
 │   │   ├── calls/page.tsx          # 记录页（分页 + 筛选）
@@ -35,7 +36,8 @@ src/
 │       ├── stats/ calls/           # 用量统计与明细（支持 ?key_id=）
 │       ├── billing/ pricing/       # 账单（全限 admin）、单价（改操作限 admin）
 │       ├── balance/                 # 免登录查账号余额 + 这把 key 的用量（只认 Authorization: Bearer）
-│       ├── admin/{settings,users}/ # 站点设置、用户管理（仅 admin）
+│       ├── pay/afdian/             # 爱发电充值：报价 / 建单 / 列表 / 查单入账 / 取消 / 删除
+│       ├── admin/{settings,users,audit,afdian,pricing}/  # 站点设置 / 用户管理 / 审计 / 充值配置 / 单价同步（仅 admin）
 │       └── ping/                   # 自检
 └── lib/
     ├── types.ts      # 共享类型（User / Role / SessionUser）—— 谁都不依赖谁
@@ -58,6 +60,9 @@ src/
     ├── supabase.ts   # service_role 客户端
     ├── upstream.ts   # 查上游累计用量（账单和金额结算共用）
     ├── headers.ts    # 自定义上游请求头（多条，加密存，所有上游请求都带）
+    ├── afdian.ts     # 爱发电开放 API：签名 / 查单 / 付款页 / 汇率
+    ├── orderStore.ts # 充值订单：建单 / 列表 / 查单入账 / 取消 / 删除（并发与幂等核心）
+    ├── clientIp.ts   # 取来源 IP（审计用，只作参考，不参与安全判断）
     ├── budget.ts     # 剩余估算余额 + 分配限额的总额校核
     ├── quota.ts      # 用量限额：判定层（按 relay_usage.user_id 求和，删 key 不清零）
     ├── selfUsage.ts  # 用量限额：展示层（给 /dashboard 的余额和百分比）
@@ -198,6 +203,23 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
   `spentByUser` / `isOverLimit`），它**不 import `usage.ts`**：余额和用量是两件事，
   `/api/balance` 在路由层把两者的结果并起来，任意一边坏了不会拖垮另一边。
   不直接调 `selfUsage.ts` 是因为那边要传 `role`，而角色和额度无关，配一个假角色回去读太别扭。
+
+**爱发电充值（2026-12-03）**
+
+```
+/orders 页面 ──→ /api/pay/afdian/{quote,orders} ──→ orderStore.ts ──→ afdian.ts（签名 / 查单 / 付款页 / 汇率）
+                                                              │            settings.ts（创作者凭据 / 服务费阶梯）
+                                                              └── supabase（订单表 + 事务化入账 RPC）
+/admin「收费管理」──→ settings.ts（afdian_user_id / token / 服务费阶梯）
+```
+
+- **加额度只有两个入口**：用户充值走数据库事务 `relay_afdian_credit_order`（CAS 订单 + 原子加额度），
+  管理员手工分配走 `setUserLimit()`。两者互不调用；**充值不经过 `checkAllocation`**
+  （先垫资、后补仓），`tests/allocation-guard.test.ts` 钉住这条边界。
+- **`orderStore.ts` 是订单表的唯一读写入口**：建单 / 列表 / 查单入账 / 取消 / 删除全在这里；
+  路由层只做鉴权、限流、审计。`afdian.ts` 只负责开放 API 协议细节（签名、翻页、字段归一化），不碰数据库。
+- **审计是旁路**：路由在业务成功后调 `logAudit`（`afdian.order_created` / `credited` / `cancelled` / `deleted`），
+  写失败不影响接口；`orderStore` 里不写审计，避免 lib 层依赖请求上下文。
 
 **API 路由层一律很薄**：解析请求 → 调 `lib/` 里的函数 → 返回。路由里不写 SQL、
 不做业务判断（比如「能不能看这个 key_id」只在 `usage.ts` 的 `buildScope` 一处判断，
