@@ -16,9 +16,10 @@
 
 ## 一句话
 
-用户在 `/orders` 选金额 → 跳爱发电付款页（**金额和归户码已预填**）→ 付完回 `/orders`
-点「我已支付」→ relay 调爱发电 `query-order` 查单，确认这笔付款（`status=2` 且留言码对得上）
-后，按**下单时的汇率快照**把人民币换算成美元额度，原子加到账号限额里。
+用户在 `/orders` 输入**想充到的美元本金** → 页面展示报价（服务费美元 + 应付人民币）→
+跳爱发电付款页（**应付人民币和归户码已预填**）→ 付完回 `/orders` 点「我已支付」→
+relay 调爱发电 `query-order` 查单，确认这笔付款（`status=2` 且留言码对得上）后，
+按「实付 / 应付」比例折算目标本金，原子加到账号限额里。
 
 ## 为什么是这条路（取舍）
 
@@ -36,19 +37,27 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 ## V1 流程（无 Webhook）
 
 ```
-用户在 /orders 填金额（元）
+用户在 /orders 填目标本金（美元）
    │
-   ├─ POST /api/pay/afdian/orders { amount_cny }
-   │    ├─ 校验：登录、启用、凭据配齐、金额在 ¥10–¥30000
+   ├─（输入时）GET /api/pay/afdian/quote?usd=10
+   │     → { usd_amount, fee_usd, fee_percent, total_usd, cny, rate }
+   │     页面实时展示：服务费 $X、应付 ¥Y（用户确认「充 $10 一共要付多少人民币」）
+   │
+   ├─ POST /api/pay/afdian/orders { usd_amount: 10 }
+   │    ├─ 校验：登录、启用、凭据配齐、本金 > 0、应付人民币在 ¥1–¥30000
+   │    ├─ 读服务费阶梯（relay_settings；默认 0 起 10%、$10 起 8%、$30 起 5%）
+   │    │    → fee_usd = 分段累进(usd_amount)
    │    ├─ 查汇率（frankfurter，5 分钟缓存）→ 快照写进订单行
+   │    ├─ 应付人民币 amount_cny = (usd_amount + fee_usd) × rate（四舍五入到分）
    │    ├─ 生成 order_no = remark = REL-XXXXXXXX（一次性归户码）
-   │    ├─ insert relay_afdian_orders（status=pending, rate_* 快照）
+   │    ├─ insert relay_afdian_orders（status=pending，usd_amount / fee_usd /
+   │    │    amount_cny / rate_* 全部快照）
    │    └─ 返回 { order, pay_url }
    │
    ├─ 前端 window.open(pay_url)  → 爱发电付款页
    │     pay_url = https://afdian.com/order/create
-   │               ?user_id=<创作者>&custom_price=10.00&remark=REL-XXXXXXXX
-   │     （金额、留言都已预填，用户可改金额；留言码是归户凭证，不要改）
+   │               ?user_id=<创作者>&custom_price=<amount_cny>&remark=REL-XXXXXXXX
+   │     （应付人民币、留言都已预填；用户可改金额，留言码是归户凭证不要改）
    │
    ├─ 用户在爱发电用微信 / 支付宝付款
    │
@@ -56,12 +65,13 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
         └─ POST /api/pay/afdian/orders/[id]/check
              ├─ 校验订单归属；已 credited / ignored 直接返回当前状态
              │  （pending / expired / cancelled 都允许查单，见「状态机」）
-             ├─ queryOrders 拉最近订单（page:1，50 条）
+             ├─ queryOrders 翻页拉最近订单（最多 5 页 / 250 单，够覆盖下单后的新单）
              ├─ 找 status===2 且 remark===order.remark 的那笔
              │    ├─ 找不到 → result 保持原状态（前端提示「可能延迟」）
-             │    └─ 找到 → 调 RPC relay_afdian_credit_order(订单, 实付, 额度, 原始单)
-             │         └─ **一个事务里**：CAS 订单置 credited（回填 out_trade_no /
-             │            paid_* / credited_*）+ 原子加额度；任一步失败整体回滚
+             │    └─ 找到 → 到账额度 = usd_amount × min(1, 实付 / 应付)（向下取整 4 位）
+             │         → 调 RPC relay_afdian_credit_order(订单, 实付, 到账额度, 原始单)
+             │            └─ **一个事务里**：CAS 订单置 credited（回填 out_trade_no /
+             │               paid_* / credited_*）+ 原子加额度；任一步失败整体回滚
              └─ 返回 { order, result }
 ```
 
@@ -128,7 +138,8 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 
 | 方法 | 路径 | 权限 | 作用 |
 | --- | --- | --- | --- |
-| `POST` | `/api/pay/afdian/orders` | 登录 | `{amount_cny:number}` 建单 → `{order, pay_url}`。未启用/未配置 403，参数非法 400，限流 10 次/分钟 |
+| `GET` | `/api/pay/afdian/quote?usd=10` | 登录 | **充值报价**：`{usd_amount, fee_usd, fee_percent, total_usd, cny, rate}`。本金 + 服务费按后台阶梯算，× 实时汇率得应付人民币；限流 60 次/分钟（页面输入 debounce 调它） |
+| `POST` | `/api/pay/afdian/orders` | 登录 | `{usd_amount:number}`（**目标本金，美元**）建单 → `{order, pay_url}`。未启用/未配置 403，参数非法 400，限流 10 次/分钟 |
 | `GET` | `/api/pay/afdian/orders?page=1` | 登录 | 我的订单列表 → `{orders, total, page, page_size:20}`，按创建时间倒序；`pending` 订单每笔附带 `pay_url`（其它状态为 `null`），「打开付款页」不用重新建单 |
 | `POST` | `/api/pay/afdian/orders/[id]/check` | 登录 | 「我已支付」（`pending` / `expired` / `cancelled` 都可查，含补查补入账）：查单并尝试入账 → `{order, result}`，限流 20 次/分钟 |
 | `POST` | `/api/pay/afdian/orders/[id]/cancel` | 登录 | 「取消订单」：先查单，未支付才取消 → `{order, result}`，限流 20 次/分钟 |
@@ -136,8 +147,11 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 
 **响应形状**
 
-- `order`（`OrderView`）：`{ id, orderNo, amountCny, paidAmountCny, creditedUsd, rateUsdCny,
-  status, createdAt, paidAt, creditedAt, outTradeNo, remark }`
+- `quote`：`{ usd_amount: 10, fee_usd: 1, fee_percent: 10, total_usd: 11, cny: 78.32, rate: 7.12 }`
+  （按默认阶梯、汇率 7.12 举例；`fee_percent` 是平均费率，`cny` 是应付人民币，`rate` 是本次报价用的实时汇率）
+- `order`（`OrderView`）：`{ id, orderNo, usdAmount, feeUsd, amountCny, paidAmountCny,
+  creditedUsd, rateUsdCny, status, createdAt, paidAt, creditedAt, outTradeNo, remark }`
+  （`amountCny` = 应付人民币；`paidAmountCny` = 实际付款人民币）
 - `check` 的 `result`：`credited` / `pending` / `cancelled` / `expired` / `ignored`
 - `cancel` 的 `result`：`cancelled` / `credited` / `not_available`
 - 订单不存在或不属于当前账号：**404**（不区分「没有」和「不是你的」）。
@@ -164,13 +178,19 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 - **清除 Token**：单独按钮 + 二次确认，走 `POST /api/admin/settings { afdian_token: "" }`。
 - 保存成功会记一条审计（`settings.update`，`detail.fields` 只记字段名，**不记值**）。
 
+> **服务费阶梯**也在「收费管理」里（同一个 Tab 的「服务费计算器」），存在
+> `relay_settings.service_fee_tiers`。它**不是试算工具**——`/orders` 的报价和订单快照
+> 就按这张阶梯算，保存后立刻影响新订单。
+
 **API 层规则（`POST /api/admin/settings`）**：字段不传 = 不动，传空串 = 清除，
 `afdian_enabled` 只收布尔值。GET 通过 `settingsSummary()` 返回 `settings.afdian`
 （`user_id`、`token: {configured, preview}`、`enabled`、`configured`），**任何情况下不回明文 token**。
 
 ## 迁移与上线顺序
 
-迁移：**`supabase/migrations/20261210_afdian_orders.sql`**（可重复执行）：
+迁移有**两个**，都要按顺序跑（都可重复执行）：
+
+**`supabase/migrations/20261210_afdian_orders.sql`**：
 
 1. 建 `relay_afdian_orders`（订单表，`out_trade_no` 唯一 = 幂等依据，`remark` 唯一）；
 2. 建 RPC `relay_credit_limit_add(p_user_id, p_delta)`（通用原子加额度，业务侧其他地方也在用）；
@@ -178,6 +198,17 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
    p_credited_usd, p_paid_at, p_raw)`（**事务化入账**：一个事务里完成
    「CAS 订单置 credited + 回填付款字段」和「账户加额度」，任一步失败整体回滚）；
 4. `notify pgrst, 'reload schema';`。
+
+**`supabase/migrations/20261211_afdian_usd_amount.sql`**（充值口径改美元本金）：
+
+1. 订单表加 `usd_amount`（目标本金，美元）/ `fee_usd`（服务费，美元）两列；
+2. `amount_cny` 语义变为**应付人民币**（= (usd + fee) × 汇率）；
+3. 回填旧订单：`usd_amount = round(amount_cny / rate_usd_cny, 4)`、`fee_usd = 0`
+   （旧单是人民币口径，当时服务费没进链路）；
+4. `notify pgrst, 'reload schema';`。
+
+> 没跑 20261211 时只有**建单**会 500（insert 带新列）；订单列表 / 查单 / 报价
+> 只读 `relay_settings` 和旧列，不受影响。先跑迁移、再部署。
 
 **`relay_afdian_credit_order` 的 CAS 条件**：`id + user_id` 匹配且 `status in
 ('pending','expired','cancelled')`。允许 `expired` / `cancelled` 补入账有两个原因：
@@ -193,40 +224,98 @@ CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态�
 **上线顺序（不能乱）**：
 
 ```
-① 跑迁移 20261210          —— 代码会 select 新表，没表直接 500
-② 部署代码                 —— /orders、4 个 pay 接口、后台配置块
-③ /admin「收费管理」填配置 —— 创作者 user_id + API Token，勾上启用，点「测试连接」确认 ok
-④ 验证                     —— 下单 → 付款页金额/留言已预填 → 付 ¥1 → 点「我已支付」→
-                              订单变 credited、额度 +$0.14（按汇率）→ 再点一次不会重复加
+① 跑迁移 20261210          —— 订单表 + 事务化入账 RPC
+② 跑迁移 20261211          —— usd_amount / fee_usd 两列（代码会 select，没列直接 500）
+③ 部署代码                 —— /orders、quote + 4 个 pay 接口、后台配置块
+④ /admin「收费管理」填配置 —— 创作者 user_id + API Token，勾上启用，点「测试连接」确认 ok
+⑤ 验证                     —— 输入 $10 → 报价里的服务费 = 阶梯算出来的美元数、应付人民币
+                               =（本金+服务费）× 汇率 → 付款页金额/留言已预填 → 付 ¥x →
+                               点「我已支付」→ 订单 credited、到账 $10 → 再点一次不会重复加
 ```
 
-第 ③ 步之前，充值入口对用户是「未配置」状态（下单 403），不影响别的功能。
+第 ④ 步之前，充值入口对用户是「未配置」状态（下单 403），不影响别的功能。
 
-## 金额换算
+## 金额换算（美元本金 + 服务费 + 汇率，2026-12-03 起）
 
-- 充值金额**下限 ¥10、上限 ¥30000**（爱发电自定义金额上限是 ¥30000；¥10 起是为了
-  手续费不亏、退款也少；默认填 ¥10）。
-- 用户付**人民币**，入账是**美元额度**（`relay_users.credit_limit_usd`）。
-- 汇率**实时联网查**（`api.frankfurter.app`，1 USD = ? CNY），模块内 5 分钟内存缓存。
-- **下单时把汇率快照写进订单行**（`rate_usd_cny` / `rate_source` / `rate_at`），
+充值不是「输入一个人民币数字」，而是**用户输入想充到的美元额度**，服务费按后台阶梯算，
+最后一步才乘汇率得到应付人民币：
+
+```
+用户输入：目标本金 USD（用户想要到账的额度）
+   ↓
+服务费 fee_usd = 后台「收费管理 → 服务费阶梯」分段累进（美元口径）
+   默认阶梯：$0 起   每 $10 收 $1.00（10%）
+             $10 起  每 $10 收 $0.80（8%）
+             $30 起  每 $10 收 $0.50（5%）
+   ↓
+总美元 total_usd = 本金 + 服务费
+   ↓
+应付人民币 cny = total_usd × 下单时汇率（四舍五入到分）
+   ↓
+爱发电付款页预填 cny，用户实际付的就是这个数
+```
+
+**例：充 $10**（默认阶梯，汇率按 7.12 举例）
+
+| 项 | 值 |
+| --- | --- |
+| 目标本金 | $10.00 |
+| 服务费（$0–$10 段 × 10%） | $1.00 |
+| 应付美元 | $11.00 |
+| **应付人民币** | **¥78.32** |
+| 到账额度 | $10.00 |
+
+**例：充 $35**（分段累进：1.00 + 1.60 + 0.25 = 2.85）
+
+| 项 | 值 |
+| --- | --- |
+| 目标本金 | $35.00 |
+| 服务费（$0–$10 ×10% + $10–$30 ×8% + $30–$35 ×5%） | $2.85 |
+| 应付美元 | $37.85 |
+| **应付人民币** | **¥269.49** |
+| 到账额度 | $35.00 |
+
+### 用户改了付款金额怎么办
+
+到账额度 = `usd_amount × min(1, 实付 / 应付)`，**向下取整到 4 位小数**，最多等于目标本金。
+
+- 实付 = 应付 → 到账 = 目标本金（正常情况）；
+- 用户付少（比如把 ¥78.32 改成 ¥39.16）→ 按比例到账 $5；
+- 用户多付 → 比例封顶 1，最多到账目标本金，不额外送。
+
+为什么按比例而不是拿实付重新走阶梯：订单快照里已经有 `fee_usd`，按比例折算和快照自洽；
+重新算会让服务费随用户改价而变，对账时说不清。
+
+### 其它规则
+
+- **页面输入范围**：本金 $1–$1,000,000（超过基本是输错）；但**能否下单**还受应付人民币限制：
+  应付人民币 ≥ ¥1（本金太小换算后不足 1 元，付款页/手续费没意义）、
+  应付人民币 ≤ ¥30000（爱发电自定义金额上限）。页面默认填 $10。
+- 汇率**实时联网查**（frankfurter，1 USD = ? CNY），模块内 5 分钟缓存；
+  **下单时把汇率快照写进订单行**（`rate_usd_cny` / `rate_source` / `rate_at`），
   入账用快照而不是查单时的实时汇率——否则付款前后汇率一动，账对不上。
-- 到账额度 = `实付人民币 / rate_usd_cny`，**向下取整到 4 位小数**
-  （给用户的数量宁少勿多，避免浮点误差多送）。
-- 查单回来的是**实付金额**（用户可以在爱发电页面改金额），以实付为准，不是下单金额。
-- 定价时要把**爱发电抽成**算进去，否则收 ¥7.2 到账 1 美元实际净收不足 1 美元。
+- 报价接口 `/api/pay/afdian/quote` 和下单 `createOrder` 走同一个 `calcQuote`；
+  但两次调用各自取一次汇率（5 分钟模块缓存，多实例各缓存各的），极端情况下
+  建单价可能和预览差几分到几毛钱。建单响应会回显最终 `order.amountCny`，
+  页面发现与预览不一致时会提示「汇率刚刚更新，以付款页金额为准」。
+- **服务费阶梯就是后台「收费管理 → 服务费计算器」那张表**（存在 `relay_settings`），
+  保存后立刻影响 `/orders` 的报价——它不再是「只算给你看」，而是充值链路实际在用的规则。
+- 定价时要把**爱发电抽成**算进去，否则服务费只够覆盖平台成本。
 
-> 汇率只在服务端取，**绝不能让前端传**。用户看到的只是预览，入账金额以订单快照为准。
+> 汇率只在服务端取，**绝不能让前端传**。用户看到的只是预览，入账金额以订单行快照为准。
 
-## 数据模型（已建，迁移 20261210）
+## 数据模型（已建，迁移 20261210 + 20261211）
 
 ```sql
 create table public.relay_afdian_orders (
   id              bigserial     primary key,
   order_no        text          not null unique,      -- relay 订单号 / 归户码 REL-XXXXXXXX
   user_id         bigint        not null references relay_users(id) on delete cascade,
-  amount_cny      numeric(12,2) not null check (amount_cny > 0),  -- 下单金额
-  paid_amount_cny numeric(12,2),                      -- 查单回来的实付金额
-  credited_usd    numeric(12,4),                      -- 换算后入账的美元额度
+  usd_amount      numeric(12,4),                      -- 目标本金（美元），20261211 新增
+  fee_usd         numeric(12,4),                      -- 服务费（美元），20261211 新增
+  amount_cny      numeric(12,2) not null check (amount_cny > 0),  -- **应付人民币** =（本金+服务费）× 汇率
+  paid_amount_cny numeric(12,2),                      -- 查单回来的实付金额（人民币）
+  credited_usd    numeric(12,4),                      -- 实际入账的美元额度
   rate_usd_cny    numeric(10,6),                      -- 下单时汇率快照
   rate_source     text,
   rate_at         timestamptz,
@@ -243,6 +332,8 @@ create table public.relay_afdian_orders (
 
 - 索引：`(user_id, created_at desc)`（列表）、`(status)`（查单 / 对账）。
 - `out_trade_no` **唯一**：同一笔爱发电订单重复入账会撞约束，这是幂等的兜底。
+- 旧订单（迁移 20261211 之前）`usd_amount` 已按 `amount_cny / rate_usd_cny` 回填、
+  `fee_usd = 0`：它们当时是人民币口径，服务费没进链路。
 - RLS 开启；额度只走服务端 RPC（`revoke ... from anon / authenticated`）。
 
 ## 幂等与并发
@@ -421,13 +512,16 @@ V1 因此绕开 Webhook，用「主动查单」上线；真实付款的端到端
   `/orders` 文案要写清楚。补充手段（V2）：定时对账 / Webhook。
 - **时间窗口**：创建后 24h 未支付标 `expired`（只是展示，用户仍可回来点「我已支付」查单）。
 - **平台抽成**：具体费率以爱发电后台为准，定价时必须算进去。
+- **服务费口径**：服务费按「后台服务费阶梯 + 目标本金」算成美元，再乘汇率变应付人民币；
+  **改阶梯立刻影响新报价**。用户改了付款金额，到账按「实付/应付」比例缩水（最多到目标本金）。
 - **平台风险**：爱发电是第三方平台，有备案（琼ICP备18001024号-1），
   但仍有平台侧改规则/冻结/提现 delay 的可能；**资金在平台侧，不在我们这**。
 - **退款**：赞助退款规则以平台为准。V1 不做自动退款；若发生退款，
   同步扣减额度属于人工处理，**可能变成负数**，规则同 [PAYMENT.md 风险](PAYMENT.md#风险)。
 - **商品定性**：页面文案不要出现「美元 / 外汇 / 充值 / 代币」，
   统一写「API 用量套餐 / 技术服务支持」，避免触发平台审核。
-- **汇率波动**：入账用下单时快照，用户付人民币、到账美元额度，付款前后汇率变动不追溯。
+- **汇率波动**：应付人民币按**下单时汇率快照**算、到账按目标本金（或实付比例）给，
+  付款前后汇率变动不追溯；用户看到的人民币价格在下单那一刻就定死了。
 
 ## 与现有方案的关系
 
@@ -439,16 +533,21 @@ V1 因此绕开 Webhook，用「主动查单」上线；真实付款的端到端
 
 ## 上线前逐条确认
 
-- [x] **迁移 `20261210` 已写**（表 + RPC，可重复执行）
-- [x] **代码已写**：`lib/afdian.ts`（签名 / 查单 / 付款页 / 汇率）、`lib/orderStore.ts`（建单 / 列表 / 查单入账 / 取消）、
-      `/orders` 页面、4 个 pay 接口、后台「收费管理 → 爱发电充值」
+- [x] **迁移 `20261210` 已写**（订单表 + 事务化入账 RPC，可重复执行）
+- [x] **迁移 `20261211` 已写**（`usd_amount` / `fee_usd` 两列 + 旧单回填）
+- [x] **代码已写**：`lib/afdian.ts`（签名 / 查单 / 付款页 / 汇率）、`lib/serviceFee.ts`（阶梯 + `calcQuote` / `proRateUsd`）、
+      `lib/orderStore.ts`（建单 / 列表 / 查单入账 / 取消）、`/orders` 页面、`quote` + 4 个 pay 接口、
+      后台「收费管理 → 爱发电充值」与服务费阶梯
 - [x] **凭据已验（2026-12-02）**：token + user_id 签名请求 `query-order` 返回 `ec=200`
 - [x] **付款页预填已验（2026-12-02）**：金额 + 留言均正确预填
-- [ ] 迁移已跑到线上库
+- [ ] 迁移 `20261210` + `20261211` 已跑到线上库
 - [ ] 部署代码
 - [ ] `/admin`「收费管理」填 user_id + Token，勾启用，点「测试连接」返回 ok
-- [ ] 端到端：**用另一个账号**付 ¥10 → 点「我已支付」→ 订单 `credited`、额度到账 →
-      再点一次 → **不能重复加**
+- [ ] 报价核对：输入 $10 → 报价 `fee_usd` = 阶梯算出来的美元数（默认 $1.00）、
+      `cny` =（本金+服务费）× 汇率、`total_usd = 11.00`
+- [ ] 端到端：**用另一个账号**付报价里的应付人民币 → 点「我已支付」→ 订单 `credited`、
+      到账 = 目标本金（如 $10）→ 再点一次 → **不能重复加**
+- [ ] 端到端：付款时**改小金额**（付一半）→ 到账 = 目标本金 × 实付/应付（向下取整 4 位，不超过本金）
 - [ ] 端到端：取消一笔未支付订单 → `cancelled`，再点「我已支付（补查）」→ 仍 `cancelled`（没付款就是没付款）
 - [ ] 端到端：取消一笔已支付订单 → 被拒（变 `credited`）
 - [ ] 端到端：付款后**不点**「我已支付」，等订单超 24h 变 `expired` 再点「我已支付（补查）」→ 能补入账
@@ -456,7 +555,7 @@ V1 因此绕开 Webhook，用「主动查单」上线；真实付款的端到端
 
 ## 一句话总结
 
-> **爱发电负责收钱；relay 负责查单、归户（订单留言）、按快照汇率换算、原子入账。**
+> **爱发电负责收钱；relay 负责报价（本金 + 阶梯服务费 × 汇率）、查单、归户（订单留言）、按比例折算、原子入账。**
 >
 > **查单是安全底线**（钱到没到只信开放 API），
 > **单事务 RPC `relay_afdian_credit_order` 是幂等底线**（CAS 与加额度同一事务，重复点击 / 重试都不能重复加钱），
@@ -464,3 +563,6 @@ V1 因此绕开 Webhook，用「主动查单」上线；真实付款的端到端
 >
 > **V1 不做 Webhook**（未认证配不了），用户手动点「我已支付」触发查单；
 > 取消订单必须先查单、只有未支付能取消；`expired` / `cancelled` 仍可补查补入账。
+>
+> **口径**：用户输入目标美元本金 → 服务费（后台阶梯）→ 应付人民币 =（本金 + 服务费）× 汇率；
+> 到账 = 目标本金，改付款金额则按实付/应付比例折算。

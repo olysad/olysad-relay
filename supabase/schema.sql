@@ -296,6 +296,10 @@ create table if not exists public.relay_afdian_orders (
   id              bigserial     primary key,
   order_no        text          not null unique,
   user_id         bigint        not null references public.relay_users (id) on delete cascade,
+  -- 目标本金（美元）与服务费快照（2026-12-03 起；见 migrations/20261211）
+  usd_amount      numeric(12, 4),
+  fee_usd         numeric(12, 4),
+  -- 应付人民币 =（usd_amount + fee_usd）× rate_usd_cny
   amount_cny      numeric(12, 2) not null constraint relay_afdian_orders_amount_check check (amount_cny > 0),
   paid_amount_cny numeric(12, 2),
   credited_usd    numeric(12, 4),
@@ -312,6 +316,13 @@ create table if not exists public.relay_afdian_orders (
   paid_at         timestamptz,
   credited_at     timestamptz
 );
+
+comment on column public.relay_afdian_orders.usd_amount is
+  '目标本金（美元）；到账按实付/应付比例折算，实付一致时就是它';
+comment on column public.relay_afdian_orders.fee_usd is
+  '下单时按服务费阶梯算出的服务费（美元），随订单快照';
+comment on column public.relay_afdian_orders.amount_cny is
+  '应付人民币 =（usd_amount + fee_usd）× rate_usd_cny，预填到爱发电付款页';
 
 create index if not exists relay_afdian_orders_user_created_idx
   on public.relay_afdian_orders (user_id, created_at desc);

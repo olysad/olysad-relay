@@ -260,24 +260,29 @@ function AdminView({ username }: { username: string }) {
         <div className="panel" data-panel="billing">
           {/*
             ===== 服务费计算器 =====
-            纯粹给人看的：输入本金 → 分段累进算出服务费 / 实付。
-            **不写库、不参与任何扣款**，只用于「我要是这么收费，别人该付多少」的试算。
+            **充值链路就是按这张阶梯算服务费的**：/orders 让用户输入目标本金（美元），
+            服务端用 lib/serviceFee.ts 的分段累进阶梯算出服务费，
+            总美元（本金 + 服务费）× 下单时汇率 = 应付人民币。
+            这个面板是同一套规则的实时试算，用来核对「用户充 $10 该收多少服务费 / 总美元」；
+            人民币应付金额在 /orders 的报价里看（× 汇率）。
 
-            阶梯可以完全自定义（加档 / 删档 / 改费率），存在 relay_settings。
-            计算逻辑在 lib/serviceFee.ts，前端只用它的规则算，界面上的数字不会影响钱。
+            阶梯可以完全自定义（加档 / 删档 / 改费率），存在 relay_settings，
+            **保存后立刻影响 /orders 的报价**（报价接口和订单快照都用它）。
           */}
           <section>
             <div className="billhead">
               <h2>服务费计算器</h2>
             </div>
             <p className="hint" style={{ margin: "0 0 12px" }}>
-              填一个用户想充的本金，按下面的阶梯算他要付多少服务费。
+              填用户想到账的本金（美元），按下面的阶梯算服务费。
               <b>分段累进</b>：每一段各算各的再累加，金额越大、超出部分的费率越低。
-              这里只做试算，<b>不影响任何实际扣费</b>。
+              <b>/orders 充值用的就是这张阶梯</b>：报价、订单快照都按它算，
+              应付人民币 =（本金 + 服务费）× 下单时汇率。
+              这里的数字供核对，实际以报价接口返回为准。
             </p>
 
             <div className="adjust">
-              <span className="dim">用户想充</span>
+              <span className="dim">目标本金</span>
               <input
                 id="fee-amount"
                 className="field"
@@ -302,6 +307,7 @@ function AdminView({ username }: { username: string }) {
             <p className="hint" style={{ margin: "0 0 10px" }}>
               每档是「从某个金额开始，按每 10 美元收多少」计费。第一档必须从 0 开始。
               想回到「每满 10 收 1」的一刀切，删到只剩一档 [0, 1] 即可。
+              默认三档：0 起 10%、$10 起 8%、$30 起 5%。<b>保存后 /orders 的报价立刻按新阶梯算。</b>
             </p>
 
             <div id="fee-tiers"><p className="dim">加载中…</p></div>

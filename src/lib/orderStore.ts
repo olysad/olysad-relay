@@ -22,7 +22,13 @@
  * 现在整段搬进 DB 函数一次性完成，代码里不再有回退逻辑，也不需要 quota.addUserLimit
  * （那个函数保留给以后的兑换码入账用）。
  *
- * 依赖方向：orderStore → afdian / settings / supabase，单向，不成环；
+ * 算账口径（2026-12-03 改，见迁移 20261211_afdian_usd_amount.sql）：
+ *   用户输入**目标美元本金** usd_amount → 服务费 fee_usd（分段累进阶梯，美元）
+ *   → 应付人民币 amount_cny = (usd_amount + fee_usd) × 下单时汇率。
+ *   到账按「实付 / 应付」比例折算本金（proRateUsd），用户改价也能按比例到账；
+ *   旧订单（V1 人民币口径，usd_amount 为 null）回退按汇率快照折算。
+ *
+ * 依赖方向：orderStore → afdian / settings / serviceFee / supabase，单向，不成环；
  * 不 import 路由 / React / next 的 request 上下文，方便单测里只测纯函数部分。
  */
 
@@ -35,12 +41,18 @@ import {
   fetchUsdCnyRate,
   type AfdianOrder,
 } from "./afdian";
-import { getAfdianSettings } from "./settings";
+import { getAfdianSettings, getServiceFeeTiersRaw } from "./settings";
+import { AFDIAN_MAX_CNY, calcQuote, parseTiersFromStorage, proRateUsd } from "./serviceFee";
 
 /** 前端 / API 层看到的订单形状（字段名转成 camelCase，金额转成 number） */
 export interface OrderView {
   id: number;
   orderNo: string;
+  /** 用户下单时输入的目标本金（美元）；旧订单（V1 人民币口径）为 null */
+  usdAmount: number | null;
+  /** 下单时按服务费阶梯算出的服务费（美元）；旧订单为 0 或 null */
+  feeUsd: number | null;
+  /** 应付人民币（新口径 =（本金+服务费）×汇率；旧口径 = 用户输入的人民币） */
   amountCny: number;
   paidAmountCny: number | null;
   creditedUsd: number | null;
@@ -58,6 +70,8 @@ interface AfdianOrderRow {
   id: number;
   order_no: string;
   user_id: number | string;
+  usd_amount: number | string | null;
+  fee_usd: number | string | null;
   amount_cny: number | string;
   paid_amount_cny: number | string | null;
   credited_usd: number | string | null;
@@ -120,6 +134,8 @@ function toOrderView(row: AfdianOrderRow): OrderView {
   return {
     id: Number(row.id),
     orderNo: row.order_no,
+    usdAmount: toNumber(row.usd_amount),
+    feeUsd: toNumber(row.fee_usd),
     amountCny: Number(row.amount_cny),
     paidAmountCny: toNumber(row.paid_amount_cny),
     creditedUsd: toNumber(row.credited_usd),
@@ -255,8 +271,9 @@ async function markIgnored(
  * RPC 抛错（out_trade_no 唯一冲突 / user_not_found）直接向上抛：事务已回滚，
  * 接口回 500 让用户重试即可。
  *
- * 汇率用订单行上的**下单时快照**（rate_usd_cny），不是现在的实时汇率：
- * 付款前后汇率一动，按实时算会和用户下单时看到的不一致，账就对不上。
+ * 到账金额用订单行快照算，不用实时汇率：新单按「实付 / 应付」比例折算目标本金
+ * （proRateUsd，应付 = amount_cny），旧单回退「实付 / 汇率快照」（cnyToUsd）。
+ * 付款前后汇率或用户改价都不影响订单快照，账才对得上。
  */
 async function creditPaidOrder(
   row: AfdianOrderRow,
@@ -270,12 +287,25 @@ async function creditPaidOrder(
     return { order: ignored.order, result: toStatus(ignored.result) };
   }
 
-  const rate = row.rate_usd_cny == null ? NaN : Number(row.rate_usd_cny);
-  const credited = cnyToUsd(paid, rate);
+  // 到账本金口径（2026-12-03 起）：按「实付 / 应付」比例折算目标本金。
+  // 用户可以在爱发电页面改金额，改了就按同一比例缩放到账（订单快照上的 fee_usd 不变）。
+  // 旧订单（V1 人民币口径，usd_amount 为 null）没有目标本金，回退按汇率快照折算。
+  // 注意：row.amount_cny 是**应付**人民币（下单快照），不是实付；实付是 paid。
+  const payableCny = Number(row.amount_cny);
+  const usdAmount = toNumber(row.usd_amount);
+  let credited: number;
+  if (usdAmount != null && usdAmount > 0) {
+    credited = proRateUsd(usdAmount, paid, payableCny);
+  } else {
+    const rate = row.rate_usd_cny == null ? NaN : Number(row.rate_usd_cny);
+    credited = cnyToUsd(paid, rate);
+  }
   if (credited <= 0) {
-    // pending / expired 单一定有 rate 快照（createOrder 写的）；真缺了说明数据异常，
+    // 新单一定有 usd_amount + amount_cny 快照，旧单一定有 rate 快照；真缺了说明数据异常，
     // 宁可让用户找管理员，也不能按 0 入账把人家付的钱吞掉
-    throw new Error(`订单 ${row.order_no} 的汇率快照缺失或非法，无法自动入账；请管理员核对后手动补额度`);
+    throw new Error(
+      `订单 ${row.order_no} 的金额/汇率快照缺失或非法，无法自动入账；请管理员核对后手动补额度`,
+    );
   }
 
   let result: CreditRpcResult;
@@ -319,15 +349,21 @@ async function creditPaidOrder(
 }
 
 /**
- * 下单：拿汇率快照 → 建 pending 订单 → 返回付款页链接。
+ * 下单：用户输入**目标美元本金** → 算服务费/应付人民币 → 建 pending 订单 → 返回付款页链接。
  *
- * 金额只校验 > 0（上限由爱发电付款页管，实测 ¥30000）；入库前四舍五入到分，
- * 和 DB 的 numeric(12,2)、付款页的 custom_price 显示保持一致。
+ * 口径（迁移 20261211）：
+ *   usd_amount = 用户输入的本金（美元）
+ *   fee_usd    = 阶梯算出的服务费（美元）
+ *   amount_cny = (usd_amount + fee_usd) × 实时汇率（四舍五入到分）
+ * payUrl 的金额预填 amount_cny，用户实际付的就是这个数；到账按「实付/应付」比例折算。
+ *
+ * 为什么汇率失败就不下单：宁可不下单，也不拿过期汇率糊弄（入账用的是订单行的汇率快照）。
+ * 应付人民币限制在 [¥1, ¥30000]：低于 1 元付款页/手续费没意义，高于 30000 平台会拒。
  * 归户码 remark 直接等于订单号：一单一码，且库里 remark 唯一。
  */
 export async function createOrder(
   userId: number,
-  amountCny: number,
+  usdAmount: number,
 ): Promise<{ order: OrderView; payUrl: string }> {
   const settings = await getAfdianSettings();
   if (!settings.enabled) {
@@ -337,14 +373,24 @@ export async function createOrder(
     throw new Error("afdian 未配置：缺少创作者 user_id 或 API Token，暂时无法充值");
   }
 
-  if (!Number.isFinite(amountCny) || amountCny <= 0) {
-    throw new Error("充值金额必须大于 0");
+  // 用户输入的合法性先查（不用白跑一次汇率请求）；注意这里单位是**美元本金**
+  if (!Number.isFinite(usdAmount) || usdAmount <= 0) {
+    throw new Error("充值本金必须大于 0（单位：美元）");
   }
-  const amount = Math.round(amountCny * 100) / 100;
-  if (amount <= 0) throw new Error("充值金额必须大于 0（至少 0.01 元）");
 
-  // 汇率必须实时查（不能写死），失败就不让下单——宁可不下单，也不拿过期汇率糊弄
+  // 服务费阶梯读库（坏表/没配会自动回落到默认阶梯，见 parseTiersFromStorage）
+  const { tiers } = parseTiersFromStorage(await getServiceFeeTiersRaw());
+  // 汇率必须实时查（不能写死）
   const { rate, source } = await fetchUsdCnyRate();
+
+  const quote = calcQuote(usdAmount, rate, tiers);
+  if (quote.cny < 1) {
+    throw new Error(`应付金额不足 1 元，请提高充值本金（当前约 ¥${quote.cny.toFixed(2)}）`);
+  }
+  if (quote.cny > AFDIAN_MAX_CNY) {
+    throw new Error(`应付金额超出爱发电上限（¥${AFDIAN_MAX_CNY}），请降低充值本金`);
+  }
+
   const rateAt = new Date().toISOString();
   const orderNo = makeOrderNo();
   const remark = orderNo;
@@ -354,7 +400,9 @@ export async function createOrder(
     .insert({
       order_no: orderNo,
       user_id: userId,
-      amount_cny: amount,
+      usd_amount: quote.usd,
+      fee_usd: quote.fee,
+      amount_cny: quote.cny,
       rate_usd_cny: rate,
       rate_source: source,
       rate_at: rateAt,
@@ -367,8 +415,8 @@ export async function createOrder(
 
   return {
     order: toOrderView(data as AfdianOrderRow),
-    // user_id 上面已确认非空；付款页金额用校验过的 amount，和订单行一致
-    payUrl: buildPayUrl(settings.userId, amount, remark),
+    // user_id 上面已确认非空；付款页预填金额用算出来的应付人民币，和订单行一致
+    payUrl: buildPayUrl(settings.userId, quote.cny, remark),
   };
 }
 

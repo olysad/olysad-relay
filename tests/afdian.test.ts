@@ -14,6 +14,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import { ORDER_NO_RE, buildPayUrl, cnyToUsd, makeOrderNo, signRequest } from "../src/lib/afdian";
+import { DEFAULT_SERVICE_FEE_TIERS, calcQuote, proRateUsd } from "../src/lib/serviceFee";
 
 describe("signRequest：官方签名示例", () => {
   it("token=123 / params={\"a\":333} / ts=1624339905 / user_id=abc → a4acc28b81598b7e5d84ebdc3e91710c", () => {
@@ -131,5 +132,101 @@ describe("buildPayUrl：爱发电付款页预填", () => {
     assert.equal(url.searchParams.get("remark"), remark);
     // 原始串里不能出现未转义的 & 把参数截断
     assert.equal(url.searchParams.get("x"), null);
+  });
+});
+
+describe("calcQuote：目标美元本金 + 服务费 × 汇率 = 应付人民币", () => {
+  const tiers = DEFAULT_SERVICE_FEE_TIERS; // [0:1.0, 10:0.8, 30:0.5]
+  const RATE = 7.2;
+
+  it("充 $10：第一档 10% → 费 $1，总 $11，应付 ¥79.20", () => {
+    const q = calcQuote(10, RATE, tiers);
+    assert.equal(q.usd, 10);
+    assert.equal(q.fee, 1);
+    assert.equal(q.fee_percent, 10);
+    assert.equal(q.total_usd, 11);
+    assert.equal(q.cny, 79.2);
+  });
+
+  it("充 $35：分段累进 1.00 + 1.60 + 0.25 = $2.85，总 $37.85，应付 ¥272.52", () => {
+    const q = calcQuote(35, RATE, tiers);
+    assert.equal(q.usd, 35);
+    assert.equal(q.fee, 2.85);
+    assert.equal(q.total_usd, 37.85);
+    // 平均费率 2.85/35 = 8.142857…%，round4
+    assert.equal(q.fee_percent, 8.1429);
+    assert.equal(q.cny, 272.52);
+  });
+
+  it("应付人民币四舍五入到分（不是直接保留浮点尾巴）", () => {
+    // 11 × 7.123456 = 78.358016 → 78.36
+    assert.equal(calcQuote(10, 7.123456, tiers).cny, 78.36);
+  });
+
+  it("本金为 0 / 负数 / NaN / Infinity → 全 0", () => {
+    for (const bad of [0, -1, -0.01, NaN, Infinity, -Infinity]) {
+      const q = calcQuote(bad, RATE, tiers);
+      assert.deepEqual(q, { usd: 0, fee: 0, fee_percent: 0, total_usd: 0, cny: 0 }, `usd=${bad}`);
+    }
+  });
+
+  it("阶梯为空 → 全 0（没配置就别下单）", () => {
+    assert.deepEqual(calcQuote(10, RATE, []), {
+      usd: 0,
+      fee: 0,
+      fee_percent: 0,
+      total_usd: 0,
+      cny: 0,
+    });
+  });
+
+  it("汇率非法（0 / 负数 / NaN）时 cny = 0，但美元部分照算（后台能看到费用）", () => {
+    for (const badRate of [0, -7.2, NaN, Infinity]) {
+      const q = calcQuote(10, badRate, tiers);
+      assert.equal(q.usd, 10, `rate=${badRate}`);
+      assert.equal(q.fee, 1, `rate=${badRate}`);
+      assert.equal(q.total_usd, 11, `rate=${badRate}`);
+      assert.equal(q.cny, 0, `rate=${badRate}`);
+    }
+  });
+
+  it("单档阶梯 [0:1.0] 退化成「每 10 美元收 1 美元」", () => {
+    const q = calcQuote(25, RATE, [{ from: 0, rate: 1.0 }]);
+    assert.equal(q.fee, 2.5);
+    assert.equal(q.total_usd, 27.5);
+    assert.equal(q.cny, 198); // 27.5 × 7.2
+  });
+});
+
+describe("proRateUsd：按实付/应付比例折算到账本金", () => {
+  it("足额付款 → 到账等于目标本金", () => {
+    assert.equal(proRateUsd(10, 79.2, 79.2), 10);
+  });
+
+  it("付一半 → 到账一半", () => {
+    assert.equal(proRateUsd(10, 39.6, 79.2), 5);
+  });
+
+  it("实付超过应付（用户自己多付）→ 封顶为目标本金，不额外送", () => {
+    assert.equal(proRateUsd(10, 100, 79.2), 10);
+  });
+
+  it("向下取整到 4 位（宁少勿多）", () => {
+    // 10 × 1/3 = 3.33333… → 3.3333
+    assert.equal(proRateUsd(10, 1, 3), 3.3333);
+    // 10 × 79.19/79.2 = 9.99873… → 9.9987
+    assert.equal(proRateUsd(10, 79.19, 79.2), 9.9987);
+  });
+
+  it("任一参数非法或 <= 0 → 0", () => {
+    assert.equal(proRateUsd(0, 79.2, 79.2), 0);
+    assert.equal(proRateUsd(-1, 79.2, 79.2), 0);
+    assert.equal(proRateUsd(NaN, 79.2, 79.2), 0);
+    assert.equal(proRateUsd(10, 0, 79.2), 0);
+    assert.equal(proRateUsd(10, -1, 79.2), 0);
+    assert.equal(proRateUsd(10, NaN, 79.2), 0);
+    assert.equal(proRateUsd(10, 79.2, 0), 0);
+    assert.equal(proRateUsd(10, 79.2, -1), 0);
+    assert.equal(proRateUsd(10, 79.2, NaN), 0);
   });
 });

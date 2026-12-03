@@ -45,7 +45,8 @@ function renderStatus() {
       : '数据源已自定义。留空保存 = 恢复默认。';
   }
 
-  // 服务费阶梯（收费管理 Tab）。渲染成可编辑的行，改动只影响计算器，保存才落库
+  // 服务费阶梯（收费管理 Tab）。渲染成可编辑的行，改动只影响计算器，保存才落库；
+  // 保存后 /orders 的报价立刻按新阶梯算（这张表就是充值链路的收费规则）
   const fee = s.service_fee || {};
   if ($('fee-tiers') && Array.isArray(fee.tiers)) {
     feeTiers = fee.tiers.map(t => ({ from: Number(t.from), rate: Number(t.rate) }));
@@ -358,11 +359,10 @@ async function savePrice() {
  * 例：阶梯 [0:1.0, 10:0.8, 30:0.5]，充 35
  *     [0,10) 10/10×1.0=1.00 + [10,30) 20/10×0.8=1.60 + [30,35) 5/10×0.5=0.25 = 2.85
  *
- * 和服务端 lib/serviceFee.ts 是**同一套规则的两份实现**（一份给页面实时算、一份给校验/别的用途）。
- * 两边必须保持一致——改计算规则时两边一起改，否则计算器显示的和接口算的会对不上。
- * 这里的实现刻意保持简单：只算给人看，不写库。
- *
- * ⚠️ 计算结果**只给人看**：不参与任何扣款、不写 relay_usage。
+ * 和服务端 lib/serviceFee.ts 是**同一套规则的两份实现**（一份给页面实时试算、
+ * 一份给 /orders 的报价与订单快照）。两边必须保持一致——改计算规则时两边一起改，
+ * 否则这里显示的服务费和用户实际被收的会对不上。
+ * 页面这一份只负责「算给你看」，写库/报价仍以服务端为准。
  */
 
 /** 当前阶梯（页面上的可编辑副本） */
@@ -490,9 +490,9 @@ function runCalc() {
 
   out.innerHTML =
     '<div class="row">' +
-      '<div class="item"><div class="lbl2">用户想充</div><div class="big">' + usd(r.total - r.fee) + '</div></div>' +
+      '<div class="item"><div class="lbl2">目标本金</div><div class="big">' + usd(r.total - r.fee) + '</div></div>' +
       '<div class="item"><div class="lbl2">服务费</div><div class="big" style="color:#cf222e">' + usd(r.fee) + '</div></div>' +
-      '<div class="item"><div class="lbl2">实付</div><div class="big">' + usd(r.total) + '</div></div>' +
+      '<div class="item"><div class="lbl2">总美元</div><div class="big">' + usd(r.total) + '</div></div>' +
       '<div class="item"><div class="lbl2">平均费率</div><div class="big">' + r.fee_percent.toFixed(2) + '%</div></div>' +
     '</div>' +
     (brk ? '<div class="brk">分档：' + brk + '</div>' : '');

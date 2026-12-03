@@ -11,8 +11,13 @@ export const dynamic = "force-dynamic";
 /**
  * 我的充值订单：下单 + 列表。
  *
- *   POST { amount_cny: number } → { order, pay_url }
- *   GET  ?page=1               → { orders, total, page, page_size }
+ *   POST { usd_amount: number } → { order, pay_url }
+ *   GET  ?page=1                → { orders, total, page, page_size }
+ *
+ * 口径（2026-12 改）：用户输入**目标美元额度**，服务费按后台配的阶梯分段累进
+ * （美元），(本金 + 服务费) × 实时汇率 = 应付人民币，付款页预填人民币金额。
+ * 为什么改成这个方向：V1 让用户直接输入人民币，到账按实付人民币倒推美元，
+ * 服务费阶梯没有进链路，金额和用户预期对不上（多付了也不多给额度）。
  *
  * 为什么 GET 里顺手给每笔**待支付**订单拼一个 pay_url（OrderView 契约里没有这个字段）：
  * 列表页的「打开付款页」按钮不能为了拿链接再去建一单——那会多出一笔待支付订单，
@@ -25,10 +30,9 @@ export const dynamic = "force-dynamic";
 
 /** 每页 20 笔，和 lib/orderStore.ts 的 listOrders 内部一致 */
 const PAGE_SIZE = 20;
-/** 爱发电自定义金额上限 ¥30000（实测记录见 docs/V2/AFDIAN.md）
- *  下限 ¥10：低于 10 元的充值换算成额度太少，查单/对账成本不成比例（2026-12 定） */
-const AMOUNT_MIN = 10;
-const AMOUNT_MAX = 30000;
+/** 充值额度下限 1 美元；上限与 lib/serviceFee.ts 的 MAX_AMOUNT 对齐（超过基本是输错） */
+const USD_MIN = 1;
+const USD_MAX = 1_000_000;
 /** 建单 10 次/分钟：正常用户点不了这么快，防止脚本刷库 */
 const CREATE_LIMIT = 10;
 
@@ -94,31 +98,30 @@ export async function POST(req: NextRequest) {
     return jsonError(429, `操作太频繁，${limit.resetInSeconds} 秒后再试`);
   }
 
-  let body: { amount_cny?: unknown };
+  let body: { usd_amount?: unknown };
   try {
     body = await req.json();
   } catch {
     return badRequest("请求格式不对");
   }
 
-  // 只接受 number / 数字字符串：Number(true) 会变 1、Number([]) 会变 0，
-  // 直接 Number() 会把「传错类型」悄悄当成合法金额，这里先把类型卡住。
-  const raw = body?.amount_cny;
-  const amount =
-    typeof raw === "number"
-      ? raw
-      : typeof raw === "string" && raw.trim() !== ""
-        ? Number(raw)
+  // 只认 usd_amount。**不兼容旧的 amount_cny**：旧字段是人民币、新字段是美元，
+  // 把旧值当美元用会让金额差约 7 倍（或者反过来吞钱），宁可直接 400 逼客户端升级。
+  // 类型上只收 number / 数字字符串：Number(true) 会变 1、Number([]) 会变 0，
+  // 直接 Number() 会把「传错类型」悄悄当成合法额度，这里先把类型卡住。
+  const rawUsd = body?.usd_amount;
+  const usd =
+    typeof rawUsd === "number"
+      ? rawUsd
+      : typeof rawUsd === "string" && rawUsd.trim() !== ""
+        ? Number(rawUsd)
         : NaN;
-  if (!Number.isFinite(amount) || amount < AMOUNT_MIN || amount > AMOUNT_MAX) {
-    return badRequest(`金额必须在 ${AMOUNT_MIN}–${AMOUNT_MAX} 元之间`);
+  if (!Number.isFinite(usd) || usd < USD_MIN || usd > USD_MAX) {
+    return badRequest(`充值额度必须在 ${USD_MIN}–${USD_MAX} 美元之间`);
   }
-  // 归一化到分：人民币最小单位是分，多出来的小数在爱发电付款页会被截掉。
-  // 路由层先取整，订单行里存的就是用户看到并实际付的金额，后面换算不会差出分。
-  const normalized = Math.round(amount * 100) / 100;
 
   try {
-    const { order, payUrl } = await createOrder(user.id, normalized);
+    const { order, payUrl } = await createOrder(user.id, usd);
     return Response.json({ order, pay_url: payUrl });
   } catch (e) {
     const msg = (e as Error).message ?? String(e);
@@ -126,6 +129,11 @@ export async function POST(req: NextRequest) {
     // 单独映射成 403，让页面显示「未开启充值」而不是笼统的服务器错误。
     if (msg.toLowerCase().includes("afdian")) {
       return jsonError(403, "充值未启用", msg);
+    }
+    // 「应付金额超出上限」「额度不足 1 元」这类是参数问题，回 400 让用户改输入；
+    // 其余（查汇率失败 / 写库失败）才是 500。
+    if (/金额|额度|上限|超出|至少|必须/.test(msg)) {
+      return badRequest(msg);
     }
     return jsonError(500, "创建订单失败", msg);
   }

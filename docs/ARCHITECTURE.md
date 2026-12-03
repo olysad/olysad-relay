@@ -53,7 +53,7 @@ src/
     ├── meter.ts      # 调用金额结算（单价优先，差值兜底；无 usage 先估算占额）
     ├── pricing.ts    # 模型单价表 + 按 token 算金额 + 无 usage 的粗估
     ├── priceSync.ts  # 单价自动刷新：抓数据源、解析、比对差异（从不写库）+ SSRF 校验
-    ├── serviceFee.ts # 充值服务费：阶梯校验 + 分段累进计算（只给人看，不参与扣款）
+    ├── serviceFee.ts # 充值服务费：阶梯校验 + 分段累进计算（/orders 充值报价与后台计算器共用）
     ├── stream.ts     # 流式响应 usage 嗅探（兼容 OpenAI / Anthropic / Gemini）+ 字节计数
     ├── supabase.ts   # service_role 客户端
     ├── upstream.ts   # 查上游累计用量（账单和金额结算共用）

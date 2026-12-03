@@ -17,11 +17,14 @@ export const dynamic = "force-dynamic";
 
 /** 每页 20 笔（和后端 listOrders 一致）；下面脚本里用同一个数 */
 const PAGE_SIZE = 20;
+/** 充值额度输入框的默认值（美元本金） */
 const AMOUNT_DEFAULT = 10;
-/** 一次充值的最低金额：低于 10 元换算成美元额度太少，手续/查单成本不成比例（2026-12 定） */
-const AMOUNT_MIN = 10;
-/** 爱发电自定义金额上限 ¥30000（docs/V2/AFDIAN.md 实测记录） */
-const AMOUNT_MAX = 30000;
+/** 最低充值额度 $1：再低服务费分段累进算不出有意义的金额，也覆盖不了查单对账成本 */
+const AMOUNT_MIN = 1;
+/** 额度输入上限（美元），与 lib/serviceFee.ts 的 MAX_AMOUNT 对齐，超过基本是输错 */
+const AMOUNT_MAX = 1_000_000;
+/** 爱发电付款页单笔上限 ¥30000（docs/V2/AFDIAN.md 实测记录） */
+const CNY_LIMIT = 30000;
 /** 「我已支付」点完后的冷却：给到账延迟留时间，也防连点 */
 const COOLDOWN_MS = 30_000;
 
@@ -57,7 +60,7 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 #err { display: none; border-radius: 6px; padding: 9px 12px; font-size: 13px; margin: 0 0 16px;
        border: 1px solid #f0b8b3; background: #fff5f4; color: #cf222e; }
 
-/* ---- 新建充值：金额输入 + 支付按钮 ---- */
+/* ---- 新建充值：美元额度输入 + 支付按钮 ---- */
 .newpay { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .field label { font-size: 12px; color: #656d76; }
@@ -69,6 +72,13 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 .hint { color: #8b949e; font-size: 12px; line-height: 1.6; margin: 10px 0 0; }
 .msg { color: #656d76; font-size: 12.5px; min-height: 18px; margin: 8px 0 0; }
 .msg a { color: #0969da; }
+
+/* ---- 实时报价：服务费 / 应付 / 汇率 ---- */
+.quote { font-size: 12.5px; color: #57606a; min-height: 18px; margin: 8px 0 0;
+         font-variant-numeric: tabular-nums; }
+.quote b { color: #1f2328; }
+.quote.bad { color: #cf222e; }
+.quote.bad b { color: #cf222e; }
 
 /* ---- 列表头 / 卡片网格 ---- */
 .listhead { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 14px; }
@@ -112,7 +122,10 @@ const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = ${PAGE_SIZE};
 const AMOUNT_MIN = ${AMOUNT_MIN};
 const AMOUNT_MAX = ${AMOUNT_MAX};
+const CNY_LIMIT = ${CNY_LIMIT};
 const COOLDOWN_MS = ${COOLDOWN_MS};
+/** 输入变化到报价请求的 debounce：400ms 既够快，又不会每敲一个键就打一次接口 */
+const QUOTE_DEBOUNCE_MS = 400;
 
 /** 所有来自服务端 / 数据库的字符串拼进 innerHTML 前一律转义，防 XSS（订单号、单号都是外部输入） */
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
@@ -152,7 +165,7 @@ function when(iso) {
   return d.getFullYear() + '/' + md + ' ' + hhmm;
 }
 
-/** 人民币两位小数；美元额度四位小数（后端 cnyToUsd 也是四位） */
+/** 人民币两位小数；到账美元额度四位小数（后端 proRateUsd / cnyToUsd 也是四位） */
 function cny(v) {
   const n = Number(v);
   return Number.isFinite(n) ? '¥' + n.toFixed(2) : '—';
@@ -160,6 +173,16 @@ function cny(v) {
 function usd(v) {
   const n = Number(v);
   return Number.isFinite(n) ? '$' + n.toFixed(4) : '—';
+}
+/** 美元本金 / 服务费保留两位小数（报价四舍五入到分即可，四位反而晃眼） */
+function usd2(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? '$' + n.toFixed(2) : '—';
+}
+/** 汇率四位小数（1 美元 = ? 人民币） */
+function rate4(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(4) : '—';
 }
 
 /**
@@ -279,8 +302,20 @@ function actsHtml(o) {
 
 function cardHtml(o) {
   let rows = kvHtml('创建时间', when(o.createdAt));
-  rows += kvHtml('金额', cny(o.amountCny));
-  if (o.paidAmountCny != null) rows += kvHtml('实付', cny(o.paidAmountCny));
+  // 新口径：目标额度 / 服务费（美元）。迁移 20261211 已回填旧单（fee=0），正常都会显示；
+  // null 只可能是回填前的老数据，兜底不显示。
+  if (o.usdAmount != null) rows += kvHtml('目标额度', usd2(o.usdAmount));
+  if (o.feeUsd != null) rows += kvHtml('服务费', usd2(o.feeUsd));
+  rows += kvHtml('应付', cny(o.amountCny));
+  if (o.paidAmountCny != null) {
+    rows += kvHtml('实付', cny(o.paidAmountCny));
+    // 付款页可以改金额：多付的部分不退也不多给（到账封顶目标本金），必须明说，
+    // 否则用户会以为多付的钱也到账了。
+    const over = Number(o.paidAmountCny) - Number(o.amountCny);
+    if (over > 0.005) {
+      rows += kvHtml('多付提示', '多付 ' + cny(over) + ' 未入账，请联系管理员');
+    }
+  }
   if (o.creditedUsd != null) rows += kvHtml('到账', usd(o.creditedUsd));
   if (o.outTradeNo) rows += kvHtml('爱发电单号', o.outTradeNo, true);
   // 还没到账的订单露出归户码：用户要在付款页的「订单留言」里核对它没被改过
@@ -303,7 +338,7 @@ function render() {
   if (!orders.length) {
     box.innerHTML = page > 1
       ? '<p class="empty">这一页没有订单了，回上一页看看。</p>'
-      : '<p class="empty">还没有充值订单。填好金额，点「去爱发电支付」创建第一笔。</p>';
+      : '<p class="empty">还没有充值订单。填好额度，点「去爱发电支付」创建第一笔。</p>';
     $('count').textContent = total > 0 ? '共 ' + total + ' 笔' : '';
   } else {
     box.innerHTML = '<div class="grid">' + orders.map(cardHtml).join('') + '</div>';
@@ -339,19 +374,96 @@ async function load(p) {
   }
 }
 
+/* ---------------- 实时报价 ---------------- */
+
+/** 最近一次成功报价（对应 lastQuoteUsd）；提交时用它拦下「应付超上限」的输入 */
+let lastQuote = null;
+let lastQuoteUsd = null;
+/** 报价请求序号：只认最后一次，防止早发晚到的慢请求盖掉新输入的结果 */
+let quoteSeq = 0;
+let quoteTimer = null;
+
+/**
+ * 展示报价：服务费 / 合计 / 应付 / 汇率。
+ * 数值全部来自 quote 接口（服务端 calcQuote 算的同一套），页面不自己算服务费——
+ * 否则前后端两套算法，一旦阶梯配置变了就会「预览一个价、下单另一个价」。
+ */
+function renderQuote(quote, usdAmount) {
+  $('quote').className = 'quote';
+  $('quote').innerHTML =
+    '服务费 <b>' + usd2(quote.fee_usd) + '</b>' +
+    '　合计 <b>' + usd2(quote.total_usd) + '</b>' +
+    '　应付 <b>' + cny(quote.cny) + '</b>' +
+    '　（汇率 ' + rate4(quote.rate) + '）';
+  lastQuote = quote;
+  lastQuoteUsd = usdAmount;
+}
+
+function clearQuote(msg) {
+  const box = $('quote');
+  box.className = msg ? 'quote bad' : 'quote';
+  box.textContent = msg || '';
+  lastQuote = null;
+  lastQuoteUsd = null;
+}
+
+/** 拉报价；输入非法时本地就直接给提示，不白跑一次接口 */
+async function loadQuote() {
+  const raw = Number($('amount').value);
+  if (!Number.isFinite(raw) || raw < AMOUNT_MIN || raw > AMOUNT_MAX) {
+    clearQuote('额度要在 $' + AMOUNT_MIN + '–$' + AMOUNT_MAX + ' 之间');
+    return;
+  }
+  const seq = ++quoteSeq;
+  $('quote').className = 'quote';
+  $('quote').textContent = '计算中…';
+  try {
+    const { res, data } = await api('/api/pay/afdian/quote?usd=' + encodeURIComponent(String(raw)));
+    if (seq !== quoteSeq) return;
+    if (!res.ok) {
+      clearQuote(data.error || '汇率查询失败，稍后再试');
+      return;
+    }
+    renderQuote(data, raw);
+    // 超出爱发电单笔上限：数字照常显示，再补一句怎么办，用户才知道要往低调
+    if (Number(data.cny) > CNY_LIMIT) {
+      $('quote').className = 'quote bad';
+      $('quote').innerHTML += '<br>应付 ' + cny(data.cny) + ' 超出爱发电单笔上限 ¥' + CNY_LIMIT + '，请调低额度';
+    } else if (Number(data.cny) < 1) {
+      $('quote').className = 'quote bad';
+      $('quote').innerHTML += '<br>应付金额不足 ¥1，请调高额度';
+    }
+  } catch (e) {
+    if (seq !== quoteSeq) return;
+    if (String(e && e.message) === '需要登录') return;
+    clearQuote('汇率查询失败，稍后再试');
+  }
+}
+
+/** 输入变化后 debounce：400ms 没再敲才发请求 */
+function scheduleQuote() {
+  clearTimeout(quoteTimer);
+  quoteTimer = setTimeout(loadQuote, QUOTE_DEBOUNCE_MS);
+}
+
 /* ---------------- 新建充值 ---------------- */
 
 async function create() {
   const msg = $('create-msg');
   msg.textContent = '';
-  const raw = Number($('amount').value);
-  if (!Number.isFinite(raw) || raw < AMOUNT_MIN || raw > AMOUNT_MAX) {
-    msg.textContent = '金额要在 ' + AMOUNT_MIN + '–' + AMOUNT_MAX + ' 元之间';
+  // 输入是「目标美元额度」，不是人民币；人民币金额由服务端按报价算出
+  const usdAmount = Number($('amount').value);
+  if (!Number.isFinite(usdAmount) || usdAmount < AMOUNT_MIN || usdAmount > AMOUNT_MAX) {
+    msg.textContent = '额度要在 $' + AMOUNT_MIN + '–$' + AMOUNT_MAX + ' 之间';
     $('amount').focus();
     return;
   }
-  // 和后端一样归一化到分：页面显示多少、订单记多少、爱发电预填多少，三处一致
-  const amount = Math.round(raw * 100) / 100;
+  // 预览已经算过同一档输入、但应付超上限：这里直接拦住，别等到了爱发电付款页才发现付不了
+  if (lastQuote && lastQuoteUsd === usdAmount && Number(lastQuote.cny) > CNY_LIMIT) {
+    msg.textContent = '应付 ' + cny(lastQuote.cny) + ' 超出爱发电单笔上限 ¥' + CNY_LIMIT + '，请调低额度';
+    $('amount').focus();
+    return;
+  }
 
   // 付款页必须在「点击的同步调用栈」里开窗，否则会被弹窗拦截（Safari 尤其严格）：
   // 先占一个空白窗口，建单成功后把地址改成 pay_url；失败就把占位窗口关掉。
@@ -370,7 +482,7 @@ async function create() {
     const { res, data } = await api('/api/pay/afdian/orders', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ amount_cny: amount }),
+      body: JSON.stringify({ usd_amount: usdAmount }),
     });
     if (!res.ok) {
       // 403 = 充值未启用：后端给了中文说明，原样显示
@@ -384,7 +496,13 @@ async function create() {
       await load(1);
       return;
     }
-    msg.textContent = '订单已创建，正在打开爱发电付款页…';
+    // 建单会重新取一次汇率（可能比预览时新），把最终应付回显出来；对不上就明说
+    const finalCny = data.order ? Number(data.order.amountCny) : NaN;
+    if (lastQuote && Number.isFinite(finalCny) && Math.abs(finalCny - Number(lastQuote.cny)) >= 0.01) {
+      msg.textContent = '汇率刚刚更新，本次应付 ' + cny(finalCny) + '（预览 ' + cny(lastQuote.cny) + '），以付款页金额为准。';
+    } else {
+      msg.textContent = '订单已创建，正在打开爱发电付款页…';
+    }
     if (!navigatePayWin(payWin, data.pay_url)) {
       closePayWin();
       // 占位窗口不可用（被用户关掉 / 浏览器不允许导航）：退回同步开窗，再不行给可点的链接
@@ -517,13 +635,23 @@ async function doCancel(id) {
 function reorder(id) {
   const o = findOrder(id);
   if (!o) return;
-  const n = Number(o.amountCny);
-  $('amount').value = String(Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : ${AMOUNT_MIN});
-  $('create-msg').textContent = '已把金额填回上面，点「去爱发电支付」重新下单';
+  // 回填的是「目标额度」而不是应付人民币：输入框口径是美元。
+  // 旧订单没有 usdAmount（迁移前建的单），按当前汇率快照把应付人民币粗算回美元；
+  // 再兜底就用最低额度，避免空值写进输入框。
+  let fill = NaN;
+  if (o.usdAmount != null) {
+    fill = Number(o.usdAmount);
+  } else if (o.amountCny != null && Number(o.rateUsdCny) > 0) {
+    fill = Math.round((Number(o.amountCny) / Number(o.rateUsdCny)) * 100) / 100;
+  }
+  $('amount').value = String(Number.isFinite(fill) && fill > 0 ? Math.max(fill, AMOUNT_MIN) : ${AMOUNT_MIN});
+  $('create-msg').textContent = '已把额度填回上面，点「去爱发电支付」重新下单';
   const input = $('amount');
   if (input.scrollIntoView) input.scrollIntoView({ block: 'center', behavior: 'smooth' });
   // preventScroll：滚动已经在做，聚焦时别再跳一次，避免手机上页面抖两下
   try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); }
+  // 回填后立刻刷新报价（不等 400ms debounce，用户已经明确点了「重新下单」）
+  loadQuote();
 }
 
 /* ---------------- 事件 ---------------- */
@@ -553,9 +681,13 @@ document.addEventListener('DOMContentLoaded', () => {
   $('amount').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); create(); }
   });
+  // 输入额度变化 → debounce 拉报价（输入时实时显示服务费/应付）
+  $('amount').addEventListener('input', scheduleQuote);
   $('prev').addEventListener('click', () => { if (page > 1) load(page - 1); });
   $('next').addEventListener('click', () => load(page + 1));
   load(1);
+  // 首屏就把默认额度（$10）的报价算出来，用户不用先改一次输入
+  loadQuote();
 });
 `;
 
@@ -579,12 +711,12 @@ export default async function OrdersPage() {
           </div>
         </div>
 
-        {/* 新建充值：创建订单后打开爱发电付款页（金额预填、可改） */}
+        {/* 新建充值：输入目标美元额度 → 服务端报价 → 打开爱发电付款页（人民币金额预填、可改） */}
         <section>
           <h2>新建充值</h2>
           <div className="newpay">
             <div className="field">
-              <label htmlFor="amount">金额（元）</label>
+              <label htmlFor="amount">充值额度（美元）</label>
               <input
                 id="amount"
                 type="number"
@@ -593,13 +725,17 @@ export default async function OrdersPage() {
                 step="0.01"
                 defaultValue={AMOUNT_DEFAULT}
                 inputMode="decimal"
-                aria-describedby="amount-hint"
+                aria-describedby="amount-hint quote"
               />
             </div>
             <button id="create" className="primary">去爱发电支付</button>
           </div>
+          {/* 实时报价：服务费 / 合计 / 应付人民币 / 汇率，由 GET /api/pay/afdian/quote 算 */}
+          <p className="quote" id="quote" aria-live="polite">计算中…</p>
           <p className="hint" id="amount-hint">
-            金额以爱发电实际付款为准（付款页里可以改）。付款页的「订单留言」REL-… 是到账凭证，请勿修改。
+            到账额度 = 你输入的美元本金；若在付款页改了金额，按「实付 / 应付」比例折算。
+            多付不退、不多给（到账不超过目标本金），请按报价金额支付。
+            金额以爱发电实际付款为准。付款页的「订单留言」REL-… 是到账凭证，请勿修改。
             付款完成后回到本页点「我已支付」入账；到账可能有延迟，查不到时稍等 1 分钟再试
             （已过期 / 已取消的订单也能点「我已支付，补查」补入账）。
           </p>
