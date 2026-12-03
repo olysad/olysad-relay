@@ -117,48 +117,19 @@ export interface DualRateLimitResult {
 }
 
 /**
- * **双桶限流**：同一个身份 + 同一个 IP 各算一份额度，任一超限就拒绝。
+ * **双桶判定**（纯函数）：只看两个桶的结果决定放不放行，不碰任何存储。
  *
- * 为什么需要它（2026-12-03 真实被刷）：
- *   登录原来只按**用户名**限流（20 次 / 5 分钟）。8 分钟内一个 IP（42.48.78.159）
- *   用 admin / root / olysad / test / demo / relay / administrator 这些通用名轮着刷了
- *   250+ 次——**每个用户名都没到 20 次，所以限流一次都没触发**。按用户名限流挡的是
- *   「盯住一个人猛打」，挡不住「一个人换着名字扫」。加一个 IP 桶正好补上这个缺口。
+ * 抽出来是为了可测——存储层（内存 / 数据库）换哪个都不影响判定规则，
+ * 测试也能不连库地把「哪个桶先超、Retry-After 取谁」这些边角钉住。
  *
- * ## 为什么这里可以按 IP 做键（推翻了本文件上面那段的老结论）
- *
- * 上面「键的选择规则」写着「不要按 IP 做键」，理由是 x-forwarded-for 可以伪造。
- * 那个理由在**自建服务器 / 前面挂自己 Nginx** 的部署下成立，但本项目的实际部署是
- * **Vercel**，实测结论相反（2026-12-03 验证）：
- *   - 发 `X-Forwarded-For: 1.2.3.4` → 审计记的是真实 IP；
- *   - 发 `X-Forwarded-For: 9.9.9.9, 8.8.8.8`（多段）→ 仍然是真实 IP。
- *   即 Vercel 会**覆盖**这个头，客户端自带的段不生效。所以在这里 IP 是「攻击者改不了的」，
- *   符合本文件「按攻击者改不了的东西做键」的原则。
- *
- * ⚠️ **这个前提是部署环境给的，不是代码保证的。** 一旦迁出 Vercel（或前面加了自己的
- * 反代又没正确处理 XFF），IP 就可能变成伪造的，这个桶会被「换假 IP」绕过——那时
- * 要么改成信任链上自己在最外层写的那一段，要么去掉 IP 桶。改部署方式时回来看这段。
- *
- * ## 为什么两个桶都先计数再判
- *
- * 如果命中用户名桶就直接 return、不给 IP 桶计数，那么攻击者只要**每个用户名打 20 次**
- * 就能让 IP 桶永远是 0——又回到「换名字绕过」。所以这里先让两个桶各自 count++，
- * 再一起判断，代价是被拒的那次也多计了数（窗口滑走就好，不影响判断方向）。
- *
- * 键名格式：用户名桶沿用 `login:<小写用户名>`，IP 桶用 `login-ip:<ip>`，
- * 两者前缀不同、互不干扰；调用方保证 username 已归一化（大小写 / 首尾空格）。
+ * 判定顺序固定：**先看用户名桶，再看 IP 桶**。两个都超时返回 "username"，
+ * 这不是随便定的——日志里看到 blockedBy=username 说明「有人在盯某个账号」，
+ * 看到 ip 说明「有人在扫」，两种处置方式不一样。
  */
-export function hitLoginRateLimit(
-  username: string,
-  ip: string | null,
-  limit: number,
-  windowMs = WINDOW_MS,
+export function classifyDualBuckets(
+  byName: RateLimitResult | null,
+  byIp: RateLimitResult | null,
 ): DualRateLimitResult {
-  // 两个桶都计一遍（不因为先超就跳过后面那个，见上面的「为什么两个桶都先计数再判」）
-  const byName = username ? hitRateLimitMemory(`login:${username.toLowerCase()}`, limit, windowMs) : null;
-  // IP 拿不到就只按用户名限流（和改之前一致），不因此拒绝——不能因为取不到 IP 就把所有人锁死
-  const byIp = ip ? hitRateLimitMemory(`login-ip:${ip}`, limit, windowMs) : null;
-
   if (byName && !byName.allowed) {
     return { allowed: false, blockedBy: "username", resetInSeconds: byName.resetInSeconds };
   }
@@ -167,6 +138,56 @@ export function hitLoginRateLimit(
   }
   const resetInSeconds = Math.max(byName?.resetInSeconds ?? 0, byIp?.resetInSeconds ?? 0);
   return { allowed: true, blockedBy: null, resetInSeconds };
+}
+
+/**
+ * **双桶限流（登录用）**：用户名 + IP 各一份额度，任一超限就拒绝。
+ *
+ * 为什么需要它（2026-12-03 真实被刷）：
+ *   登录原来只按**用户名**限流（20 次 / 5 分钟）。一个 IP（42.48.78.159）用
+ *   admin / root / olysad / test / demo / relay / administrator 这些通用名轮着刷，
+ *   **每个用户名都没到 20 次，限流一次都没触发**。按用户名限流挡的是「盯住一个人猛打」，
+ *   挡不住「一个人换着名字扫」。加 IP 桶补这个缺口。
+ *
+ * ## 为什么计数器必须放数据库（2026-12-03 第二轮，第一版做错了）
+ *
+ * 第一版用的是进程内内存计数（`hitRateLimitMemory`）。上线后实测攻击**没有被拦住**，
+ * 原因是 Vercel 的请求会被**分散到很多实例**上——连发 6 个请求，`x-vercel-id`
+ * 显示落到了 6 个不同的 lambda（vjlr9 / 88dsv / wmrgd / dns2m / wnxxm…）。
+ * 每个实例各有一份 Map，于是实际放行量 ≈ 20 × 实例数，攻击者被摊薄之后
+ * 每个实例都「还没到 20 次」，限流形同虚设。
+ *
+ * 所以现在改用**数据库共享计数**（`relay_rate_limit_hit`，和已验证密钥的转发、
+ * `/api/balance` 同一套），多实例看到同一份数。
+ *
+ * **代价认清楚**：每次登录尝试多 1~2 次数据库 RPC。这和本文件开头「登录路径不写库、
+ * 免得帮攻击者放大压力」的旧判断相反——但那条判断的前提是「限流真的能拦住」，
+ * 实测拦不住，那就没有意义了。登录本身还有一次查用户 + scrypt（50~100ms CPU），
+ * 多两次 RPC 放在一起**感知不到**；而且登录是低频操作（用户一天几次），
+ * 不像转发那样每个请求都要。**转发路径没有改，仍是进程内 + 已验证密钥走共享**。
+ *
+ * 降级：RPC 全部失败时退回进程内计数（`hitRateLimitMemory`），
+ * 打日志但**不拒绝请求**——限流故障不能把所有人锁在门外。
+ * 这时会退化成第一版的行为（多实例摊薄），但至少还有一层。
+ */
+export async function hitLoginRateLimit(
+  username: string,
+  ip: string | null,
+  limit: number,
+  windowMs = WINDOW_MS,
+): Promise<DualRateLimitResult> {
+  // 两个桶**都要计数**（不因为先超就跳过后面那个）：
+  // 若命中用户名桶就直接 return、不给 IP 桶计数，攻击者每个名字打满就能让 IP 桶永远是 0，
+  // 又回到「换名字绕过」。所以两个计数并行发出去，回来之后一起判。
+  const [byName, byIp] = await Promise.all([
+    username
+      ? hitRateLimitShared(`login:${username.toLowerCase()}`, limit, windowMs)
+      : Promise.resolve(null),
+    // IP 拿不到就只按用户名限流，不因此拒绝——不能因为取不到 IP 就把所有人锁死
+    ip ? hitRateLimitShared(`login-ip:${ip}`, limit, windowMs) : Promise.resolve(null),
+  ]);
+
+  return classifyDualBuckets(byName, byIp);
 }
 
 /** RPC 返回的一行（见 supabase/migrations/20261209_rate_limits.sql） */

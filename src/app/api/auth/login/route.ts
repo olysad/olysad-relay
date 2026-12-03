@@ -50,7 +50,7 @@ export async function POST(req: NextRequest) {
   //
   // 用户名先归一化再当键：大小写 / 首尾空格的变体算同一个桶，否则「Bob」「bob」
   // 就能各刷一份额度。空用户名不算用户名桶（但要算 IP 桶）。
-  const rl = hitLoginRateLimit(username, clientIp(req), LOGIN_LIMIT, LOGIN_WINDOW_MS);
+  const rl = await hitLoginRateLimit(username, clientIp(req), LOGIN_LIMIT, LOGIN_WINDOW_MS);
   if (!rl.allowed) {
     // 文案与密码错**完全一致**，不告诉对方「是被限流了还是密码错了」——
     // 否则等于确认「这个用户名存在且我在爆破它」。Retry-After 保留，脚本能看出节奏。
