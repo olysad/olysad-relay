@@ -23,7 +23,7 @@ const AMOUNT_DEFAULT = 10;
 const AMOUNT_MIN = 1;
 /** 额度输入上限（美元），与 lib/serviceFee.ts 的 MAX_AMOUNT 对齐，超过基本是输错 */
 const AMOUNT_MAX = 1_000_000;
-/** 爱发电付款页单笔上限 ¥30000（docs/V2/AFDIAN.md 实测记录） */
+/** 爱发电付款页单笔上限 ¥30000（docs/AFDIAN.md 实测记录） */
 const CNY_LIMIT = 30000;
 /** 「我已支付」点完后的冷却：给到账延迟留时间，也防连点 */
 const COOLDOWN_MS = 30_000;

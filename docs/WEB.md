@@ -132,7 +132,7 @@
 ## `/orders` 我的订单 —— 爱发电充值
 
 用户自助充值入口（V1）。**不依赖 Webhook**：用户付完款回页面点「我已支付」，
-服务端调爱发电开放 API 查单确认后才入账。完整设计见 [V2/AFDIAN.md](V2/AFDIAN.md)。
+服务端调爱发电开放 API 查单确认后才入账。完整设计见 [AFDIAN.md](AFDIAN.md)。
 
 - **充值口径是美元本金**：顶部输入「目标本金（美元）」（默认 $10），
   输入时 debounce 调 `GET /api/pay/afdian/quote` 实时显示报价：

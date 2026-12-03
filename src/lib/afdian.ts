@@ -1,5 +1,5 @@
 /**
- * 爱发电开放 API（V2 充值）。
+ * 爱发电开放 API（充值）。
  *
  * 凭据（创作者 user_id / API Token）从 relay_settings 读（见 lib/settings.ts 的
  * getAfdianSettings），**不读任何环境变量**——管理员在 /admin「收费管理」里配一次
