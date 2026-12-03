@@ -236,6 +236,47 @@ export async function setUserLimit(userId: number, limit: number | null): Promis
   invalidateSpent(userId);
 }
 
+/** 加额度允许的最小粒度（美元）。DB 的 credit_limit_usd 是 numeric(12,4) */
+const MIN_LIMIT_STEP = 0.0001;
+
+/**
+ * 在现有额度上**原子地**加一笔（充值入账用），返回加完的新限额。
+ *
+ * 为什么不让调用方「先读限额、加完再写回」：入账是并发点击 / 重复查单 /
+ * 后续对账可能同时发生的操作，read-modify-write 会丢更新——两笔钱只到账一笔。
+ * 真原子性只能交给数据库：迁移里的 relay_credit_limit_add 是
+ * `set credit_limit_usd = credit_limit_usd + p_delta`，在行锁下天然并发安全。
+ *
+ * delta 必须 > 0：0 / 负数不用报错地静默通过（那更像调用方的 bug），
+ * 直接抛出来，免得「入账成功但额度没变」这种更难查的情况。
+ * 本函数**不**清 spent 缓存：加的是限额，不改「已花」的统计口径。
+ */
+export async function addUserLimit(userId: number, delta: number): Promise<number> {
+  if (!statsEnabled()) throw new Error("SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY 未配置");
+  if (!Number.isFinite(userId) || userId <= 0) throw new Error("用户 ID 不合法");
+  if (!Number.isFinite(delta) || delta <= 0) throw new Error("充值额度必须大于 0");
+  if (delta < MIN_LIMIT_STEP) throw new Error(`充值额度太小（不足 ${MIN_LIMIT_STEP} 美元）`);
+
+  let data: unknown;
+  let error: { message: string } | null = null;
+  try {
+    const res = await adminClient().rpc("relay_credit_limit_add", { p_user_id: userId, p_delta: delta });
+    data = res.data;
+    error = res.error;
+  } catch (e) {
+    // 网络层异常（连接失败 / 超时）也走这里：不能只判断 res.error
+    throw new Error(`加额度失败：${(e as Error).message}`);
+  }
+  if (error) throw new Error(`加额度失败：${error.message}`);
+
+  const limit = Number(data);
+  if (!Number.isFinite(limit)) {
+    // RPC 约定返回新限额；拿到 null / undefined 说明函数没按预期返回，不能假装成功
+    throw new Error("加额度失败：relay_credit_limit_add 没有返回新限额");
+  }
+  return limit;
+}
+
 /**
  * 批量取所有人的限额（管理页列表用，避免 N+1）。
  *

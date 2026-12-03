@@ -1,0 +1,504 @@
+/**
+ * 爱发电充值订单：创建 / 列表 / 查单入账 / 取消。
+ *
+ * 业务背景（V1，无 Webhook）：
+ *   用户下单 → 跳爱发电付款页（金额 + 归户码预填）
+ *   → 用户回来点「我已支付」→ 服务端 query-order 查单 → 确认 status=2 后入账。
+ * 归户靠 remark：下单时把 relay 订单号（REL-XXXXXXXX）当「订单留言」预填，
+ * 查单时按 remark 找回本地订单，所以 remark 在库里是唯一约束。
+ *
+ * **幂等与并发是本文件的核心**，靠三层保证：
+ *   ① 入账只走数据库函数 relay_afdian_credit_order：它在**一个事务**里完成
+ *      「订单 CAS（pending/expired/cancelled → credited）+ 账户加额度」，要么全成、要么全回滚。
+ *      因此不存在「订单标了 credited 但钱没加」或「钱加了订单还能再加」的半截状态，
+ *      重复点击 / 并发查单最多只有一个请求能把状态抢到 credited；
+ *   ② out_trade_no 唯一约束是最后一道闸：同一笔爱发电订单只可能回填到一条记录；
+ *   ③ 额度加法在 SQL 里做 `credit_limit_usd = credit_limit_usd + delta`，不做服务端
+ *      read-modify-write，天然不会丢更新。
+ *
+ * 历史坑（2026-12 改）：第一版是「先 update 订单 → 再调 relay_credit_limit_add
+ * 加额度 → 加额度失败再把订单改回 pending 让用户重试」。两步之间任何失败都会留下
+ * 半截状态，而且「RPC 实际已成功但响应超时」时回退后重试会**重复加钱**。
+ * 现在整段搬进 DB 函数一次性完成，代码里不再有回退逻辑，也不需要 quota.addUserLimit
+ * （那个函数保留给以后的兑换码入账用）。
+ *
+ * 依赖方向：orderStore → afdian / settings / supabase，单向，不成环；
+ * 不 import 路由 / React / next 的 request 上下文，方便单测里只测纯函数部分。
+ */
+
+import { adminClient } from "./supabase";
+import {
+  buildPayUrl,
+  cnyToUsd,
+  makeOrderNo,
+  queryOrders,
+  fetchUsdCnyRate,
+  type AfdianOrder,
+} from "./afdian";
+import { getAfdianSettings } from "./settings";
+
+/** 前端 / API 层看到的订单形状（字段名转成 camelCase，金额转成 number） */
+export interface OrderView {
+  id: number;
+  orderNo: string;
+  amountCny: number;
+  paidAmountCny: number | null;
+  creditedUsd: number | null;
+  rateUsdCny: number | null;
+  status: "pending" | "credited" | "cancelled" | "expired" | "ignored";
+  createdAt: string;
+  paidAt: string | null;
+  creditedAt: string | null;
+  outTradeNo: string | null;
+  remark: string;
+}
+
+/** relay_afdian_orders 的一行（PostgREST 里 numeric 可能以字符串返回，统一 Number() 收口） */
+interface AfdianOrderRow {
+  id: number;
+  order_no: string;
+  user_id: number | string;
+  amount_cny: number | string;
+  paid_amount_cny: number | string | null;
+  credited_usd: number | string | null;
+  rate_usd_cny: number | string | null;
+  rate_source: string | null;
+  rate_at: string | null;
+  out_trade_no: string | null;
+  remark: string;
+  status: string;
+  raw: unknown;
+  created_at: string;
+  paid_at: string | null;
+  credited_at: string | null;
+}
+
+type OrderStatus = OrderView["status"];
+const KNOWN_STATUS = new Set<OrderStatus>(["pending", "credited", "cancelled", "expired", "ignored"]);
+
+/**
+ * 取消 CAS / 标 ignored 允许的起始状态。
+ *
+ * 注意这里**不含 cancelled**：checkAndCreditOrder 会处理 cancelled（补查单救竞态），
+ * 但 cancelOrder 本身没有「把 cancelled 再取消一次」的需求（已经是取消态）。
+ */
+const ACTIVE_STATUSES: OrderStatus[] = ["pending", "expired"];
+
+/**
+ * relay_afdian_credit_order 的返回值（见迁移 20261210_afdian_orders.sql）。
+ * 注意它返回的是**函数视角的结果**：'credited' 才是本次抢到并成功入账。
+ */
+type CreditRpcResult = "credited" | "cancelled" | "expired" | "ignored" | "missing";
+
+/** 订单列表每页条数（和迁移里的 user_created_idx 配合，按 created_at desc 翻页） */
+const ORDERS_PAGE_SIZE = 20;
+/** pending 超过这么久没付款视为过期（展示用；过期后仍允许补查单入账） */
+const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 查单找已付款订单时最多翻几页。
+ * query-order 每页固定 50 条（page_size 实测不生效），5 页 = 最近 250 单。
+ * V1 没有 Webhook/Cron 对账，这里就是「补查单」的兜底范围：
+ * 比这更早的付款查不到，交给后续对账任务，不能在这个同步接口里无限翻页
+ * （用户每点一次「我已支付」都翻全部历史，又慢又容易被接口限流）。
+ */
+const MAX_SCAN_PAGES = 5;
+
+function toNumber(v: unknown): number | null {
+  if (v == null) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toStatus(raw: string): OrderStatus {
+  // DB 有 check 约束，正常不会出现未知值；真出现了按 pending 处理最安全（还能再查/取消）
+  return KNOWN_STATUS.has(raw as OrderStatus) ? (raw as OrderStatus) : "pending";
+}
+
+/** 库里一行 → 对外 OrderView。所有 numeric 都过 Number()，避免前端拿到字符串做加法 */
+function toOrderView(row: AfdianOrderRow): OrderView {
+  return {
+    id: Number(row.id),
+    orderNo: row.order_no,
+    amountCny: Number(row.amount_cny),
+    paidAmountCny: toNumber(row.paid_amount_cny),
+    creditedUsd: toNumber(row.credited_usd),
+    rateUsdCny: toNumber(row.rate_usd_cny),
+    status: toStatus(row.status),
+    createdAt: row.created_at,
+    paidAt: row.paid_at,
+    creditedAt: row.credited_at,
+    outTradeNo: row.out_trade_no,
+    remark: row.remark,
+  };
+}
+
+/**
+ * 读一行的原始数据，并校验归属。
+ * 用 id + user_id 两个条件一次过滤：越权查别人的订单会直接「不存在」，
+ * 不会泄露别人的订单信息（包括金额、归户码）。
+ */
+async function fetchOrderRow(userId: number, orderId: number): Promise<AfdianOrderRow> {
+  if (!Number.isFinite(orderId) || orderId <= 0) throw new Error("订单 ID 不合法");
+  const { data, error } = await adminClient()
+    .from("relay_afdian_orders")
+    .select("*")
+    .eq("id", orderId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) throw new Error(`读取订单失败：${error.message}`);
+  if (!data) throw new Error("订单不存在或不属于当前用户");
+  return data as AfdianOrderRow;
+}
+
+/**
+ * 按归户码（remark）查爱发电订单，返回已付款（status=2）的那笔；没有则 null。
+ *
+ * 为什么不能只看第一页：query-order 每页固定 50 条、按创建时间倒序，
+ * 用户付款到点「我已支付」之间平台可能又产生几十单（尤其热门创作者），
+ * 只查最近 50 单会让「更早一点的付款」永远查不到，钱进不了账（P1）。
+ * 这里从 page 1 往后翻，最多 MAX_SCAN_PAGES 页；到 total_page 或空页就停。
+ *
+ * status 用 Number() 归一化再比 2：官方文档写的是数字，但线上实际返回可能是
+ * 字符串 "2"（不同接口层级混用），严格 === 2 会永远匹配不到。
+ */
+async function findPaidByRemark(remark: string): Promise<AfdianOrder | null> {
+  for (let pageNo = 1; pageNo <= MAX_SCAN_PAGES; pageNo++) {
+    const page = await queryOrders({ page: pageNo });
+    const hit = page.list.find((o) => Number(o.status) === 2 && o.remark === remark);
+    if (hit) return hit;
+    // 空页 / 已到最后一页：再往后只会白白多打一次接口
+    if (page.list.length === 0 || pageNo >= page.total_page) return null;
+  }
+  return null;
+}
+
+/**
+ * CAS：只有 status 还是给定的可处理状态时才更新，返回真正被更新的行。
+ * statuses 默认 pending / expired（取消用）；标 ignored 时把 cancelled 也算上
+ * （取消单之后又查到一笔 0 金额订单，说明它是兑换码/测试单，标 ignored 更准确）。
+ *
+ * 返回空数组 = 没抢到（别的请求先改了状态）。**调用方必须判长度**，
+ * 空数组不代表出错，恰恰是幂等生效的表现。
+ * 仅用于不进钱的状态变更（取消、标 ignored）；入账必须走事务 RPC。
+ */
+async function casUpdateActive(
+  orderId: number,
+  patch: Record<string, unknown>,
+  statuses: OrderStatus[] = ACTIVE_STATUSES,
+): Promise<AfdianOrderRow[]> {
+  const { data, error } = await adminClient()
+    .from("relay_afdian_orders")
+    .update(patch)
+    .eq("id", orderId)
+    .in("status", statuses)
+    .select("*");
+  if (error) {
+    // 保留原始 error（带 code），调用方要区分唯一约束冲突
+    throw error;
+  }
+  return (data ?? []) as AfdianOrderRow[];
+}
+
+/** out_trade_no 唯一约束冲突（23505）：同一笔爱发电订单已经被别的记录入过账 */
+function isUniqueViolation(e: unknown): boolean {
+  const rec = e as { code?: string; message?: string } | null;
+  return rec?.code === "23505" || /duplicate key|unique constraint/i.test(rec?.message ?? "");
+}
+
+/** 把订单标记成 ignored（实付 0 / 非订单等），不入账，返回对应结果 */
+async function markIgnored(
+  row: AfdianOrderRow,
+  paidOrder: AfdianOrder,
+): Promise<{ order: OrderView; result: "ignored" | OrderStatus }> {
+  const paid = Number(paidOrder.total_amount);
+  const now = new Date().toISOString();
+  let updated: AfdianOrderRow[];
+  try {
+    updated = await casUpdateActive(
+      row.id,
+      {
+        status: "ignored",
+        out_trade_no: paidOrder.out_trade_no,
+        paid_amount_cny: Number.isFinite(paid) ? Math.max(paid, 0) : 0,
+        paid_at: now,
+        raw: paidOrder,
+      },
+      // cancelled 也算：checkAndCreditOrder 会为 cancelled 单补查单，
+      // 查到的是 0 金额订单时把它标成 ignored 比留在 cancelled 更准确
+      [...ACTIVE_STATUSES, "cancelled"],
+    );
+  } catch (e) {
+    if (isUniqueViolation(e)) {
+      // 单号已被别的记录占用：按本地真实状态返回，不重复处理
+      const fresh = await fetchOrderRow(Number(row.user_id), row.id);
+      return { order: toOrderView(fresh), result: toStatus(fresh.status) };
+    }
+    throw new Error(`更新订单状态失败：${(e as Error).message}`);
+  }
+  if (updated.length === 0) {
+    const fresh = await fetchOrderRow(Number(row.user_id), row.id);
+    return { order: toOrderView(fresh), result: toStatus(fresh.status) };
+  }
+  return { order: toOrderView(updated[0]), result: "ignored" };
+}
+
+/**
+ * 确认一笔爱发电订单已支付并入账（checkAndCreditOrder / cancelOrder 共用）。
+ *
+ * **订单状态 + 加额度在一个 DB 事务里完成**（relay_afdian_credit_order）：
+ *   - 事务内先 CAS（id + user_id + status in ('pending','expired','cancelled')）→ credited 并回填
+ *     out_trade_no / paid_amount / credited_usd / paid_at / raw；
+ *   - 抢不到 CAS 说明别处已经处理过，函数返回真实状态，本次不加钱（幂等）；
+ *   - CAS 成功后同一事务里加额度，任何一步失败整体回滚 → 用户重试是安全的，
+ *     不会出现「加了一次钱但订单还是 pending」导致重复加钱的情况。
+ * RPC 抛错（out_trade_no 唯一冲突 / user_not_found）直接向上抛：事务已回滚，
+ * 接口回 500 让用户重试即可。
+ *
+ * 汇率用订单行上的**下单时快照**（rate_usd_cny），不是现在的实时汇率：
+ * 付款前后汇率一动，按实时算会和用户下单时看到的不一致，账就对不上。
+ */
+async function creditPaidOrder(
+  row: AfdianOrderRow,
+  paidOrder: AfdianOrder,
+): Promise<{ order: OrderView; result: OrderStatus }> {
+  const paid = Number(paidOrder.total_amount);
+  // total_amount <= 0（兑换码抵扣 / 测试单 / 字段异常）不是真实入账，标 ignored
+  if (!Number.isFinite(paid) || paid <= 0) {
+    const ignored = await markIgnored(row, paidOrder);
+    // markIgnored 也可能因为并发没抢到 CAS，这时返回本地真实状态（如已被别的请求 credited）
+    return { order: ignored.order, result: toStatus(ignored.result) };
+  }
+
+  const rate = row.rate_usd_cny == null ? NaN : Number(row.rate_usd_cny);
+  const credited = cnyToUsd(paid, rate);
+  if (credited <= 0) {
+    // pending / expired 单一定有 rate 快照（createOrder 写的）；真缺了说明数据异常，
+    // 宁可让用户找管理员，也不能按 0 入账把人家付的钱吞掉
+    throw new Error(`订单 ${row.order_no} 的汇率快照缺失或非法，无法自动入账；请管理员核对后手动补额度`);
+  }
+
+  let result: CreditRpcResult;
+  try {
+    const { data, error } = await adminClient().rpc("relay_afdian_credit_order", {
+      p_order_id: Number(row.id),
+      p_user_id: Number(row.user_id),
+      p_out_trade_no: paidOrder.out_trade_no,
+      p_paid_amount: paid,
+      p_credited_usd: credited,
+      p_paid_at: new Date().toISOString(),
+      p_raw: paidOrder,
+    });
+    if (error) throw error;
+    result = String(data) as CreditRpcResult;
+  } catch (e) {
+    if (isUniqueViolation(e)) {
+      throw new Error(
+        `爱发电订单 ${paidOrder.out_trade_no} 已被其他订单记录占用，疑似重复入账；事务已回滚，请管理员核对`,
+      );
+    }
+    // 事务已回滚，订单状态没变，用户重试是安全的
+    throw new Error(`订单 ${row.order_no} 入账失败（已回滚，可重试）：${(e as Error).message}`);
+  }
+
+  switch (result) {
+    case "credited":
+    case "cancelled":
+    case "expired":
+    case "ignored": {
+      // RPC 只返回结果字符串，重新读一次拿最新字段（到账金额、时间等）
+      const fresh = await fetchOrderRow(Number(row.user_id), row.id);
+      return { order: toOrderView(fresh), result };
+    }
+    case "missing":
+      // 订单不存在 / 不属于该用户（理论上前面已经校验过，这里兜并发删除）
+      throw new Error("订单不存在或不属于当前用户");
+    default:
+      throw new Error(`订单 ${row.order_no} 入账返回了未知状态：${String(result)}`);
+  }
+}
+
+/**
+ * 下单：拿汇率快照 → 建 pending 订单 → 返回付款页链接。
+ *
+ * 金额只校验 > 0（上限由爱发电付款页管，实测 ¥30000）；入库前四舍五入到分，
+ * 和 DB 的 numeric(12,2)、付款页的 custom_price 显示保持一致。
+ * 归户码 remark 直接等于订单号：一单一码，且库里 remark 唯一。
+ */
+export async function createOrder(
+  userId: number,
+  amountCny: number,
+): Promise<{ order: OrderView; payUrl: string }> {
+  const settings = await getAfdianSettings();
+  if (!settings.enabled) {
+    throw new Error("afdian 充值入口未开启（管理员在后台关掉了）");
+  }
+  if (!settings.userId || !settings.token) {
+    throw new Error("afdian 未配置：缺少创作者 user_id 或 API Token，暂时无法充值");
+  }
+
+  if (!Number.isFinite(amountCny) || amountCny <= 0) {
+    throw new Error("充值金额必须大于 0");
+  }
+  const amount = Math.round(amountCny * 100) / 100;
+  if (amount <= 0) throw new Error("充值金额必须大于 0（至少 0.01 元）");
+
+  // 汇率必须实时查（不能写死），失败就不让下单——宁可不下单，也不拿过期汇率糊弄
+  const { rate, source } = await fetchUsdCnyRate();
+  const rateAt = new Date().toISOString();
+  const orderNo = makeOrderNo();
+  const remark = orderNo;
+
+  const { data, error } = await adminClient()
+    .from("relay_afdian_orders")
+    .insert({
+      order_no: orderNo,
+      user_id: userId,
+      amount_cny: amount,
+      rate_usd_cny: rate,
+      rate_source: source,
+      rate_at: rateAt,
+      remark,
+      status: "pending",
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(`创建订单失败：${error.message}`);
+
+  return {
+    order: toOrderView(data as AfdianOrderRow),
+    // user_id 上面已确认非空；付款页金额用校验过的 amount，和订单行一致
+    payUrl: buildPayUrl(settings.userId, amount, remark),
+  };
+}
+
+/**
+ * 顺手把该账号超 24h 的 pending 单标成 expired。
+ *
+ * 放在「读列表」时做（而不是单开 cron）：用户看订单页时才需要这份状态，
+ * 而且 update ... where status='pending' and created_at < cutoff 是幂等的，
+ * 两个请求同时跑也只有一个会改到，结果一样。
+ * 失败只记日志：过期标记是展示优化，不能因为它把订单列表打成 500。
+ *
+ * 注意 expired **不是终态**：用户付了款但过了 24h 才回来点「我已支付」，
+ * 入账 RPC 仍允许从 expired / cancelled 补入账（见 creditPaidOrder / 迁移里的 CAS 条件）。
+ */
+async function expireStalePending(userId: number): Promise<void> {
+  const cutoff = new Date(Date.now() - PENDING_TTL_MS).toISOString();
+  try {
+    const { error } = await adminClient()
+      .from("relay_afdian_orders")
+      .update({ status: "expired" })
+      .eq("user_id", userId)
+      .eq("status", "pending")
+      .lt("created_at", cutoff);
+    if (error) console.error("[orderStore] 标记过期订单失败:", error.message);
+  } catch (e) {
+    console.error("[orderStore] 标记过期订单出错:", (e as Error).message);
+  }
+}
+
+/** 某账号的订单列表（每页 20，按创建时间倒序）。page 从 1 起，非法值按 1 */
+export async function listOrders(
+  userId: number,
+  page: number,
+): Promise<{ orders: OrderView[]; total: number }> {
+  await expireStalePending(userId);
+
+  const p = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
+  const from = (p - 1) * ORDERS_PAGE_SIZE;
+  // count: "exact" 和取页数据一趟查完，省一次往返；按 id 兜底排序保证翻页稳定
+  const { data, error, count } = await adminClient()
+    .from("relay_afdian_orders")
+    .select("*", { count: "exact" })
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .range(from, from + ORDERS_PAGE_SIZE - 1);
+  if (error) throw new Error(`读取订单列表失败：${error.message}`);
+
+  const rows = (data ?? []) as AfdianOrderRow[];
+  return { orders: rows.map(toOrderView), total: count ?? rows.length };
+}
+
+/**
+ * 「我已支付」：查单确认后入账。
+ *
+ * 幂等：credited / ignored 直接返回当前状态，既不查单也不加钱。
+ * pending / expired / cancelled **都继续查单**：
+ *   - expired：用户可能 24h 后才回来点，过期只是展示态，查到已付仍要补入账；
+ *   - cancelled：取消流程是「先查单（空）→ 再 CAS 标 cancelled」，两步之间用户
+ *     恰好付款就会变成「取消单其实已付款」。这里允许从 cancelled 补入账
+ *     （入账事务的 CAS 条件含 cancelled），竞态能自愈；重复入账仍由 out_trade_no
+ *     唯一约束和事务内的状态 CAS 挡住。
+ */
+export async function checkAndCreditOrder(
+  userId: number,
+  orderId: number,
+): Promise<{ order: OrderView; result: "credited" | "pending" | "cancelled" | "expired" | "ignored" }> {
+  const row = await fetchOrderRow(userId, orderId);
+  if (row.status === "credited" || row.status === "ignored") {
+    // 已入账 / 已忽略：直接回真实状态，重复点击的常见路径
+    return { order: toOrderView(row), result: toStatus(row.status) };
+  }
+
+  // 按归户码翻页查已付款订单（见 findPaidByRemark）。查不到 = 还没付，
+  // 保持原状态让用户过会儿再点（cancelled 返回 cancelled，expired 返回 expired）。
+  const matched = await findPaidByRemark(row.remark);
+  if (!matched) {
+    return { order: toOrderView(row), result: toStatus(row.status) };
+  }
+  return await creditPaidOrder(row, matched);
+}
+
+/**
+ * 取消订单。
+ *
+ * **先查单再取消**：用户可能付了款但还没点「我已支付」就来取消，
+ * 这时直接标 cancelled 会把已付的钱吞掉。查到已支付就先走入账，返回 credited。
+ * pending 和 expired 都适用（过期单同样可能已经付过款）。
+ * 查不到才 CAS 标 cancelled（只从 pending/expired 抢）；
+ * CAS 没抢到就重读返回真实状态。
+ *
+ * 注意「查单空 → 用户恰好付款 → 标 cancelled」的窗口无法用单条 SQL 消掉，
+ * 兜底是 checkAndCreditOrder 允许 cancelled 单再查单补入账（见上）。
+ */
+export async function cancelOrder(
+  userId: number,
+  orderId: number,
+): Promise<{ order: OrderView; result: "cancelled" | "credited" | "not_available" }> {
+  const row = await fetchOrderRow(userId, orderId);
+  if (row.status !== "pending" && row.status !== "expired") {
+    return {
+      order: toOrderView(row),
+      result: toStatus(row.status) === "credited" ? "credited" : "not_available",
+    };
+  }
+
+  const matched = await findPaidByRemark(row.remark);
+  if (matched) {
+    // 已付款：先入账，入账成功即不可取消
+    const credited = await creditPaidOrder(row, matched);
+    return {
+      order: credited.order,
+      result: credited.result === "credited" ? "credited" : "not_available",
+    };
+  }
+
+  let updated: AfdianOrderRow[];
+  try {
+    updated = await casUpdateActive(row.id, { status: "cancelled" });
+  } catch (e) {
+    throw new Error(`取消订单失败：${(e as Error).message}`);
+  }
+  if (updated.length === 1) {
+    return { order: toOrderView(updated[0]), result: "cancelled" };
+  }
+
+  // CAS 没抢到：并发操作（同时点「我已支付」/ 另开标签页取消）改了状态，重读返回真实结果
+  const fresh = await fetchOrderRow(userId, orderId);
+  return {
+    order: toOrderView(fresh),
+    result: toStatus(fresh.status) === "credited" ? "credited" : "not_available",
+  };
+}

@@ -313,6 +313,76 @@ function AdminView({ username }: { username: string }) {
             </div>
             <p className="err" id="fee-tier-err"></p>
           </section>
+
+          {/*
+            ===== 爱发电充值 =====
+            V1 充值通道的凭据。跟上游密钥一样：**全部存 relay_settings、不读环境变量**，
+            token 加密落库（见 lib/settings.ts 的 SECRET_KEYS），后台只回打码预览。
+            配好之后用户侧 /orders 才能下单；没配齐时下单接口按「未配置」拒绝。
+            id 统一用 af- 前缀，避免跟上面服务费计算器的 fee-* 撞。
+          */}
+          <section>
+            <div className="billhead">
+              <h2>爱发电充值</h2>
+            </div>
+            <p className="hint" style={{ margin: "0 0 12px" }}>
+              用户在 <code>/orders</code> 选金额后跳爱发电付款，回来点「我已支付」，服务端再查单入账。
+              凭据<b>存数据库、加密保存，不读环境变量</b>：在这里填一次就生效，改凭据不用重新部署。
+              <b>启用开关关掉后</b>充值入口不再对外开单（已生成的订单仍可查单）。
+            </p>
+
+            <div className="staterow">
+              <span className="slbl">当前状态</span>
+              <span id="af-state"><span className="dim">加载中…</span></span>
+            </div>
+
+            <div className="adjust">
+              <span className="dim">创作者 user_id</span>
+              <input
+                id="af-uid"
+                className="field"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="爱发电创作者 user_id"
+                style={{ width: 280 }}
+              />
+            </div>
+
+            <div className="adjust">
+              <span className="dim">API Token</span>
+              <input
+                id="af-token"
+                className="field"
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                placeholder="留空 = 不修改"
+                style={{ width: 320 }}
+              />
+            </div>
+
+            <div className="adjust">
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <input id="af-enabled" type="checkbox" />
+                <span className="dim">启用爱发电充值</span>
+              </label>
+            </div>
+
+            <div className="adjust">
+              <button id="af-save" className="primary" type="button">保存</button>
+              <button id="af-test" className="ghost" type="button">测试连接</button>
+              <button id="af-clear-token" className="ghost danger" type="button">清除 Token</button>
+            </div>
+
+            <p className="hint" id="af-note">
+              user_id 明码回显，<b>清空后保存会二次确认</b>（清空等于关闭充值入口）；
+              Token 只显示打码，输入框留空表示<b>不修改</b>，要清掉点「清除 Token」。
+              配置没加载成功时「保存」不可用——避免把库里已有配置覆盖成空。
+              保存会记一条审计（只记字段名）。
+            </p>
+            <p className="err" id="af-err"></p>
+          </section>
         </div>
 
         {/*

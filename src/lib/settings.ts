@@ -22,6 +22,12 @@ export const SETTING_KEYS = {
   pricingSourceUrl: "pricing_source_url",
   /** 充值服务费阶梯表（明码，JSON，见 lib/serviceFee.ts） */
   serviceFeeTiers: "service_fee_tiers",
+  /** 爱发电：创作者 user_id（明码，后台回显完整值，方便核对） */
+  afdianUserId: "afdian_user_id",
+  /** 爱发电：开放 API Token（加密存储，后台只回打码） */
+  afdianToken: "afdian_token",
+  /** 爱发电充值开关："1" 开启 / 其它 = 关闭（未配置时默认开启） */
+  afdianEnabled: "afdian_enabled",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -38,7 +44,7 @@ export const CUSTOM_HEADERS_KEY = "aihubmix_billing_header";
  * 要加密存储的键；其余按明文存。
  * 自定义请求头也登记在这：它存的是 JSON、里面全是密钥类的值，不登记会被当明文落库。
  */
-const SECRET_KEYS = new Set<string>([SETTING_KEYS.upstreamKey, CUSTOM_HEADERS_KEY]);
+const SECRET_KEYS = new Set<string>([SETTING_KEYS.upstreamKey, CUSTOM_HEADERS_KEY, SETTING_KEYS.afdianToken]);
 
 /* ---------------- 加密 ---------------- */
 
@@ -244,6 +250,61 @@ export async function setServiceFeeTiersRaw(value: string | null): Promise<void>
   await setSetting(SETTING_KEYS.serviceFeeTiers, value);
 }
 
+/* ---------------- 爱发电充值配置 ---------------- */
+
+/**
+ * 爱发电开放 API 的凭据与开关。
+ *
+ * 全部存 relay_settings（key/value 一张表），**不读任何环境变量**：
+ * 管理员在 /admin「收费管理」里填一次就生效，改凭据不用重新部署。
+ * token 加密存库（见 SECRET_KEYS），user_id 明码（后台要回显完整值核对）。
+ *
+ * 默认开启：保存了 user_id + token 就可下单；没保存时下单接口会按「未配置」拒绝。
+ */
+export interface AfdianSettings {
+  /** 创作者 user_id；未配置为 null */
+  userId: string | null;
+  /** 开放 API Token（解密后）；未配置 / 解不开为 null */
+  token: string | null;
+  /** 充值入口是否开启 */
+  enabled: boolean;
+}
+
+/** 没配过开关时的默认值：开启（配好凭据即可用） */
+const DEFAULT_AFDIAN_ENABLED = true;
+
+/** 读爱发电配置（含解密后的 token）。只给服务端用，**绝不能原样回给前端**。 */
+export async function getAfdianSettings(): Promise<AfdianSettings> {
+  const userId = (await getSetting(SETTING_KEYS.afdianUserId))?.trim() || null;
+  const token = await getSecret(SETTING_KEYS.afdianToken);
+  const enabledRaw = (await getSetting(SETTING_KEYS.afdianEnabled))?.trim();
+  return {
+    userId,
+    token,
+    enabled: enabledRaw == null ? DEFAULT_AFDIAN_ENABLED : enabledRaw === "1",
+  };
+}
+
+/**
+ * 管理员改爱发电配置。字段不传 = 不动；传空串 = 清除。
+ * token 传空串表示清除（不是「保持原值」——要保持就别传这个字段）。
+ */
+export async function setAfdianSettings(input: {
+  userId?: string | null;
+  token?: string | null;
+  enabled?: boolean;
+}): Promise<void> {
+  if (input.userId !== undefined) await setSetting(SETTING_KEYS.afdianUserId, input.userId);
+  if (input.token !== undefined) await setSetting(SETTING_KEYS.afdianToken, input.token);
+  if (input.enabled !== undefined) await setSetting(SETTING_KEYS.afdianEnabled, input.enabled ? "1" : "0");
+}
+
+/** 凭据是否配齐（user_id + token 都有）；不返回明文 */
+export async function afdianConfigured(): Promise<boolean> {
+  const s = await getAfdianSettings();
+  return Boolean(s.userId && s.token);
+}
+
 /* ---------------- 给后台展示用 ---------------- */
 
 export interface SecretView {
@@ -266,6 +327,14 @@ export interface SettingsSummary {
     tiers: ServiceFeeTier[];
     /** true = 用的是默认阶梯，库里没单独配过 */
     is_default: boolean;
+  };
+  /** 爱发电充值配置。token 只有打码预览，user_id 完整回显（不是秘密） */
+  afdian: {
+    user_id: string | null;
+    token: SecretView;
+    enabled: boolean;
+    /** user_id 和 token 是否都配齐 */
+    configured: boolean;
   };
 }
 
@@ -300,6 +369,10 @@ export async function settingsSummary(): Promise<SettingsSummary> {
   const configured = await getSetting(SETTING_KEYS.pricingSourceUrl);
   const feeRaw = await getSetting(SETTING_KEYS.serviceFeeTiers);
   const fee = parseTiersFromStorage(feeRaw);
+  const afdianToken = await secretView(SETTING_KEYS.afdianToken);
+  const afdianUserId = (await getSetting(SETTING_KEYS.afdianUserId))?.trim() || null;
+  const afdianEnabledRaw = (await getSetting(SETTING_KEYS.afdianEnabled))?.trim();
+  const afdianEnabled = afdianEnabledRaw == null ? true : afdianEnabledRaw === "1";
   return {
     upstream_key: upstream,
     pricing_source: {
@@ -307,5 +380,11 @@ export async function settingsSummary(): Promise<SettingsSummary> {
       is_default: !configured?.trim(),
     },
     service_fee: { tiers: fee.tiers, is_default: fee.isDefault },
+    afdian: {
+      user_id: afdianUserId,
+      token: afdianToken,
+      enabled: afdianEnabled,
+      configured: Boolean(afdianUserId && afdianToken.configured),
+    },
   };
 }

@@ -3,6 +3,21 @@
 AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用户密钥、用量统计、
 **按账号计费限额**和管理控制台。
 
+> **2026-12-03 爱发电充值 V1（已实施）**
+>
+> 用户自助充值上线：`/orders` 选金额 → 跳爱发电付款页（金额 + 归户码已预填）→
+> 回来点「我已支付」→ 服务端调开放 API 查单确认后，按**下单时的汇率快照**换算成美元额度入账。
+> **V1 不做 Webhook**（未认证创作者配不了），改成用户手动触发查单；
+> **取消订单先查单，只有未支付能取消**（已支付的会先入账）。
+>
+> **配置零新增环境变量**：创作者 `user_id` / API Token / 启用开关全部存 `relay_settings`，
+> 在 `/admin` →「收费管理」→「爱发电充值」里配（Token 加密落库、后台只回打码），
+> 改完立即生效，不用重新部署。
+>
+> 迁移 `20261210_afdian_orders.sql`（订单表 + 原子加额度 / **事务化入账** RPC）要**先跑、再部署**，
+> 部署后去后台填配置。入账「订单置 credited + 加额度」在**同一个数据库事务**里完成，
+> 失败整体回滚、重试安全（不会重复加钱）。细节见「[爱发电充值](docs/V2/AFDIAN.md)」。
+
 > **2026-12-02 第二轮：会话撤销 / 审计 / 跨实例限流**
 >
 > 1. **会话可撤销**：`relay_users.session_version` 签进 Cookie，回库不一致就作废。
@@ -95,7 +110,8 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 | 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
 | 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
 | 查审计日志 / 加审计动作 | [docs/AUDIT.md](docs/AUDIT.md) |
-| **看以后想做成什么样（未实施）** | [docs/V2/](docs/V2/)（支付 / 兑换码两个方案） |
+| **充值 / 订单 / 爱发电** | [docs/V2/AFDIAN.md](docs/V2/AFDIAN.md)（V1 已实施） |
+| **看以后想做成什么样（未实施）** | [docs/V2/](docs/V2/)（支付方案已放弃；爱发电 V2 加 Webhook 的方向） |
 | **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
 | 搞懂代码结构、模块依赖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | 动手前扫一眼别踩已知的坑 | [docs/PITFALLS.md](docs/PITFALLS.md) |
@@ -113,7 +129,7 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
               ├─ 顺手记录：模型名、token 数、耗时、状态码、**是哪把密钥调用的**
               └─ 原样返回（流式响应也是边转边返回）
 
-浏览器 ──→ /login → /console（管自己的密钥） / /dashboard（看用量） / /admin（管理员）
+浏览器 ──→ /login → /console（管自己的密钥） / /dashboard（看用量） / /orders（爱发电充值） / /admin（管理员）
 ```
 
 两个身份体系是**分开的**：
@@ -244,6 +260,8 @@ curl https://你的域名/v1/chat/completions \
 > 已经有库、只是升级的，先看下面「已经建过表的老项目」那张迁移表。
 > **2026-12 这次升级要跑 `20261202` 和 `20261203` 两个**——
 > 前一个是账号体系地基（不跑登录不了），后一个是限额列（不跑则限额静默不生效）。
+> **2026-12-03 的充值功能还要再跑 `20261210`**（订单表 + 加额度 RPC，不跑充值接口 500），
+> 跑完先在 `/admin`「收费管理」填爱发电凭据，充值入口才对用户可见。
 
 ### 1. 建 Supabase 项目
 
@@ -273,6 +291,7 @@ curl https://你的域名/v1/chat/completions \
 | `20261207_session_version.sql` | `relay_users` 加 `session_version`（改密 / 强制下线让旧会话立即失效） | **所有人**（不跑的话代码 select 这一列会 500，登录都进不去） |
 | `20261208_audit_log.sql` | 新建 `relay_audit_log`（管理操作审计）+ 索引 | **所有人**（不跑的话审计写失败被吞，只是没有日志） |
 | `20261209_rate_limits.sql` | 新建 `relay_rate_limits` + 原子计数函数 `relay_rate_limit_hit` | **所有人**（不跑的话数据库限流降级回进程内，多实例仍各数各的） |
+| `20261210_afdian_orders.sql` | 新建 `relay_afdian_orders`（爱发电充值订单）+ 原子加额度函数 `relay_credit_limit_add` + **事务化入账** `relay_afdian_credit_order` | **所有人**（不跑的话 `/orders` 和 4 个充值接口 500，后台配置块也存不进去） |
 
 > ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
 > 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。

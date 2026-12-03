@@ -286,3 +286,130 @@ begin
   end if;
 end;
 $$;
+
+-- ============================================================
+-- 爱发电充值订单（2026-12，见 migrations/20261210_afdian_orders.sql）
+-- 新装全量跑这里；老库跑迁移文件。
+-- ============================================================
+
+create table if not exists public.relay_afdian_orders (
+  id              bigserial     primary key,
+  order_no        text          not null unique,
+  user_id         bigint        not null references public.relay_users (id) on delete cascade,
+  amount_cny      numeric(12, 2) not null constraint relay_afdian_orders_amount_check check (amount_cny > 0),
+  paid_amount_cny numeric(12, 2),
+  credited_usd    numeric(12, 4),
+  rate_usd_cny    numeric(10, 6),
+  rate_source     text,
+  rate_at         timestamptz,
+  out_trade_no    text          unique,
+  remark          text          not null unique,
+  status          text          not null default 'pending'
+                  constraint relay_afdian_orders_status_check
+                  check (status in ('pending', 'credited', 'cancelled', 'expired', 'ignored')),
+  raw             jsonb,
+  created_at      timestamptz   not null default now(),
+  paid_at         timestamptz,
+  credited_at     timestamptz
+);
+
+create index if not exists relay_afdian_orders_user_created_idx
+  on public.relay_afdian_orders (user_id, created_at desc);
+
+create index if not exists relay_afdian_orders_status_idx
+  on public.relay_afdian_orders (status);
+
+alter table public.relay_afdian_orders enable row level security;
+
+create or replace function public.relay_credit_limit_add(p_user_id bigint, p_delta numeric)
+returns numeric
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_new numeric;
+begin
+  update public.relay_users
+     set credit_limit_usd = round(coalesce(credit_limit_usd, 0) + p_delta, 4)
+   where id = p_user_id
+   returning credit_limit_usd into v_new;
+
+  if v_new is null then
+    raise exception 'user_not_found';
+  end if;
+  return v_new;
+end;
+$$;
+
+revoke all on function public.relay_credit_limit_add(bigint, numeric) from public;
+revoke all on function public.relay_credit_limit_add(bigint, numeric) from anon;
+revoke all on function public.relay_credit_limit_add(bigint, numeric) from authenticated;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    execute 'grant execute on function public.relay_credit_limit_add(bigint, numeric) to service_role';
+  end if;
+end;
+$$;
+
+-- 订单入账（事务内完成「订单置 credited + 账户加额度」，见 migrations/20261210）
+create or replace function public.relay_afdian_credit_order(
+  p_order_id     bigint,
+  p_user_id      bigint,
+  p_out_trade_no text,
+  p_paid_amount  numeric,
+  p_credited_usd numeric,
+  p_paid_at      timestamptz,
+  p_raw          jsonb
+)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_status text;
+begin
+  update public.relay_afdian_orders
+     set status          = 'credited',
+         out_trade_no    = p_out_trade_no,
+         paid_amount_cny = p_paid_amount,
+         credited_usd    = p_credited_usd,
+         paid_at         = p_paid_at,
+         credited_at     = now(),
+         raw             = p_raw
+   where id = p_order_id and user_id = p_user_id and status in ('pending', 'expired', 'cancelled')
+  returning status into v_status;
+
+  if v_status is null then
+    select status into v_status
+      from public.relay_afdian_orders
+     where id = p_order_id and user_id = p_user_id;
+    return coalesce(v_status, 'missing');
+  end if;
+
+  update public.relay_users
+     set credit_limit_usd = round(coalesce(credit_limit_usd, 0) + p_credited_usd, 4)
+   where id = p_user_id;
+
+  if not found then
+    raise exception 'user_not_found';
+  end if;
+
+  return 'credited';
+end;
+$$;
+
+revoke all on function public.relay_afdian_credit_order(bigint, bigint, text, numeric, numeric, timestamptz, jsonb) from public;
+revoke all on function public.relay_afdian_credit_order(bigint, bigint, text, numeric, numeric, timestamptz, jsonb) from anon;
+revoke all on function public.relay_afdian_credit_order(bigint, bigint, text, numeric, numeric, timestamptz, jsonb) from authenticated;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    execute 'grant execute on function public.relay_afdian_credit_order(bigint, bigint, text, numeric, numeric, timestamptz, jsonb) to service_role';
+  end if;
+end;
+$$;

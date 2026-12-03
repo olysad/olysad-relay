@@ -4,6 +4,7 @@ import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
   SETTING_KEYS,
+  setAfdianSettings,
   setSetting,
   setPricingSourceUrl,
   setServiceFeeTiersRaw,
@@ -22,12 +23,18 @@ export const dynamic = "force-dynamic";
  *   GET  → { settings, headers }
  *         settings.upstream_key 是打码预览；headers 是自定义请求头的
  *         `[{name, preview, length}]`，值同样只有打码预览。
- *   POST { aihubmix_api_key?, headers?, pricing_source_url? } → { settings, headers }
+ *         settings.afdian 是爱发电充值配置（user_id 完整回显；token 只有打码预览）。
+ *   POST { aihubmix_api_key?, headers?, pricing_source_url?, service_fee_tiers?,
+ *          afdian_user_id?, afdian_token?, afdian_enabled? } → { settings, headers }
  *        - aihubmix_api_key：空串 = 清除，不传 = 不动；
  *        - headers：**整份覆盖**，`[{name, value}]`，传 [] = 全部清掉。
  *          某条 value 留空 = 这条不算数（页面删行用），不想动就别传这个字段。
  *        - pricing_source_url：模型单价的数据源地址，空串 = 恢复默认值。
  *          会过 checkSourceUrl（只允许 https、禁私网），挡 SSRF——见 lib/priceSync.ts。
+ *        - service_fee_tiers：充值服务费阶梯，整份覆盖，[] / null = 恢复默认。
+ *        - afdian_user_id / afdian_token / afdian_enabled：爱发电充值配置。
+ *          不传 = 不动，传空串 = 清除（token 会加密落库）；enabled 只收布尔值。
+ *          这三个字段跟环境变量无关，全站只认 relay_settings 里的值。
  *
  * 返回里永远只有打码预览，读不回明文。
  *
@@ -65,6 +72,9 @@ export async function POST(req: NextRequest) {
     headers?: unknown;
     pricing_source_url?: unknown;
     service_fee_tiers?: unknown;
+    afdian_user_id?: unknown;
+    afdian_token?: unknown;
+    afdian_enabled?: unknown;
   };
   try {
     body = await req.json();
@@ -123,6 +133,39 @@ export async function POST(req: NextRequest) {
       tasks.push(setServiceFeeTiersRaw(serializeTiers(parsed.tiers)));
     }
     changedFields.push("service_fee_tiers");
+  }
+
+  // 爱发电充值配置：凭据全部存 relay_settings，**不读环境变量**（见 lib/settings.ts 的
+  // getAfdianSettings）。规则跟上游密钥一致：**不传 = 不动，传空串 = 清除**。
+  // 页面上 Token 输入框留空表示「不修改」，所以前端不会传空串来清；要清得点「清除 Token」。
+  // token 会自动加密落库（SETTING_KEYS.afdianToken 在 SECRET_KEYS 里），这里不用管加密。
+  if (
+    body.afdian_user_id !== undefined ||
+    body.afdian_token !== undefined ||
+    body.afdian_enabled !== undefined
+  ) {
+    const patch: { userId?: string | null; token?: string | null; enabled?: boolean } = {};
+    if (body.afdian_user_id !== undefined) {
+      if (body.afdian_user_id !== null && typeof body.afdian_user_id !== "string") {
+        return badRequest("afdian_user_id 必须是字符串");
+      }
+      // null / 空串都算「清除这一项」
+      patch.userId = body.afdian_user_id === null ? "" : body.afdian_user_id.trim();
+      changedFields.push("afdian_user_id");
+    }
+    if (body.afdian_token !== undefined) {
+      if (body.afdian_token !== null && typeof body.afdian_token !== "string") {
+        return badRequest("afdian_token 必须是字符串");
+      }
+      patch.token = body.afdian_token === null ? "" : body.afdian_token.trim();
+      changedFields.push("afdian_token");
+    }
+    if (body.afdian_enabled !== undefined) {
+      if (typeof body.afdian_enabled !== "boolean") return badRequest("afdian_enabled 必须是布尔值");
+      patch.enabled = body.afdian_enabled;
+      changedFields.push("afdian_enabled");
+    }
+    tasks.push(setAfdianSettings(patch));
   }
 
   if (!tasks.length) return badRequest("没有要改的设置");

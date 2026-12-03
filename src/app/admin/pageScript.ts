@@ -52,6 +52,9 @@ function renderStatus() {
     feeTiersDefault = Boolean(fee.is_default);
     renderFeeTiers();
   }
+
+  // 爱发电充值（收费管理 Tab）。user_id 完整回显、token 只给打码状态
+  renderAfdian();
 }
 
 /* ================= 模型单价明细 ================= */
@@ -958,6 +961,7 @@ async function loadSettings() {
     if (!res.ok) {
       const e = await res.json().catch(() => ({}));
       $('status').textContent = '加载失败：' + (e.error || res.status);
+      afLoadFailed('设置加载失败：' + (e.error || res.status));
       return;
     }
     last = await res.json();
@@ -967,6 +971,19 @@ async function loadSettings() {
     $('status').textContent = '';
   } catch {
     $('status').textContent = '网络错误，稍后刷新页面重试';
+    afLoadFailed('网络错误，稍后刷新页面重试');
+  }
+}
+
+/**
+ * 设置加载失败时的爱发电块：状态行改成「未加载」，并禁用保存。
+ * 不这样做的话这里会一直显示「加载中…」，而保存按钮又点不动，管理员看不出原因。
+ */
+function afLoadFailed(msg) {
+  afSetLoaded(false);
+  const el = $('af-state');
+  if (el) {
+    el.innerHTML = '<span class="badge off-badge">未加载</span><span class="dim">' + esc(msg) + '</span>';
   }
 }
 
@@ -1087,6 +1104,204 @@ async function clearField(field, label) {
     tip('网络错误，稍后再试', 'err');
   } finally {
     setBusy(false);
+  }
+}
+
+
+/* ================= 爱发电充值（收费管理） ================= */
+/*
+ * V1 充值通道的配置块：user_id / API Token / 启用开关。
+ *
+ * 约定（跟后端 POST /api/admin/settings 一致）：
+ *   - 字段不传 = 不动，传空串 = 清除；
+ *   - Token 输入框留空 = 不修改（打码回显，没法「编辑」，只能覆盖）；
+ *   - user_id 是明码完整回显的：改成别的值直接提交；**清空**要先二次确认
+ *     （清空 user_id 等于关掉充值入口，不能一删了之）。
+ * 凭据存 relay_settings、token 加密，不读环境变量——改这里立即生效，不用重新部署。
+ */
+
+/**
+ * 配置是否已从服务端**成功加载**。
+ *
+ * 为什么必须有这个状态：renderAfdian 没跑过（GET /api/admin/settings 失败、或还没返回）
+ * 时输入框是空的、勾选框是未勾的。这时点保存会把库里的 user_id 清空、enabled 写成关闭，
+ * 接口照样回 200——用户侧下单直接 403，而审计只记字段名，事后查不出是谁清空的。
+ * 所以：没加载成功就禁止保存。
+ *
+ * 不用原生 disabled：禁用的按钮点不动，「配置未加载」的提示就永远没机会出现。
+ * 改用 aria-disabled + 置灰，点击仍会进 saveAfdian，进去先给明确提示。
+ */
+let afLoaded = false;
+/** 最近一次加载到的配置：判断「清空 user_id」是不是在清已有值，以及 enabled 有没有可信值 */
+let afSnapshot = { userId: '', enabled: null };
+
+function afSetLoaded(ok) {
+  afLoaded = Boolean(ok);
+  const btn = $('af-save');
+  if (!btn) return;
+  if (afLoaded) {
+    btn.removeAttribute('aria-disabled');
+    btn.title = '';
+    btn.style.opacity = '';
+    btn.style.cursor = '';
+  } else {
+    btn.setAttribute('aria-disabled', 'true');
+    btn.title = '配置未加载，请刷新页面';
+    btn.style.opacity = '.5';
+    btn.style.cursor = 'default';
+  }
+}
+
+/** 回显：状态行 + user_id / 开关；Token 输入框每次都清空（留空即不修改） */
+function renderAfdian() {
+  const el = $('af-state');
+  if (!el) return;
+  const s = (last && last.settings) || {};
+  const af = s.afdian || {};
+  const tok = af.token || {};
+  el.innerHTML =
+    (af.configured
+      ? '<span class="badge ok-badge">已配置</span>'
+      : '<span class="badge off-badge">未配置</span>') +
+    '<span class="dim">user_id：' +
+    (af.user_id ? '<code class="masked">' + esc(af.user_id) + '</code>' : '未填') +
+    '　Token：' +
+    (tok.configured ? '已配置（' + esc(tok.preview || '••••') + '）' : '未配置') +
+    '　充值入口：' + (af.enabled === false ? '已关闭' : '已开启') +
+    '</span>';
+
+  const uid = $('af-uid');
+  if (uid) uid.value = af.user_id || '';
+  const chk = $('af-enabled');
+  if (chk) chk.checked = af.enabled !== false;
+  const tokInput = $('af-token');
+  if (tokInput) tokInput.value = '';
+
+  // 记快照并放开保存：之后「清空已有 user_id」要确认、enabled 也只有在有可信值时才提交
+  afSnapshot = {
+    userId: af.user_id || '',
+    enabled: typeof af.enabled === 'boolean' ? af.enabled : null,
+  };
+  afSetLoaded(true);
+}
+
+/** 保存：只提交「跟库里不一样」的字段；token 只有填了才提交（留空 = 不修改） */
+async function saveAfdian() {
+  if ($('af-err')) $('af-err').textContent = '';
+  // 没加载成功就不允许保存：空表单直接提交会清空 user_id 并关掉充值入口（见 afSetLoaded 注释）
+  if (!afLoaded) {
+    tip('配置未加载，请刷新页面后重试（避免把已有配置覆盖成空）', 'err');
+    return;
+  }
+  const uidEl = $('af-uid');
+  const tokEl = $('af-token');
+  const chk = $('af-enabled');
+  if (!uidEl || !tokEl || !chk) return;
+
+  const payload = {};
+  const uid = uidEl.value.trim();
+  // user_id：跟库里不一样才提交。清空是在清已有值 -> 二次确认，取消就这一项不发
+  if (uid !== afSnapshot.userId) {
+    if (uid === '' && afSnapshot.userId) {
+      if (!confirm('清空 user_id 会关闭充值入口（用户将无法下单），确定要清空吗？')) {
+        tip('已取消清空 user_id，这一项没有提交。', 'info');
+      } else {
+        payload.afdian_user_id = '';
+      }
+    } else {
+      payload.afdian_user_id = uid;
+    }
+  }
+  // enabled 只在加载到可信值时才提交：没加载成功时不能凭「未勾选」就把开关写成关闭
+  if (afSnapshot.enabled !== null) payload.afdian_enabled = Boolean(chk.checked);
+  const tok = tokEl.value.trim();
+  if (tok) payload.afdian_token = tok;
+  // Token 格式粗检：只挡明显的粘贴不全，不做严格校验
+  if (tok && tok.length < 8) {
+    if ($('af-err')) $('af-err').textContent = 'Token 看起来太短了，检查一下是否粘贴完整。';
+    return;
+  }
+  if (!Object.keys(payload).length) {
+    tip('没有要保存的改动。', 'info');
+    return;
+  }
+
+  tip('保存中…', 'info');
+  const btn = $('af-save');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderAfdian();
+    tip('爱发电配置已保存。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 清除 Token：单独走一次 POST 空串（输入框留空只是「不修改」，清空得显式点） */
+async function clearAfdianToken() {
+  if (!confirm('清除爱发电 API Token？\n\n清除后无法再查单，充值入口也会按「未配置」处理，需要重新填写。')) return;
+  tip('清除中…', 'info');
+  const btn = $('af-clear-token');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ afdian_token: '' }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip('清除失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderAfdian();
+    tip('爱发电 Token 已清除。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 测试连接：后端真去请求一次爱发电开放 API，失败只提示、不抛 */
+async function testAfdian() {
+  if ($('af-err')) $('af-err').textContent = '';
+  tip('正在测试爱发电连接…', 'info');
+  const btn = $('af-test');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/admin/afdian/test', { method: 'POST' });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    const d = await res.json().catch(() => ({}));
+    if (d.ok) {
+      tip('爱发电连接正常。', 'ok');
+    } else {
+      // 错误码 / 错误文案原样给管理员看：好判断是凭据问题还是网络问题
+      tip('爱发电连接失败：' + (d.em || (d.ec ? 'ec=' + d.ec : '未知错误')), 'err');
+    }
+  } catch {
+    tip('请求失败：网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -2023,6 +2238,22 @@ function init() {
   $('fee-add-tier').addEventListener('click', addFeeTier);
   $('fee-save-tiers').addEventListener('click', saveFeeTiers);
   $('fee-reset-tiers').addEventListener('click', resetFeeTiers);
+  });
+
+  /* ---- 爱发电充值（收费管理） ---- */
+  safeInit('收费管理-爱发电充值', () => {
+  // 加载成功之前禁止保存（见 afSetLoaded 的注释：空表单保存会清空库里配置）
+  afSetLoaded(false);
+  $('af-save').addEventListener('click', saveAfdian);
+  $('af-test').addEventListener('click', testAfdian);
+  $('af-clear-token').addEventListener('click', clearAfdianToken);
+  // 两个输入框回车 = 保存（Token 那格本来就要粘贴后提交，省得再去点按钮）
+  $('af-uid').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveAfdian(); }
+  });
+  $('af-token').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveAfdian(); }
+  });
   });
 
   /* ---- 上游账单 ---- */

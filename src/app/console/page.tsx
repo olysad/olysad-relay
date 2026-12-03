@@ -647,6 +647,8 @@ function ConsoleView() {
           </div>
           <div className="acts">
             <button id="refresh" className="ghost">刷新</button>
+            {/* 充值入口放在控制台：用户要加额度时先来这里找密钥，顺路就能看到订单入口 */}
+            <a className="ghost" href="/orders">充值订单 →</a>
             {/* 退出所有设备：踢掉当前账号的全部会话（含本机），成功后回登录页 */}
             <button id="logout-all" className="ghost" title="让所有已登录的设备退出，需要重新登录">退出所有设备</button>
           </div>

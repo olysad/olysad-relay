@@ -214,6 +214,12 @@ export function SiteMenu({ user }: { user: SessionUser | null }) {
             <span className="txt">控制台</span>
             <span className="meta">密钥</span>
           </a>
+          {/* 充值订单放在控制台之后：都是账号自己的东西，登录后才会用到 */}
+          <a href="/orders" aria-current={isActive("/orders") ? "page" : undefined}>
+            <ReceiptIcon />
+            <span className="txt">我的订单</span>
+            <span className="meta">充值</span>
+          </a>
         </nav>
 
         {user && (
@@ -333,6 +339,16 @@ function KeyIcon() {
     <svg {...box}>
       <circle cx="8" cy="15" r="4" />
       <path d="M10.8 12.2L20 3M16 7l2.5 2.5M13.5 9.5L16 12" />
+    </svg>
+  );
+}
+
+/** 「我的订单」用一张小票（充值流水），和密钥、图表区分开 */
+function ReceiptIcon() {
+  return (
+    <svg {...box}>
+      <path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3z" />
+      <path d="M9 8h6M9 12h6M9 16h3" />
     </svg>
   );
 }
