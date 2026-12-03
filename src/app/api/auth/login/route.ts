@@ -3,7 +3,8 @@ import { badRequest, jsonError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit } from "@/lib/audit";
 import { SESSION_COOKIE, sessionCookieOptions, serializeCookie, signSession } from "@/lib/auth";
 import { statsEnabled } from "@/lib/config";
-import { hitRateLimit } from "@/lib/ratelimit";
+import { hitLoginRateLimit } from "@/lib/ratelimit";
+import { clientIp } from "@/lib/clientIp";
 import { login, normalizeUsername } from "@/lib/users";
 
 export const dynamic = "force-dynamic";
@@ -41,16 +42,22 @@ export async function POST(req: NextRequest) {
   const username = normalizeUsername(body.username);
   const password = typeof body.password === "string" ? body.password : "";
 
-  // 用户名先归一化再当限流键：大小写 / 首尾空格的变体算同一个桶，
-  // 否则「Bob」「bob」「 bob」就能各刷一份额度。空用户名的请求一律不进计算（下面直接失败）。
-  if (username) {
-    const rl = hitRateLimit(`login:${username.toLowerCase()}`, LOGIN_LIMIT, LOGIN_WINDOW_MS);
-    if (!rl.allowed) {
-      return Response.json(
-        { error: "用户名或密码不对" },
-        { status: 401, headers: { "Retry-After": String(rl.resetInSeconds) } },
-      );
-    }
+  // 限流：**双桶**——按用户名 + 按 IP 各一份额度，任一超限就拒（见 ratelimit.hitLoginRateLimit）。
+  //
+  // 原先是只按用户名。2026-12-03 一个 IP 用 admin/root/olysad/test/demo... 这些通用名
+  // 轮着刷了 250+ 次，**每个名字都没到 20 次，限流一次没触发**——「盯住一个人猛打」
+  // 挡住了，「一个人换着名字扫」没挡住，IP 桶就是补这个缺口。
+  //
+  // 用户名先归一化再当键：大小写 / 首尾空格的变体算同一个桶，否则「Bob」「bob」
+  // 就能各刷一份额度。空用户名不算用户名桶（但要算 IP 桶）。
+  const rl = hitLoginRateLimit(username, clientIp(req), LOGIN_LIMIT, LOGIN_WINDOW_MS);
+  if (!rl.allowed) {
+    // 文案与密码错**完全一致**，不告诉对方「是被限流了还是密码错了」——
+    // 否则等于确认「这个用户名存在且我在爆破它」。Retry-After 保留，脚本能看出节奏。
+    return Response.json(
+      { error: "用户名或密码不对" },
+      { status: 401, headers: { "Retry-After": String(rl.resetInSeconds) } },
+    );
   }
 
   try {

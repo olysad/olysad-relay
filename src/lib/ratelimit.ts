@@ -27,10 +27,14 @@
  *
  * ## 键的选择规则（2026-12-01 定，安全相关，别改歪）
  *
- * **一律按攻击者改不了的东西做键：密钥 id、用户名、固定的桶名。**
- * 不要按客户端 IP 做键：`x-forwarded-for` / `x-real-ip` 都是请求头，
- * 调用方可以随便填，拿它当键等于告诉对方「换个假 IP 就能绕过去」，
- * 限流就变成了一道装饰。取 IP 只用于记日志（见 clientIp.ts）。
+ * **默认按攻击者改不了的东西做键：密钥 id、用户名、固定的桶名。**
+ * 不要随手拿客户端 IP 做键：`x-forwarded-for` / `x-real-ip` 都是请求头，
+ * 自建服务器上调用方可以随便填，拿它当键等于告诉对方「换个假 IP 就能绕过去」。
+ *
+ * **例外：登录的 IP 桶**（`hitLoginRateLimit`，2026-12-03 加）。
+ * 本项目的实际部署是 Vercel，实测它会**覆盖** `x-forwarded-for`，客户端自带的值不生效，
+ * 所以那里的 IP 是可信的。背景和前提条件见 `hitLoginRateLimit` 的注释——
+ * **换部署方式时那条前提要重新确认**。除它之外，别处仍然不要按 IP 做键。
  *
  * 上限和窗口也**不做成环境变量可调**：防护闸门不该有旋钮，
  * 否则一次误配置就能把线上限流悄悄关掉。唯一的环境变量是
@@ -102,6 +106,67 @@ function hitRateLimitMemory(id: string, limit = 60, windowMs = WINDOW_MS): RateL
  */
 export function hitRateLimit(id: string, limit = 60, windowMs = WINDOW_MS): RateLimitResult {
   return hitRateLimitMemory(id, limit, windowMs);
+}
+
+/** 两个桶的结果：任一超限就算整体拒绝，但**两个桶都要计数**（见下面的说明） */
+export interface DualRateLimitResult {
+  allowed: boolean;
+  /** 哪个桶先超了；都放行时为 null */
+  blockedBy: "username" | "ip" | null;
+  resetInSeconds: number;
+}
+
+/**
+ * **双桶限流**：同一个身份 + 同一个 IP 各算一份额度，任一超限就拒绝。
+ *
+ * 为什么需要它（2026-12-03 真实被刷）：
+ *   登录原来只按**用户名**限流（20 次 / 5 分钟）。8 分钟内一个 IP（42.48.78.159）
+ *   用 admin / root / olysad / test / demo / relay / administrator 这些通用名轮着刷了
+ *   250+ 次——**每个用户名都没到 20 次，所以限流一次都没触发**。按用户名限流挡的是
+ *   「盯住一个人猛打」，挡不住「一个人换着名字扫」。加一个 IP 桶正好补上这个缺口。
+ *
+ * ## 为什么这里可以按 IP 做键（推翻了本文件上面那段的老结论）
+ *
+ * 上面「键的选择规则」写着「不要按 IP 做键」，理由是 x-forwarded-for 可以伪造。
+ * 那个理由在**自建服务器 / 前面挂自己 Nginx** 的部署下成立，但本项目的实际部署是
+ * **Vercel**，实测结论相反（2026-12-03 验证）：
+ *   - 发 `X-Forwarded-For: 1.2.3.4` → 审计记的是真实 IP；
+ *   - 发 `X-Forwarded-For: 9.9.9.9, 8.8.8.8`（多段）→ 仍然是真实 IP。
+ *   即 Vercel 会**覆盖**这个头，客户端自带的段不生效。所以在这里 IP 是「攻击者改不了的」，
+ *   符合本文件「按攻击者改不了的东西做键」的原则。
+ *
+ * ⚠️ **这个前提是部署环境给的，不是代码保证的。** 一旦迁出 Vercel（或前面加了自己的
+ * 反代又没正确处理 XFF），IP 就可能变成伪造的，这个桶会被「换假 IP」绕过——那时
+ * 要么改成信任链上自己在最外层写的那一段，要么去掉 IP 桶。改部署方式时回来看这段。
+ *
+ * ## 为什么两个桶都先计数再判
+ *
+ * 如果命中用户名桶就直接 return、不给 IP 桶计数，那么攻击者只要**每个用户名打 20 次**
+ * 就能让 IP 桶永远是 0——又回到「换名字绕过」。所以这里先让两个桶各自 count++，
+ * 再一起判断，代价是被拒的那次也多计了数（窗口滑走就好，不影响判断方向）。
+ *
+ * 键名格式：用户名桶沿用 `login:<小写用户名>`，IP 桶用 `login-ip:<ip>`，
+ * 两者前缀不同、互不干扰；调用方保证 username 已归一化（大小写 / 首尾空格）。
+ */
+export function hitLoginRateLimit(
+  username: string,
+  ip: string | null,
+  limit: number,
+  windowMs = WINDOW_MS,
+): DualRateLimitResult {
+  // 两个桶都计一遍（不因为先超就跳过后面那个，见上面的「为什么两个桶都先计数再判」）
+  const byName = username ? hitRateLimitMemory(`login:${username.toLowerCase()}`, limit, windowMs) : null;
+  // IP 拿不到就只按用户名限流（和改之前一致），不因此拒绝——不能因为取不到 IP 就把所有人锁死
+  const byIp = ip ? hitRateLimitMemory(`login-ip:${ip}`, limit, windowMs) : null;
+
+  if (byName && !byName.allowed) {
+    return { allowed: false, blockedBy: "username", resetInSeconds: byName.resetInSeconds };
+  }
+  if (byIp && !byIp.allowed) {
+    return { allowed: false, blockedBy: "ip", resetInSeconds: byIp.resetInSeconds };
+  }
+  const resetInSeconds = Math.max(byName?.resetInSeconds ?? 0, byIp?.resetInSeconds ?? 0);
+  return { allowed: true, blockedBy: null, resetInSeconds };
 }
 
 /** RPC 返回的一行（见 supabase/migrations/20261209_rate_limits.sql） */
