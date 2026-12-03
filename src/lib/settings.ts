@@ -106,14 +106,66 @@ export function decryptValue(stored: string): string | null {
   }
 }
 
+/* ---------------- 内存缓存 ---------------- */
+
+/**
+ * 设置项的内存缓存。
+ *
+ * 为什么要有：转发链路每个请求都要读两项设置——上游密钥（getUpstreamKey）和
+ * 自定义请求头（lib/headers 的 getCustomHeaders）。不加缓存时这两项 = 两次串行
+ * 查 relay_settings + 两次 AES-GCM 解密，全都压在「把请求转给上游之前」的路上，
+ * 白白抬高了首字节延迟；而这两项一小时也未必改一次，是典型的读多写极少的配置。
+ *
+ * 为什么是 60 秒：多实例部署（Vercel 每个实例各有一份内存）时，实例之间没法
+ * 互相通知失效，只能靠 TTL 兜底。60 秒 = 「后台改完到所有实例都看到新值」的
+ * 最坏延迟：够短，改错了很快能纠正；又够长，绝大多数请求直接吃内存。
+ * 对比 lib/pricing.ts 的 5 分钟：那边一次要翻全表、错了代价更大，所以给得长；
+ * 这边是单个小值，可以承受更短的 TTL。
+ *
+ * 代价（明说）：**绕过本进程 setSetting 的改动**（直接 SQL 改表、在别的实例后台改）
+ * 本实例最多 60 秒内仍读旧值。所以后台保存一律走 setSetting，它会主动失效缓存。
+ * 想立刻强刷：调 invalidateSetting / invalidateAllSettings，或者等 TTL。
+ */
+const SETTINGS_CACHE_MS = 60_000;
+
+/** 一条缓存：什么时候存的 + 值。原始 value 和「解密后的明文」共用这个结构 */
+type CacheEntry = { at: number; value: string | null };
+
+/** 解密结果的缓存条目：额外记住「是由哪份密文解出来的」，防两层 TTL 错位 */
+type SecretCacheEntry = CacheEntry & { raw: string };
+
+/** key → 原始 value（不区分是否加密），null 表示库里确实没有这一项 */
+const rawCache = new Map<string, CacheEntry | SecretCacheEntry>();
+
+/** "secret:" + key → 解密后的明文，免得每请求都做一次 GCM 解密 */
+const SECRET_PREFIX = "secret:";
+
+/** 读缓存：过期当没有。过期条目留着不删（会被覆盖），省一次 delete */
+function cacheGet(key: string): CacheEntry | null {
+  const hit = rawCache.get(key) as CacheEntry | undefined;
+  if (!hit) return null;
+  if (Date.now() - hit.at < SETTINGS_CACHE_MS) return hit;
+  return null;
+}
+
+/** 丢掉某一项的缓存（含它的解密结果）。写入成功后必须调，否则 TTL 内读到的还是旧值 */
+export function invalidateSetting(key: string): void {
+  rawCache.delete(key);
+  rawCache.delete(SECRET_PREFIX + key);
+}
+
+/** 丢掉全部缓存。用于一次改一批、或怀疑进程内状态跟库不一致时强制重读 */
+export function invalidateAllSettings(): void {
+  rawCache.clear();
+}
+
 /* ---------------- 读写 ---------------- */
 
 /**
- * 读原始 value（不区分是否加密）。读不到 / 读库失败都返回 null，不抛：
- * 上游密钥读不到只是「账单查不了」，不该把整个转发或控制台拖垮。
+ * 回库读一次原始 value。ok=false 表示「读失败」，跟「库里没有（value=null）」区分开：
+ * 只有后者能写进缓存。
  */
-export async function getSetting(key: string): Promise<string | null> {
-  if (!statsEnabled()) return null;
+async function fetchSetting(key: string): Promise<{ ok: boolean; value: string | null }> {
   try {
     const { data, error } = await adminClient()
       .from("relay_settings")
@@ -122,13 +174,38 @@ export async function getSetting(key: string): Promise<string | null> {
       .maybeSingle();
     if (error) {
       console.error(`[settings] 读 ${key} 失败:`, error.message);
-      return null;
+      return { ok: false, value: null };
     }
-    return (data?.value as string | null) ?? null;
+    return { ok: true, value: (data?.value as string | null) ?? null };
   } catch (e) {
     console.error(`[settings] 读 ${key} 出错:`, (e as Error).message);
-    return null;
+    return { ok: false, value: null };
   }
+}
+
+/**
+ * 读原始 value（不区分是否加密）。读不到 / 读库失败都返回 null，不抛：
+ * 上游密钥读不到只是「账单查不了」，不该把整个转发或控制台拖垮。
+ *
+ * 带 60 秒内存缓存（见上面 SETTINGS_CACHE_MS）。
+ */
+export async function getSetting(key: string): Promise<string | null> {
+  // 没配 Supabase：本来就不查库，直接返回 null，**绝不缓存**——
+  // 否则环境变量补上之后，cached null 会让它 60 秒内看着像「没配」。
+  if (!statsEnabled()) return null;
+
+  const hit = cacheGet(key);
+  if (hit) return hit.value;
+
+  const r = await fetchSetting(key);
+  /*
+   * 失败**不写缓存**：读库失败是暂时状态（网络抖动、库在维护、表还没建），
+   * 把它当成「确实没配」缓存 60 秒，会让上游密钥整整一分钟读成 null，
+   * 转发链路就会误判成「账单没配」、控制台状态也会闪。宁可下次请求再打一次库。
+   */
+  if (!r.ok) return null; // 已有旧缓存也不动：让它按自己的 TTL 自然过期
+  rawCache.set(key, { at: Date.now(), value: r.value });
+  return r.value;
 }
 
 /** 写一项。空串表示删除这一项（回落到默认 / 未配置） */
@@ -138,6 +215,7 @@ export async function setSetting(key: string, value: string | null): Promise<voi
   if (!v) {
     const { error } = await adminClient().from("relay_settings").delete().eq("key", key);
     if (error) throw new Error(error.message);
+    invalidateSetting(key);
     return;
   }
   const stored = SECRET_KEYS.has(key) ? encryptValue(v) : v;
@@ -145,6 +223,11 @@ export async function setSetting(key: string, value: string | null): Promise<voi
     .from("relay_settings")
     .upsert({ key, value: stored, updated_at: new Date().toISOString() }, { onConflict: "key" });
   if (error) throw new Error(error.message);
+  /*
+   * 失效放在写**成功之后**：写失败上面已经抛了，缓存保持原样，跟库里的事实一致。
+   * 不能只靠 TTL 兜底——管理员保存完再刷新后台，看到还是旧值会以为没存上。
+   */
+  invalidateSetting(key);
 }
 
 /** 读一项明文设置：加密存的自动解出来；解不开当没有 */
@@ -152,7 +235,21 @@ export async function getSecret(key: string): Promise<string | null> {
   const raw = await getSetting(key);
   if (!raw) return null;
   if (!SECRET_KEYS.has(key)) return raw;
-  return decryptValue(raw);
+  /*
+   * 解密结果单独缓存一层：GCM 解密虽然是纯 CPU，但同样是每请求一次的同步开销，
+   * 转发链路上没必要重复做。
+   *
+   * 只认「密文没变」的缓存：把缓存里那份明文绑在**本次读到的 raw** 上。
+   * 两层各有自己的 TTL，光靠 invalidateSetting 保证不了先后顺序，
+   * 绑上 raw 之后，无论哪层先过期，密文一变就必然重解，不会出现
+   * 「库里换了密钥、转发还拿着旧明文」这种最难查的错。
+   */
+  const cacheKey = SECRET_PREFIX + key;
+  const hit = cacheGet(cacheKey) as SecretCacheEntry | null;
+  if (hit && hit.raw === raw) return hit.value;
+  const plain = decryptValue(raw);
+  rawCache.set(cacheKey, { at: Date.now(), value: plain, raw });
+  return plain;
 }
 
 /* ---------------- 上游密钥 ---------------- */

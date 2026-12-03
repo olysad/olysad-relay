@@ -297,39 +297,100 @@ export async function findKeyByToken(token: string): Promise<KeyRowOwned | null>
   return { ...toApiKey(row), user_id: Number(row.user_id) };
 }
 
+/**
+ * 转发鉴权用的一次性查询：密钥本身 + 它主人的账号状态。
+ *
+ * 用 PostgREST 的**嵌套 select**（`relay_users(status)`）把两次点查压成一次往返。
+ * 它成立的前提是 relay_keys.user_id 上那条外键：
+ *   `user_id bigint not null references public.relay_users (id) on delete cascade`
+ *   （schema.sql:128 / migrations/20261202_accounts_keys.sql:44）。
+ * PostgREST 靠外键推断出两张表的关系才肯给内嵌对象；**外键被删掉的话**这条
+ * select 会直接报 400，进而在下面被当成异常抛出（→ route.ts 回 401），
+ * 属于「坏得响亮」，不会静默放行。
+ *
+ * 单独成常量而不是内联，是为了让「鉴权查哪些列」只有这一处定义。
+ * 注意**不能**复用上面的 COLS：那是控制台列表用的，跟鉴权需要的列不一样，
+ * 两个场景各自的列互相污染过就是这种 bug 的来源。
+ */
+const AUTH_COLS = `${COLS},relay_users(status)`;
+
+/**
+ * 嵌套查询里内嵌的 relay_users。PostgREST 对「多对一」外键给的是**单个对象**，
+ * 但不同版本 / 反向关系时可能退化成数组，所以两种都接住，统一成「一行或没有」。
+ */
+type EmbeddedUser = { status?: string | null } | null | undefined | Array<{ status?: string | null }>;
+
+interface AuthKeyRow extends KeyRow {
+  relay_users?: EmbeddedUser;
+}
+
+/**
+ * 从内嵌结果里取出账号行。取不到（null / 空数组 / 形状不对）一律返回 null → 调用方拒绝。
+ *
+ * **要求 status 必须是字符串**，不满足就当「没拿到账号」拒绝。为什么卡这么死：
+ * 下游 `isBanned` 走的是 `userStatus.toStatus()`，而 `toStatus(undefined)` 刻意返回
+ * `"active"`（那是防「迁移没跑 → 全站瘫痪」的设计，见 userStatus.ts 文件头，不能改）。
+ * 两条一叠加，如果这里把 `{}` 这种「有对象、没 status」当成有效账号放过去，
+ * 就等于**把封禁账号放行**——正好绕过鉴权，是钱的底线。
+ *
+ * 正常数据走不到这条路（relay_users.status 是 not null default 'active' + check 约束），
+ * 这里纯粹是纵深防御：PostgREST 返回畸形对象 / 列被改名 / 权限过滤掉该列时，
+ * 结果统一是「拒绝」，而不是「放行」。代价为零——正常请求一次都不会命中。
+ */
+function pickEmbeddedUser(embedded: EmbeddedUser): { status: string } | null {
+  if (!embedded) return null;
+  const one = Array.isArray(embedded) ? (embedded.length ? embedded[0] : null) : embedded;
+  if (!one || typeof one !== "object") return null;
+  const status = (one as { status?: unknown }).status;
+  return typeof status === "string" ? { status } : null;
+}
+
 /** 转发路由用：验证一个 token。 */
 export async function authenticateRelayToken(
   token: string,
 ): Promise<{ userId: number; keyId: number } | null> {
-  const key = await findKeyByToken(token);
-  if (!key || key.status !== "active") return null;
+  const clean = token.trim();
+  if (!clean) return null;
 
-  // **再查一道账号状态**：封禁的账号，名下所有 key 一律拒绝。
+  // **一次往返**同时拿到密钥行和它主人的 status（原来是 findKeyByToken + 再查
+  // relay_users 两次串行点查；线上慢的原因之一就是这两枪之间的等待）。
   //
-  // 为什么不用上面的 findKeyByToken 一起 join 出来：那个函数还被控制台
-  // （用户自己看自己的 key）用到，那边不需要也不该关心账号状态；
-  // 而这里只认「能不能转发」，多带一个用户状态的 join 会让两个场景耦合。
+  // 为什么不让 findKeyByToken 本身带上这个 join：那个函数还被控制台
+  // （用户自己看自己的 key）和 /api/balance 用到，那边不需要也不该关心账号状态，
+  // 也不需要为此多付一次关联查询。这里是**另一条查询**，不是改别人的查询。
   //
-  // 性能代价：每次转发多一次按主键的点查（relay_users 主键索引，很快）。
-  // 但它发生在**已经验完密钥之后**，所以拿假密钥狂刷不会多打这一枪 ——
-  // 见 route.ts 里「无效密钥限流」那段的设计。
-  //
-  // 判断统一走 isBanned()，不在这里直接比字符串：以后加限时封禁只改那一处。
-  // 查库失败**不 catch**，让异常抛出去——route.ts 里 extractToken 的 catch
-  // 按「鉴权不通过」处理并回 401。宁可比方这次调用失败，
-  // 也不能让一个可能已被封禁的账号继续花钱。
-  const { data: user, error } = await adminClient()
-    .from("relay_users")
-    .select("id,status")
-    .eq("id", key.user_id)
+  // 用 maybeSingle 而不是 single：查不到（假 token / 已删的 key）是正常结果，
+  // 不该变成异常；真正的数据库错误才抛。
+  const { data, error } = await adminClient()
+    .from("relay_keys")
+    .select(AUTH_COLS)
+    .eq("key_hash", hashToken(clean))
     .maybeSingle();
+  // 查库失败**不 catch**，让异常抛出去——route.ts 里 extractToken 的 catch
+  // 按「鉴权不通过」处理并回 401。宁可这次调用失败，
+  // 也不能让一个可能已被封禁的账号继续花钱。
   if (error) throw new Error(error.message);
-  // 账号已经不存在（比如刚被删但 key 还没级联完）：同样拒绝
-  if (!user) return null;
-  // isBanned(null) 也是 true，这里显式写出来是为了让「用户没了 = 拒绝」一眼可见
-  if (isBanned({ status: toStatus((user as { status?: string | null }).status) })) return null;
+  if (!data) return null;
 
-  return { userId: key.user_id, keyId: key.id };
+  const row = data as AuthKeyRow;
+  // 密钥本身被禁用（软删）：拒绝。这里比的是 relay_keys 自己的 status，
+  // 跟「账号封禁」是两件事，所以不能用 isBanned。
+  if (row.status !== "active") return null;
+
+  // **账号状态拿不到就必须拒绝**（钱的底线）。
+  //
+  // 外键是 on delete cascade，理论上「key 在、账号没了」不该出现；但一旦出现
+  // （迁移没跑全、外键被误删后重建成可空、PostgREST 版本差异导致内嵌字段缺失…），
+  // 放行就等于「一个查不清状态的账号继续花钱」。宁可误拒（用户看到 401 来问），
+  // 也不能漏放（被封的人继续白嫖）。isBanned(null) 本身就是 true，
+  // 这里显式判空只是让这条取舍一眼可见。
+  const owner = pickEmbeddedUser(row.relay_users);
+  if (!owner) return null;
+
+  // 判断统一走 isBanned()，不在这里直接比字符串：以后加限时封禁只改那一处。
+  if (isBanned({ status: toStatus(owner.status) })) return null;
+
+  return { userId: Number(row.user_id), keyId: Number(row.id) };
 }
 
 /**

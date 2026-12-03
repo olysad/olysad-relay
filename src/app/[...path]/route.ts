@@ -301,13 +301,42 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
   // 已通过鉴权：按密钥限流。全局令牌（keyId 为 null）没有密钥 id，用固定桶名，
   // 全站共用一个额度——它本来就该只给服务器间调用用，量很小。
   // 计数在数据库里（hitRateLimitShared），多实例共享同一份额度。
-  const rl = await hitRateLimitShared(
-    keyId != null ? `relay:key:${keyId}` : "relay:global",
-    KEY_RATE_PER_MINUTE,
-  );
+  //
+  // **并行块**：限流（RPC 写库）、限额点查、上游密钥、自定义请求头四路同时发车。
+  //
+  // 改之前这条链是串行的：hitRateLimitShared → Promise.all([limitOfUser,
+  // getUpstreamKey, getCustomHeaders]) → spentByUser，等于「1 次 RPC 写库 + 1 次点查
+  // + 1 次分页求和」依次排队，首字节白白多等好几轮往返。
+  //
+  // 改之后挡在转发之前的串行往返（只数「必须等」的轮次）：
+  //   - 站点设置（上游密钥 / 自定义请求头）缓存命中：3 轮
+  //       = 鉴权 1 + 并行块 1（限流 RPC 与限额点查同批回来）+ spentByUser 1；
+  //     改前是 4 轮（鉴权、限流、并行块、spentByUser 各一轮）。
+  //   - 站点设置缓存未命中：并行块那一轮要等 getUpstreamKey / getCustomHeaders
+  //     各自回库，所以仍是 3 轮，只是该轮里塞了 4 个请求（改前是 1 + 1 + 3 + 1）。
+  //   换句话说：轮数靠「合并」省下的是限流那一轮，与缓存是否命中无关；
+  //   缓存命中省的是并行块那一轮里的请求个数和等待时间。
+  //
+  // 限流和额度都放在这一个块里判，**但返回错误的先后顺序一个字没变**：先看 rl（429），
+  // 再看额度（402）。并行只是把「谁先算完」变成不定，返回值仍按下面的顺序逐个检查，
+  // 所以「同时超限流又超额度」时回的仍然是 429，和改之前一致。
+  //
+  // spentByUser 能提成 Promise，但不能塞进这个块（见 quota.ts 的 2 秒缓存）：
+  // 它只该在「有账号 + 有限额」且限流没拒绝时才查。它读库失败时是 reject（由下面
+  // 的 catch 兜成 402），所以**能力上**可以提前启动一个 Promise；但提前启动等于给
+  // 「本来会被 429 挡掉」的请求白跑一次全表分页求和（账号没额度时更明显），账面
+  // 数字不变、只是白花数据库的钱；而限额结果是同一个块里回来的，提前启动省不下
+  // 任何一轮往返。所以保持串行：这多出的 1 轮是判额度无法避免的代价。
+  const [rl, limit, configuredKey, customHeaders] = await Promise.all([
+    hitRateLimitShared(keyId != null ? `relay:key:${keyId}` : "relay:global", KEY_RATE_PER_MINUTE),
+    userId != null ? limitOfUser(userId) : Promise.resolve(null),
+    getUpstreamKey(),
+    getCustomHeaders(),
+  ]);
+  // 限流优先于额度：先 429，再到下面判 402
   if (!rl.allowed) return tooManyRequests(rl.resetInSeconds);
 
-  // 额度闸门：这个账号所有密钥累计花掉的钱 >= 管理员设的限额，就暂停服务。
+  // 额度闸门（判断逻辑与文案原样未动）：这个账号所有密钥累计花掉的钱 >= 管理员设的限额，就暂停服务。
   //
   // 时机是最关键的：「调用前查、调用后才记账」意味着卡在 4.9 / 5 时这一笔仍会放行
   // （账单可能冲到 5.1），从**下一笔**起才回 402。这正是需求里说的「下一次就暂停」。
@@ -321,11 +350,6 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
   // 见 quota.ts 文件头。
   //
   // 查库失败 → limitOfUser 返回 0 → 这里 402。**宁可这一次调用失败，也不能让它白花**。
-  const [limit, configuredKey, customHeaders] = await Promise.all([
-    userId != null ? limitOfUser(userId) : Promise.resolve(null),
-    getUpstreamKey(),
-    getCustomHeaders(),
-  ]);
   if (userId != null && limit !== null) {
     let spent: number;
     try {
