@@ -124,8 +124,10 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 .modalkv { border-top: 1px solid #eef0f2; border-bottom: 1px solid #eef0f2;
            padding: 10px 0; margin-bottom: 16px; font-variant-numeric: tabular-nums; }
 .modalkv .kv { font-size: 13px; padding: 3px 0; }
-.modalacts { display: flex; gap: 8px; }
+.modalacts { display: flex; flex-wrap: wrap; gap: 8px; }
 .modalacts .primary, .modalacts .ghost { flex: 1; min-width: 0; padding: 11px 8px; font-size: 13.5px; white-space: nowrap; }
+/* 「去这里付款」是主操作：独占一行、字大一点；「我已付款」「取消」并排在第二行 */
+.modalacts #paymodal-open { flex: 1 1 100%; padding: 12px; font-size: 14.5px; }
 .modaltip { color: #8b949e; font-size: 12px; line-height: 1.6; margin: 12px 0 0; }
 /* 加载态：转圈 + 一句等待文案，别让用户对着空白卡片等 */
 .modalloading { display: none; flex-direction: column; align-items: center; padding: 34px 0 24px; }
@@ -280,8 +282,8 @@ function findOrder(id) {
  * 打开付款页：**当前页不跳走**，用新窗口打开（等价 a[target=_blank]）。
  *
  * 这条必须在**用户点击的同步调用栈**里执行：异步回调里调 window.open 会被浏览器
- * 当弹窗拦掉（Safari / Chrome 都会）。所以流程是「先弹模态 → 用户看到订单信息 →
- * 再尝试打开付款页」，被拦了就由页面上的「打开付款页」按钮兜底（那一次是同步点击）。
+ * 当弹窗拦掉（Safari / Chrome 都会）。所以建单完成后**不自动开窗**，由用户在模态里
+ * 点「去这里付款」按钮触发（那一次是同步点击，一定放行）。
  * 断开 opener：付款页是外部站点，不给它通过 window.opener 回到本站上下文的机会。
  * 返回 false = 被拦截，调用方负责提示。
  */
@@ -309,7 +311,7 @@ function openPay(url) {
  * 取消订单仍然走订单卡片上那个按钮（它带「先查单」的确认）。
  */
 let payModalOrderId = null;
-/** 弹窗对应订单的付款页地址（「打开付款页」按钮 + 自动跳转用） */
+/** 弹窗对应订单的付款页地址（「去这里付款」按钮用） */
 let payModalPayUrl = null;
 
 /** 弹窗按钮整体可用性（创建中禁用，避免用户点到一个还没建好的单） */
@@ -334,14 +336,14 @@ function showPayModalLoading() {
   document.body.classList.add('modalopen');
 }
 
-/** 弹窗展示订单信息 + 三个按钮：打开付款页 / 我已付款 / 取消（取消只关弹窗） */
+/** 弹窗展示订单信息 + 三个按钮：去这里付款 / 我已付款 / 取消（取消只关弹窗） */
 function showPayModal(o, payUrl) {
   if (!o || o.id == null) return;
   payModalOrderId = o.id;
   payModalPayUrl = payUrl || o.pay_url || null;
   $('paymodal').classList.remove('loading');
   $('paymodal-title').textContent = '订单已创建';
-  $('paymodal-lead').textContent = '请在新窗口完成付款，然后回到本页点「我已付款」。';
+  $('paymodal-lead').textContent = '请点下方「去这里付款」打开爱发电付款页，付完回到本页点「我已付款」。';
   $('paymodal-kv').innerHTML =
     kvHtml('订单号', o.orderNo) +
     (o.usdAmount != null ? kvHtml('目标额度', usd2(o.usdAmount)) : '') +
@@ -349,7 +351,7 @@ function showPayModal(o, payUrl) {
     kvHtml('应付', cny(o.amountCny)) +
     (o.remark ? kvHtml('留言码', o.remark, true) : '');
   $('paymodal-tip').style.display = '';
-  $('paymodal-tip').textContent = '付款页在新窗口打开；没看到的话点「打开付款页」重新打开。'
+  $('paymodal-tip').textContent = '付款页在新窗口打开；没看到的话再点一次「去这里付款」。'
     + '「取消」只关闭这个提示，订单会保留为已取消，可在下方订单卡片继续操作。';
   $('paymodal-open').style.display = payModalPayUrl ? '' : 'none';
   setPayModalButtons(false);
@@ -404,7 +406,7 @@ function checkBtnHtml(o) {
 
 /**
  * 订单卡片按钮：
- *   - pending：打开付款页 / 我已支付 / 取消订单 / 删除订单（删除 = 先取消、再删除）；
+ *   - pending：去付款 / 我已支付 / 取消订单 / 删除订单（删除 = 先取消、再删除）；
  *   - cancelled / expired：重新下单 / 我已支付（补查）/ 删除订单；
  *   - ignored（0 元单）：删除订单；
  *   - credited：什么都不给（对账依据，不能删）。
@@ -414,7 +416,7 @@ function actsHtml(o) {
   if (o.status === 'pending') {
     const noPay = !o.pay_url;
     return '<button class="ghost" data-act="pay" data-id="' + esc(o.id) + '"' +
-        (noPay ? ' disabled title="当前未启用爱发电充值"' : '') + '>打开付款页</button>' +
+        (noPay ? ' disabled title="当前未启用爱发电充值"' : '') + '>去付款</button>' +
       checkBtnHtml(o) +
       '<button class="ghost danger" data-act="cancel" data-id="' + esc(o.id) + '">取消订单</button>' +
       del;
@@ -598,8 +600,8 @@ async function create() {
   //   ① 点击后**不在当前页做跳转、也不预开 about:blank**——之前预开占位窗口会把焦点
   //      切到一个空白页上，用户不手动切回来就永远看不到模态，也看不到爱发电页面；
   //   ② 当前页弹「正在创建订单」模态 → 建单成功 → 换成订单信息模态（等它渲染完成）；
-  //   ③ 模态出来之后才去开爱发电付款页。异步栈里的 window.open 可能被浏览器拦截，
-  //      模态里的「打开付款页」按钮就是兜底（用户点它 = 同步手势，一定放行）。
+  //   ③ 模态展示出来后，由用户点模态里的「去这里付款」按钮打开付款页
+  //      （用户点击 = 同步手势，浏览器一定放行；不在异步栈里自动开窗，避免被拦）。
   showPayModalLoading();
   const startedAt = Date.now();
 
@@ -635,18 +637,8 @@ async function create() {
     const wait = CREATE_MIN_SHOW_MS - (Date.now() - startedAt);
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
     if (data.order) showPayModal(data.order, data.pay_url);
-    // 等模态渲染完（下一帧）再尝试打开付款页：对应「模态展示成功之后才跳转」
-    await new Promise((resolve) => {
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => requestAnimationFrame(resolve));
-      } else {
-        setTimeout(resolve, 0);
-      }
-    });
-    if (!openPay(data.pay_url)) {
-      // 被浏览器拦了：告诉用户点模态里的「打开付款页」（那一次是同步点击，不会被拦）
-      $('paymodal-lead').textContent = '浏览器拦截了新窗口，请点下方「打开付款页」继续付款。';
-    }
+    // 不自动开窗：异步栈里的 window.open 会被浏览器拦，体验反而更差。
+    // 跳转交给模态里的「去这里付款」按钮（用户点击 = 同步手势，一定放行）。
     // 新订单按创建时间倒序排在最前：回第 1 页刷新
     await load(1);
   } catch (e) {
@@ -892,9 +884,10 @@ document.addEventListener('DOMContentLoaded', () => {
   $('paymodal-close').addEventListener('click', hidePayModal);
   $('paymodal-open').addEventListener('click', () => {
     if (payModalPayUrl == null) return;
-    // 这一次是「用户点击的同步调用栈」，浏览器一定放行（自动跳转被拦时就靠它）
-    openPay(payModalPayUrl);
-    $('paymodal-lead').textContent = '请在付款页完成支付，然后回到本页点「我已付款」。';
+    // 用户点击的同步调用栈：浏览器一定放行（这就是不自动开窗的原因）
+    if (openPay(payModalPayUrl)) {
+      $('paymodal-lead').textContent = '请在付款页完成支付，然后回到本页点「我已付款」。';
+    }
   });
   $('paymodal-cancel').addEventListener('click', () => {
     if (payModalOrderId == null) return;
@@ -993,8 +986,8 @@ export default async function OrdersPage() {
             <p className="modallead" id="paymodal-lead"></p>
             <div className="modalkv" id="paymodal-kv"></div>
             <div className="modalacts">
-              <button className="ghost" id="paymodal-open" disabled>打开付款页</button>
-              <button className="primary" id="paymodal-check" disabled>我已付款</button>
+              <button className="primary" id="paymodal-open" disabled>去这里付款</button>
+              <button className="ghost" id="paymodal-check" disabled>我已付款</button>
               <button className="ghost" id="paymodal-cancel" disabled>取消</button>
             </div>
             <p className="modaltip" id="paymodal-tip"></p>
