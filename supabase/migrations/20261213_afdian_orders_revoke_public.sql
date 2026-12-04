@@ -1,0 +1,45 @@
+-- ============================================================
+-- 20261213_afdian_orders_revoke_public.sql
+--
+-- 收回 anon / authenticated 对充值订单表的表级权限。
+--
+-- ## 为什么要动它（2026-12-04）
+--
+-- `20261210_afdian_orders.sql` 里 `enable row level security` 之后**没有写任何策略**，
+-- 靠的是「RLS 开启 + 无策略 = 默认拒绝」兜住。实测（2026-12-04，生产库）：
+-- `set role authenticated; select count(*) from relay_afdian_orders;` → 0 行，**确实没泄漏**。
+--
+-- 但 Supabase 新建表时会给 `anon` / `authenticated` 默认授上全表 7 项权限
+-- （SELECT / INSERT / UPDATE / DELETE / TRUNCATE / REFERENCES / TRIGGER），
+-- 20261210 只 revoke 了两个 RPC 函数的 execute，**没处理表权限**。
+-- 于是这张表的数据安全完全押在「RLS 一直开着」这一件事上：
+--
+--   实测反证：`alter table ... disable row level security` 之后，
+--   同一个 `authenticated` 角色立刻能读到全部订单（当时 3 条）。
+--
+-- 订单表里有用户订单号、支付流水、爱发电交易号、金额——这些都是敏感数据。
+-- 触发误关的场景不罕见：迁移写错、控制台手滑、以后有人为了排查临时关掉忘了开回来。
+--
+-- ## 做了什么
+--
+--   1. revoke anon / authenticated 对这张表的**全部**表级权限；
+--   2. 保留 RLS 开启（不动），保留策略为空（不动）；
+--   3. service_role 的权限**不动**——应用全部走 service_role（`src/lib/supabase.ts`
+--      里只有一个 client，用 SUPABASE_SERVICE_KEY；前端不直连 Supabase）。
+--
+-- 改完的效果是**双层防护**：以后即使 RLS 被误关，anon / authenticated 也会因为
+-- 没有表权限而被直接拒绝（`permission denied for table`），而不是读到数据。
+--
+-- ## 只处理了订单表，其余 9 张表没动
+--
+-- 生产库 10 张表目前都是「RLS 开启 + 无策略 = 默认拒绝」，同一类风险都存在
+-- （尤其 relay_users 的密码哈希、relay_keys 的密钥哈希、relay_settings 里加密的上游密钥）。
+-- 本次按范围约定只修订单表；其余表要收紧时照着本文件的样子各来一份即可。
+--
+-- ## 可重复执行
+--
+-- revoke 对不存在的权限是幂等的，重复跑不会报错。
+-- ============================================================
+
+revoke all on table public.relay_afdian_orders from anon;
+revoke all on table public.relay_afdian_orders from authenticated;

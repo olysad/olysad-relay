@@ -7,6 +7,7 @@ import {
   countAdmins,
   deleteUser,
   findUserById,
+  lastAdminGuard,
   setUserRole,
   setUserStatus,
   validPassword,
@@ -21,12 +22,14 @@ export const dynamic = "force-dynamic";
 /**
  * 单个账号的维护（仅 admin）。
  *
- *   PATCH  { password?, role?, limit_usd? } → { user }
+ *   PATCH  { password?, role?, limit_usd?, status? } → { user }
  *   DELETE → { ok: true }
  *
  * 两条硬约束：
- *  1) 不能把**最后一个管理员**降级或删掉——否则再也没有人能进后台改设置。
+ *  1) 不能把**最后一个可用管理员**降级或删掉——否则再也没有人能进后台改设置。
  *     这条既覆盖「误操作把唯一 admin 降成 user」，也覆盖「管理员把自己降级」。
+ *     「可用」= `role='admin' and status='active'`：已封禁的管理员登不进来，
+ *     救不了场，所以它们**不占**这个名额（2026-12-04 修，见下面两处检查的注释）。
  *  2) 密码不可逆：只存 scrypt 哈希，PATCH password 就是「重置成新密码」，
  *     旧密码立即失效，管理员看不到也查不到旧密码。
  *
@@ -136,12 +139,15 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
     //   这条路径本来就不会改限额。）
     const limitBefore = await readLimit(id);
 
-    // 降级前的保护：目标现在是管理员、要变成 user，且全站只剩他一个管理员 → 拒绝
-    if (role === "user" && target.role === "admin") {
-      const admins = await countAdmins();
-      if (admins <= 1) {
-        return badRequest("这是最后一个管理员，不能降级；否则没人能再管理后台");
-      }
+    // 降级前的保护：不能把全站最后一个**可用**管理员降级（2026-12-04 修）。
+    //
+    // 判定逻辑收在 users.ts 的 lastAdminGuard（纯函数、可单测），这里只负责
+    // 查「全站可用管理员数」。为什么是可用（active）而不是全部管理员：
+    // 已封禁的管理员登不进后台、救不了场，不占名额。原实现数的是全部管理员，
+    // 于是「A 活跃 + B 已封禁」时 A 能把自己降级，降完可用管理员为 0。
+    if (role === "user" && target.role === "admin" && target.status === "active") {
+      const blocked = lastAdminGuard(target, await countAdmins(true), "demote");
+      if (blocked) return badRequest(blocked);
     }
 
     // 封禁前的保护：不能把「最后一个还能用的管理员」封掉，
@@ -264,11 +270,12 @@ export async function DELETE(req: NextRequest, ctx: Ctx) {
     const target = await findUserById(id);
     if (!target) return notFound();
 
-    if (target.role === "admin") {
-      const admins = await countAdmins();
-      if (admins <= 1) {
-        return badRequest("这是最后一个管理员，不能删除；否则没人能再管理后台");
-      }
+    // 删除前的保护：不能把全站最后一个**可用**管理员删掉（2026-12-04 改）。
+    // 判定同样收在 users.ts 的 lastAdminGuard 里，和降级共用一份逻辑。
+    // 删一个**已封禁**的管理员不减少可用管理员数量 → lastAdminGuard 放行。
+    if (target.role === "admin" && target.status === "active") {
+      const blocked = lastAdminGuard(target, await countAdmins(true), "delete");
+      if (blocked) return badRequest(blocked);
     }
 
     const removed = await deleteUser(id);

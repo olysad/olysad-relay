@@ -58,17 +58,17 @@ README 里几乎所有「以前记错了钱」的修复，都发生在这三根�
 
 ### 1.2 「上游累计花费」不再是一个数——这是最大的坑
 
-现在的结算模型（`meter.ts`）依赖：
+现在的结算模型（`meter.ts`，2026-12-04 起是**增量基线**口径）依赖：
 
 ```
-budget = 上游累计花费(used_usd) − 已登记金额(allocated_usd)
+本轮可分配 = (used_now − snapshot.used_usd) − (allocated_now − snapshot.allocated_usd)
 ```
 
-`used_usd` 来自**一个**上游的 billing 接口。**多上游之后，这个等式分裂成 N 份**：
+`used_now` 来自**一个**上游的 billing 接口。**多上游之后，这个等式分裂成 N 份**：
 
 ```
 对每个上游 u：
-    budget_u = used_usd_u − allocated_usd_u
+    本轮可分配_u = (used_now_u − snapshot_u.used_usd) − (allocated_now_u − snapshot_u.allocated_usd)
 ```
 
 **必须按上游分别结算，绝不能把 N 个上游的 `used_usd` 加起来当一个总数。**
@@ -78,8 +78,9 @@ budget = 上游累计花费(used_usd) − 已登记金额(allocated_usd)
   **同一笔钱被重复分配**，账越结越高（`meter.ts` 注释里点名过的坑）。
 
 **快照表要变成「每上游一行」**：`relay_usage_snapshot` 现在是单行表
-（`id smallint primary key default 1` + `check (id = 1)`），要改成 `upstream_id` 主键。
-**这是一次有风险的迁移**，动手时：
+（`id smallint primary key default 1` + `check (id = 1)`，列里是
+`used_usd` / `allocated_usd` 这对基线和 `baseline_initialized_at`），
+要改成 `upstream_id` 主键。**这是一次有风险的迁移**，动手时：
 
 - 先加新表 / 新列，**保留旧单行表**，双写一段时间；
 - 确认新结算逻辑对账无差额之后，再把旧的摘掉；
@@ -94,7 +95,7 @@ budget = 上游累计花费(used_usd) − 已登记金额(allocated_usd)
 
 | 方案 | 做法 | 取舍 |
 | --- | --- | --- |
-| **A. 主键加上游**（推荐） | `(upstream_id, model)` 联合主键 | 语义最准确；但要改现有 535 条数据的归属，`priceSync` 也要按上游分别同步 |
+| **A. 主键加上游**（推荐） | `(upstream_id, model)` 联合主键 | 语义最准确；但要给现有单价数据回填上游归属，`priceSync` 也要按上游分别同步 |
 | B. 保持一个价 | 仍按 `model` 一个价，对用户按统一价收 | 简单；但**用户付的价和实际成本脱钩**，上游涨价你就亏，而且算不清是哪个上游亏的 |
 
 > **推荐 A**。你现在的盈利模式是「按上游成本 + 服务费」，成本不精确就没法定价。
@@ -154,8 +155,8 @@ upstream（地址：https://api.xxx.com）
 
 | 模块 | 改动 | 风险 |
 | --- | --- | --- |
-| `config.ts` 的 `relayTarget()` | 从「读一个地址」变成「向调度器要」 | **高**：`relayTarget()` 现在被多处调用 |
-| `settings.ts` 的 `getUpstreamKey()` | 从「读一把 key」变成「按上游取」 | **高**：同上 |
+| `config.ts` 的 `relayTarget()` | 从「读一个地址」变成「向调度器要」 | **高**：现在 4 处在用（`[...path]/route.ts` 转发、`upstream.ts`、`api/billing`、`api/ping`） |
+| `settings.ts` 的 `getUpstreamKey()` | 从「读一把 key」变成「按上游取」 | **高**：同上（`[...path]/route.ts`、`upstream.ts`） |
 | `upstream.ts` 的 `fetchUpstreamUsage` | 要能查指定上游的账单 | 中 |
 | `meter.ts` 的结算 | 按上游分别结算 | **极高**：这是账的核心 |
 | `priceSync.ts` | 按上游同步单价 | 中 |
@@ -180,15 +181,18 @@ upstream（地址：https://api.xxx.com）
 3. **流式开始后不许重试**。首字节已经出去了。
 4. **`relay_usage_snapshot` 是单行表**，改它要双写过渡，不准直接改结构。
 5. **`relay_pricing` 主键改动会影响 `priceSync` 和 `/api/pricing`**，
-   两处都要同步，且现有 535 条数据的归属要回填。
+   两处都要同步，且现有单价数据的上游归属要回填。
 6. **模型名在上游之间不一致**。A 上游叫 `gpt-4o`，B 上游可能叫 `openai/gpt-4o`。
    **映射必须显式维护一张表，不能靠模糊匹配**——`pricing.ts` 的 `lookup()`
    已经明确写了「宁可匹配不到，也不能匹配错」，这个原则在多上游下更重要。
 7. **限流键要重新想**。现在限流是按 relay 密钥 id，跟上游无关，
    所以**不需要改**——但要注意别把「上游的 429」误当成「用户的限流」。
    上游回 429 时应该**换上游或返回 429 给用户**，不能当成用户的错。
-8. **`estimateForRow` 的估算也要知道是哪个上游**的价格，否则估算不准（影响限额）。
-9. **测试**：结算逻辑必须有测试。现在 `meter` 相关测试在 `tests/` 里，
+8. **估算也要知道是哪个上游**的价格：`route.ts` 用 `pricing.ts` 的 `estimateCostUsd()`
+   先写 `estimated_usd` 占位，按 `:model` 查单价表。多上游后同一个模型可能多个价，
+   估算不准会直接影响限额（放行或误拦）。
+9. **测试**：结算逻辑必须有测试。现在 `tests/budget.test.ts` 只钉了
+   `isOverAllocated` 这个纯函数，`meter` 的增量基线结算**没有单测**——
    加资源池之后**先补测试再改逻辑**，否则又是「改了不知道对不对」。
 10. **一致性优于可用性**：账算不清的时候，**宁可少放行**（和现有「读不到限额按 0 拦」同思路）。
 

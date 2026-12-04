@@ -442,6 +442,76 @@ function AdminView({ username }: { username: string }) {
           </p>
         </section>
 
+        {/*
+          ===== 可信客户端 IP（2026-12-04 加界面）=====
+          背景：前置 Cloudflare 后 X-Forwarded-For 首段变成 CF 节点 IP，登录 IP 限流和
+          审计来源 IP 一起失真（见 docs/PITFALLS.md）。取哪个头由 ip_trust_mode 声明，
+          不再由代码猜；cloudflare 模式下还要用 origin_verify_key 校验「请求真的过了 CF」。
+
+          这两个键**原先只有接口、没有界面**（README 里教管理员用 curl 手打 POST），
+          2026-12-04 补上表单。交互刻意跟上面的「上游密钥」和下面的「请求头」保持一致：
+            - 已保存的值只显示状态 / 打码，输入框默认留空；
+            - 输入框留空 = 不修改，要清掉得点「清除」（二次确认）；
+            - 保存后立刻用接口返回刷新状态，不用重查。
+
+          ⚠️ 两项必须一起配：只选 cloudflare 不配密钥 = 无法区分真假 CF 头，
+          会按「密钥没配 → 退回 XFF 首段」= CF 节点 IP = 原来的 bug 原样回来（静默）。
+        */}
+        <section>
+          <div className="billhead">
+            <h2>可信客户端 IP</h2>
+          </div>
+          <p className="hint" style={{ margin: "0 0 12px" }}>
+            站点前面挂了 CDN（比如 Cloudflare）时，真正的访客 IP 要按 CDN 注入的头取，
+            否则登录限流和审计里的来源 IP 都会记成 CDN 节点地址。这里声明「信哪个头」：
+            <b>不配 = 不取 IP</b>（IP 限流退化成只按用户名）。
+          </p>
+
+          <div className="staterow">
+            <span className="slbl">当前状态</span>
+            <span id="ip-trust-state">
+              <span className="dim">加载中…</span>
+            </span>
+          </div>
+
+          <div className="adjust">
+            <span className="dim">取 IP 模式</span>
+            <select id="f-ip-mode" className="field" style={{ width: 240 }} defaultValue="">
+              {/* 空值 = 库里没配过（不主动改），选中具体项才提交 */}
+              <option value="">（未配置）</option>
+              <option value="cloudflare">cloudflare（前置 Cloudflare）</option>
+              <option value="vercel">vercel（信 X-Forwarded-For 首段）</option>
+              <option value="direct">direct（直接连，取对端地址）</option>
+              <option value="none">none（不取，关闭 IP 桶）</option>
+            </select>
+            <button id="save-ip-mode" className="primary" type="button">保存模式</button>
+          </div>
+
+          <div className="adjust" style={{ marginTop: 10 }}>
+            <span className="dim">CF 共享密钥</span>
+            <input
+              id="f-origin-key"
+              className="field"
+              type="password"
+              autoComplete="new-password"
+              spellCheck={false}
+              placeholder="留空 = 不修改"
+              style={{ width: 320 }}
+            />
+            <button id="save-origin-key" className="primary" type="button">保存密钥</button>
+            <button id="clear-origin-key" className="ghost danger" type="button">清除</button>
+          </div>
+
+          <p className="hint">
+            选 <code>cloudflare</code> 时，还要在 CF 控制台用 Transform Rules 注入一个
+            <code>X-Relay-Origin-Key</code> 头，值填这里配的密钥；只有两者一致才认
+            <code>CF-Connecting-IP</code>。密钥加密存库，页面只显示「已配置 / 未配置」，
+            <b>任何时候都不回显明文或打码</b>（泄露一点就够伪造 CF 头）。
+          </p>
+          <p className="hint" id="ip-trust-note"></p>
+          <p className="err" id="ip-trust-err"></p>
+        </section>
+
         <section>
           <div className="billhead">
             <h2>请求头</h2>

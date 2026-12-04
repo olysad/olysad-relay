@@ -22,23 +22,32 @@ src/
 │   │   ├── KeyFilter.tsx           # 密钥筛选器（模态下拉）
 │   │   ├── Charts.tsx              # 每日 / 按模型图表
 │   │   └── styles.ts               # 共用内联样式
-│   ├── admin/page.tsx              # 管理面板（仅 admin）：账单 / 密钥 / 用户
+│   ├── admin/page.tsx              # 管理面板（仅 admin）：六个 Tab（上游账单 / 模型单价 / 收费管理 / 网站设置 / 用户管理 / 审计）
+│   ├── admin/pageScript.ts         # 上面那页的原生 JS（String.raw 字符串），交互逻辑全在这
+│   ├── admin/AdminBoot.tsx         # 「text/plain 哑标签 + 客户端插入」启动器，见下节
 │   ├── not-found.tsx               # 404 页（页面级；内容来自 _components/notFoundPage.ts）
 │   ├── robots.ts                   # /robots.txt（放行首页、屏蔽控制台与接口）
 │   ├── icon.png                    # 512px 站点图标 → /icon.png
 │   ├── apple-icon.png              # 180px，iOS 添加到主屏 → /apple-icon.png
 │   ├── favicon.ico                 # 16/32/48 兜底 → /favicon.ico
 │   ├── _components/                # 站点外壳、侧边栏、登录表单、404 页面内容
+│   │                               # （HomeActions / LoginForm / SiteMenu / SiteShell /
+│   │                               #   ToastBridge / notFoundPage / styles / toastHelper /
+│   │                               #   session.ts / session.server.ts）
 │   └── api/
-│       ├── auth/{login,logout,register}/  # 登录 / 退出 / 注册（恒 403）
-│       ├── me/                     # 当前用户
-│       ├── keys/                   # 密钥增删改查
+│       ├── auth/{login,logout,logout-all,register}/  # 登录 / 退出 / 退出所有设备 / 注册（恒 403）
+│       ├── me/{route,quota}        # 当前用户 / 我的额度
+│       ├── keys/                   # 密钥增删改查（keys/route.ts + keys/[id]/route.ts）
 │       ├── stats/ calls/           # 用量统计与明细（支持 ?key_id=）
-│       ├── billing/ pricing/       # 账单（全限 admin）、单价（改操作限 admin）
+│       ├── billing/ pricing/       # 账单（整组限 admin）、单价（GET 登录可读，改操作限 admin）
 │       ├── balance/                 # 免登录查账号余额 + 这把 key 的用量（只认 Authorization: Bearer）
-│       ├── pay/afdian/             # 爱发电充值：报价 / 建单 / 列表 / 查单入账 / 取消 / 删除
-│       ├── admin/{settings,users,audit,afdian,pricing}/  # 站点设置 / 用户管理 / 审计 / 充值配置 / 单价同步（仅 admin）
-│       └── ping/                   # 自检
+│       ├── pay/afdian/             # 爱发电充值：quote / orders / orders/[id]（DELETE 删除）/
+│       │                           #   orders/[id]/check / orders/[id]/cancel
+│       ├── admin/{settings,users,audit,afdian,pricing}/
+│       │                           # settings（含 ip_trust_mode / origin_verify_key）/
+│       │                           # users（+ users/[id] PATCH,DELETE + users/[id]/sessions POST）/
+│       │                           # audit / afdian/test / pricing/sync（仅 admin）
+│       └── ping/                   # 自检（公开：ok / stats / time / ipTrust）
 └── lib/
     ├── types.ts      # 共享类型（User / Role / SessionUser）—— 谁都不依赖谁
     ├── config.ts     # 部署配置集中读取（上游地址、Supabase）
@@ -48,7 +57,7 @@ src/
     ├── session.ts    # 会话 → 用户 编排层（auth + users），与 apiAuth 同层
     ├── apiAuth.ts    # 接口鉴权（requireApiUser / requireApiAdmin）
     ├── keys.ts       # relay_keys 表：生成 / 查找 / 停用；鉴权时连带查账号是否被封
-    ├── settings.ts   # relay_settings：上游密钥（加密）、单价数据源、服务费阶梯
+    ├── settings.ts   # relay_settings：上游密钥（加密）、单价数据源、服务费阶梯、爱发电凭据、可信 IP
     ├── ratelimit.ts  # 限流：已验证密钥走数据库共享计数，攻击面路径用进程内
     ├── audit.ts      # 管理操作审计（旁路写 relay_audit_log，失败不影响业务）
     ├── billing.ts    # 账单流水（展示用最近 100 条 / 合计用全量分页）
@@ -62,7 +71,7 @@ src/
     ├── headers.ts    # 自定义上游请求头（多条，加密存，所有上游请求都带）
     ├── afdian.ts     # 爱发电开放 API：签名 / 查单 / 付款页 / 汇率
     ├── orderStore.ts # 充值订单：建单 / 列表 / 查单入账 / 取消 / 删除（并发与幂等核心）
-    ├── clientIp.ts   # 取来源 IP（审计用，只作参考，不参与安全判断）
+    ├── clientIp.ts   # 取可信客户端 IP（按 relay_settings.ip_trust_mode 声明解析；审计 + 登录 IP 限流桶）
     ├── budget.ts     # 剩余估算余额 + 分配限额的总额校核
     ├── quota.ts      # 用量限额：判定层（按 relay_usage.user_id 求和，删 key 不清零）
     ├── selfUsage.ts  # 用量限额：展示层（给 /dashboard 的余额和百分比）
@@ -90,10 +99,19 @@ scripts/hash-password.mjs       # 给首个管理员手工建号时算密码哈�
 这个坑是靠 `olysad-test` 仓库的端到端测试抓出来的（页面加载前就挂 `pageerror` 监听），
 只靠肉眼看和 curl 是发现不了的。
 
+**现行实现的两个关键细节（改之前先看 `AdminBoot.tsx` 的注释）**：
+
+- 服务端用 `<script type="text/plain" id="admin-page-src">` 装代码 → React 有真实节点可对上，不报 #418；
+- 客户端 `useEffect` 里读取 `#admin-page-src` 的 `textContent`，新建真 `<script>` 追加到 `body`，
+  并打 `data-admin-boot="1"` 标记 + `useRef` 双保险——React 严格模式会跑两次 effect，
+  而脚本里的 `let` / `const` 在同一全局作用域重复声明会直接报错。
+- `admin/page.tsx` 里 `import { BODY as ADMIN_SCRIPT } from "./pageScript"`，再交给 `<AdminBoot />`。
+
 ### 界面文案不写死上游名字
 
-界面、报错、提示里一律说「**上游**」，不写具体是哪家（`AIHubMix` 只出现在代码注释、
-`README` 的技术说明里，解释计费特性时用）。
+界面、报错、提示里一律说「**上游**」，不写具体是哪家。
+`AIHubMix` 只允许出现在**代码注释**、**配置键名**、`README` 的技术说明里
+（键名是数据契约，见下；注释不渲染到界面）。
 
 理由：上游是可以换的（`RELAY_TARGET` 一改就是另一家）。名字写进界面，以后换家就得
 把文案翻一遍、还容易漏；界面说「上游」则永远对。
@@ -113,9 +131,29 @@ scripts/hash-password.mjs       # 给首个管理员手工建号时算密码哈�
 - ❌ `curl ${RELAY_TARGET}/v1/chat/completions`（跟着配置变，换上游就跟着漏）
 - ✅ `curl https://你的域名/v1/chat/completions`（写死自己的域名）
 
-**检查口径：`grep -ri "aihubmix" src/app --include="*.tsx"` 应当只剩配置键名。**
-注意 `.next` 里搜到的不算——服务端 chunk 和 API 路由本来就必须知道上游地址，
-那些不发给浏览器；要看的是 `.next/static`（前端可下载的静态资源）必须干净。
+**检查口径（2026-12-04 实扫结果）**：
+
+```bash
+grep -rin "aihubmix" src/app --include=*.tsx --include=*.ts
+```
+
+命中分三类，只有第 3 类是**违规**：
+
+| 分类 | 位置 | 判定 |
+| --- | --- | --- |
+| 配置键名（数据契约） | `src/app/admin/pageScript.ts` 的 `payload.aihubmix_api_key`、`clearField('aihubmix_api_key', …)` | ✅ 允许 |
+| 服务端注释 / 类型 / 报错文案 | `src/app/api/admin/settings/route.ts`（注释 + `badRequest("aihubmix_api_key 必须是字符串")`） | ⚠️ 报错文案理论上会给管理员看到，但它是字段名不是厂商名，可接受 |
+| **界面可见文案** | `src/app/admin/page.tsx:171`：「AIHubMix 的 `/v1/models` 不返回价格……」 | ❌ **当前违规，待修（不归本文档管，见下）** |
+
+> `page.tsx:171` 这段是 JSX 里的普通段落，**会直接渲染给管理员看**，违反上面这条规则。
+> 而且它同时泄露了「上游不返回价格」这个事实 + 上游名字。
+> 改法：把 `AIHubMix` 换成「上游」。**本文档只记录，不改代码**——
+> 这条由代码维护者按上面的检查口径修掉。
+
+`.next` 里搜到的不算——服务端 chunk 和 API 路由本来就必须知道上游地址，那些不发给浏览器；
+要看的是 `.next/static`（前端可下载的静态资源）必须干净。
+
+首页 curl 示例那段（`src/app/page.tsx`）已核对：写死 `https://olysad-relay.site`，不读环境变量。
 
 ### 模块之间怎么解耦
 
@@ -133,6 +171,15 @@ session.ts       ← 唯一编排层：验签（auth）+ 查库（users）+ 比�
       ↑
 apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 ```
+
+实现细节（照代码里的 import 逐条核过）：
+
+- `auth.ts` → `config.ts` / `types.ts`；`users.ts` → `auth.ts`（哈希）、`userStatus.ts`、
+  `supabase.ts`、`types.ts`。两者**互不 import**。
+- `session.ts` → `auth.ts`（`verifySession`）+ `users.ts`（`findUserById` / `isBanned`）+ `types.ts`。
+- `apiAuth.ts` → `auth.ts`（**只为取 `SESSION_COOKIE` 常量**）+ `session.ts`（`resolveSession`）+ `types.ts`。
+  它和 `session.ts` 是同一层的两个入口：`session.ts` 给页面（有 `cookies()` 上下文）用，
+  `apiAuth.ts` 给 route handler（只有 `req`）用。
 
 - **`auth.ts` 不许 import `users.ts`**，**`users.ts` 不许 import `session.ts`**，方向永远朝上。
 - **会话撤销是「验签 + 回库」的附加一步**：Cookie 里签了 `session_version`，
@@ -175,8 +222,9 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
   删 key 会把历史金额一起抹掉。**密钥是入口，不是归属**。
 - **`budget.ts` 只负责算余额和做分配校核**，不 import `quota.ts`；
   「谁分配、谁校验」是调用方的事，这样它也能被账单页直接复用。
-- **`keys.ts` 是 `relay_keys` 表的唯一入口**：`keyIdsOfUser` 现在只给用量展示
-  （`usage.ts` 的可见范围）用，限额判定已经不走它。
+- **`keys.ts` 是 `relay_keys` 表的唯一入口**。⚠️ `keyIdsOfUser`（2026-12-04 起）**已无调用方**：
+  用量可见范围改成按 `relay_usage.user_id` 筛（见 `usage.ts` 的 `scopeFilterIds`），
+  限额判定也早就不走它。函数暂时留着，属于待清理的死代码，别照着它写新的可见范围逻辑。
 - **`headers.ts` → `settings.ts` 单向，`settings.ts` 不反向依赖**：键名在 `settings.ts` 里定义
   （它要把这个键登记进「加密存储」的白名单），`headers.ts` 反过来 import 它。
   一开始写成反向会成环，已经拆掉。
@@ -187,6 +235,9 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 转发路由 ──→ usage.ts ──(动态 import)──→ meter.ts ──→ pricing.ts / upstream.ts ──→ settings.ts
 账单路由 ──→ billing.ts（合计走 sumAllCharges，列表走 loadLedger）──→ upstream.ts
 免登录接口 ──→ usage.ts（只调 loadKeyUsage）+ balance.ts（账号余额）
+可信客户端 IP ──→ clientIp.ts ──→ settings.ts（ip_trust_mode / origin_verify_key）
+               ↑
+        转发路由 / 登录路由 / audit.ts
 ```
 
 - **转发路由只调 `trackCall()`**，不直接碰计量模块；计量内部出错只丢金额，不影响转发和记录。
@@ -197,6 +248,12 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
   两条都是单向、无环；估算只写一列，不参与结算决策。
 - **`usage.ts` 用动态 import + catch** 调 meter，meter 挂了也不影响写库。
 - **账单和计量各自依赖 `upstream.ts`**，不互相 import：账单功能坏了不影响金额统计，反之亦然。
+- **`clientIp.ts` 已经进了安全判断（2026-12-04 改，别再当成「只给审计看」）**：
+  它按 `relay_settings.ip_trust_mode` 决定信哪个头（`cloudflare` 还要校验
+  `origin_verify_key`），拿不到可信值就 fail-closed 返回 `null`。
+  现在的调用方有三个：转发路由（记 `client_ip`）、`/api/auth/login`（**IP 限流桶**）、
+  `audit.ts`（审计来源 IP）。它 → `settings.ts` 单向，不反向。
+  背景是前置 Cloudflare 后 XFF 首段变成 CF 节点 IP，登录 IP 桶的请求全落进不同桶、等于失效。
 - **`meter.ts` 的结算触发点（2026-12-04 改）**：管理员账单走全量 `settleOnce()`（默认
   20 秒超时查上游）；每次调用结束走 `settleAfterCall()`，**只有本轮确实存在「匹配不上
   单价」且能参与分配（有 token 或估算）的待结算记录时**才查一次上游

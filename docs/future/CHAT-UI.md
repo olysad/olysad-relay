@@ -59,22 +59,23 @@
 不新增计费口径、不新增限额表、不新增一套「网页版额度」——
 `relay_usage.user_id` 求和的口径不变，`quota.ts` 的 `isOverLimit` 也不变。
 
-### 一个前提：账是对的，但**展示有洞**
+### 一个前提：账是对的，展示层那个洞**已经修了**（2026-12-04）
 
 调研时确认过（2026-12-04）：**删 key 不影响额度计算**，这条是稳的——
 `relay_usage.user_id` 在记录时就写死，`spentByUser` 直接按 `user_id` 求和。
 
-但**用量展示层有洞**：`usage.ts` 的 `scopeFilterIds` 给普通用户返回的是
-「他**名下现存**的密钥 id 列表」，代码注释还写着「用量记录里只存 key_id」——
-**这句已经过时了，`user_id` 早就加上了**。
+同时也发现过**用量展示层有洞**：`usage.ts` 的 `scopeFilterIds` 以前给普通用户返回
+「他**名下现存**的密钥 id 列表」（`keyIdsOfUser`，`keys.ts`），`relay_usage.key_id` 又是
+`on delete set null`。后果是用户删掉一把用过的 key，那批调用记录在 `/dashboard`
+和记录页里**直接消失**——额度照常扣、照常拦，但用户自己看不到明细。
 
-后果：用户删掉一把用过的 key，那批调用记录在 `/dashboard` 和记录页里**直接消失**。
-额度照常扣、照常拦（402 文案里还是显示正确的已用金额），但**用户自己看不到明细**。
+> **这个洞已经补上**（2026-12-04，提交 `c6bbc4f`）：
+> `scopeFilterIds` 的普通用户分支已改成按 `user_id` 过滤，
+> `tests/usage-scope.test.ts` 钉住了「删 key 后记录仍在」。
+> 所以做网页版之前**不需要**再等这件事；下面「先修再上」的建议已过期，保留作为背景。
 
-> **这件事和网页版没关系，是现在就存在的**。
-> 但它会直接影响「网页版收钱」的体验：用户看不到自己花的钱，就会来问「我钱怎么没了」。
-> **建议做网页版之前先修**：`scopeFilterIds` 的普通用户分支改成按 `user_id` 过滤。
-> 修法很小（那一列有索引），但**它不在本方案的范围内，要单独确认**。
+原担心的是：用户看不到自己花的钱，就会来问「我钱怎么没了」。
+既然已经修好，网页版可以按原计划推进。
 
 ### 这把密钥的形态（草案）
 
@@ -84,7 +85,7 @@
 | 归属 | 由派生值里的 `user_id` 归户 | 计费和限额都按账号求和，必须能归户 |
 | 前缀 | `sk-oly-web-`（与手工密钥区分） | `looksLikeKey` 一眼区分，日志里也好认 |
 | 明文 | **只在后端内存中存在**，不回前端、不落库 | 沿用现有「明文从不到浏览器」的边界 |
-| 数量 | 不占 `relay_keys` 的 5 把名额 | 不建行，天然不占 |
+| 数量 | 不占 `relay_keys` 的 5 把名额（`KEY_LIMIT = 5`） | 不建行，天然不占 |
 | `/console` | **不显示**（它不是用户能管理的密钥） | 显示反而让人困惑「这是谁的密钥」 |
 | 用量归属 | 落 `relay_usage.user_id`，`key_id = null` | 见下方「用量怎么区分网页版」 |
 
@@ -129,16 +130,25 @@ payload = { uid: <user_id>, exp: <unix 秒>, jti: <随机 8 字节> }
 | **不用存** | 不落库、不建行、不加列——没有「能被解开的密钥」这种持久化风险 |
 | **可归户** | `uid` 签在 payload 里，篡改任何一个字节签名就对不上 |
 
+> 关于「不能拿去调 OpenAI 兼容客户端」这一条，准确说法是：
+> 同一份代码既部署在 `www.olysad-relay.site` 也响应 `api.olysad-relay.site`，
+> 第三方客户端**技术上打的是同一个转发路由**。它拿不到派生值的渠道只有
+> 「60 秒过期」+「只在会话有效的后端内存里出现、不回前端」——
+> 也就是说，派生值泄露的唯一途径是后端自己把它交出去，而方案本身禁止这么做。
+> 执行层面要守住的是：**派生分支只认会话换来的值，不做任何「客户端自带」入口**。
+
 #### 它为什么不会「变成一把通用 key」——**校验必须放在派生分支里**
 
 这是整个设计最关键的一处，**做错了前功尽弃**：
 
 ```
-现在的 extractToken：
-    if (looksLikeKey(token)) → 查 relay_keys 表 → 命中才认
+现在的 extractToken（[...path]/route.ts）：
+    if (token === RELAY_TOKEN)     → 全局令牌（keyId: null）
+    if (looksLikeKey(token))       → 查 relay_keys 表 → 命中才认
 
 改后：
-    if (looksLikeKey(token))        → 查 relay_keys 表（手工 key，不变）
+    if (token === RELAY_TOKEN)     → 全局令牌（不变）
+    if (looksLikeKey(token))       → 查 relay_keys 表（手工 key，不变）
     else if (looksLikeWebKey(token))→ 验签 + 验 exp（派生 key，新分支）
 ```
 
@@ -154,7 +164,7 @@ payload = { uid: <user_id>, exp: <unix 秒>, jti: <随机 8 字节> }
 | 位置 | 改动 |
 | --- | --- |
 | `keys.ts` | 新增 `deriveWebKey()` / `verifyWebKey()` 两个纯函数 + 一个分支 |
-| `keys.ts` 的 `authenticateRelayToken` | 新增派生分支，返回 `{ userId, keyId: null }` |
+| `keys.ts` 的 `authenticateRelayToken` | 新增派生分支，返回 `{ userId, keyId: null }`（`Authz` 的 `keyId` 本来就是 `number \| null`，类型不用改） |
 | `route.ts` | **一行不改** |
 | `ratelimit.ts` | **不改**（见下方「限流桶」） |
 | 数据库 | **不改**（无迁移、无新列） |
@@ -166,10 +176,10 @@ payload = { uid: <user_id>, exp: <unix 秒>, jti: <随机 8 字节> }
 
 #### 限流桶怎么算
 
-`route.ts` 里现在是：
+`route.ts` 里现在是（`[...path]/route.ts` 的并行块）：
 
 ```ts
-hitRateLimitShared(keyId != null ? `relay:key:${keyId}` : "relay:global", ...)
+hitRateLimitShared(keyId != null ? `relay:key:${keyId}` : "relay:global", 300)
 ```
 
 派生路径下 `keyId` 为 null，会落进 `relay:global` ——**全站共用一个桶**，用户一多就互相限流。
@@ -297,8 +307,9 @@ hitRateLimitShared(keyId != null ? `relay:key:${keyId}` : "relay:global", ...)
 
 ### 邀请制下不用太担心的
 
-- **批量注册刷额度**：现在是管理员邀请制，账号数自己控着，这条路基本堵死；
-- **派生 key 被滥用**：60 秒过期 + 只能在网页路径用，限额仍是账号级的。
+- **批量注册刷额度**：自助注册已关闭（`/api/auth/register` 直接回「注册已关闭」），
+  账号只能由管理员在 `/admin` 建，这条路基本堵死；
+- **派生 key 被滥用**：60 秒过期 + 只在网页路径用，限额仍是账号级的。
 
 ## 坑（动手时必须先看）
 
@@ -331,7 +342,8 @@ hitRateLimitShared(keyId != null ? `relay:key:${keyId}` : "relay:global", ...)
 1. **验证派生 key 的可行性**（纯函数 + 测试，不碰线上）：
    - `deriveWebKey` / `verifyWebKey` 两个纯函数；
    - 测试钉住：篡改失败、过期失败、手工 key 走签名分支失败、派生 key 被表查询拒绝；
-   - **确认 `looksLikeKey` 的正则不匹配 `sk-oly-web-*`**（要跑，别眼算）。
+   - **确认 `looksLikeKey` 的正则不匹配 `sk-oly-web-*`** ——**已人工核对过**（`keys.ts`：
+     `/^sk-oly-[a-z0-9]{32}$/`，`-web-` 带连字符确实不匹配），写测试时再钉一次。
 2. **改 `authenticateRelayToken` 加派生分支**（返回 `{ userId, keyId: null }` 或合成负数），
    **`route.ts` 一行不改**；跑现有全部测试确认没回归。
 3. **验证内部请求怎么发**：内部 HTTP `fetch` 自己域名（推荐）vs 直接调函数。

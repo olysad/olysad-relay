@@ -12,11 +12,11 @@
 
 | 东西 | 规则 |
 | --- | --- |
-| relay 密钥 | 只从 `Authorization: Bearer sk-oly-*` 取；旧头 `X-Relay-Key` 已取消，一律 401 |
-| 上游密钥 | 只在服务端（数据库 AES-256-GCM），**永远不会**转发给任何调用方；调用方的 `Authorization` 鉴权后被整个丢掉再换掉 |
-| 网站密码 | scrypt（N=16384），库里只有哈希；会话是 HMAC 签名 Cookie，httpOnly |
-| 会话撤销 | Cookie 里签 `session_version`，回库不一致立即作废。改密码 / 管理员强制下线 / 用户「退出所有设备」都会 +1 |
-| 请求头泄露 | 公开接口（`/api/ping`、首页、转发错误体）都不出现上游地址 |
+| relay 密钥 | 正常只走 `Authorization: Bearer sk-oly-*`；旧头 `X-Relay-Key` 已取消（不认，走 401）。**另有一条历史入口**：URL 首段 `/<sk-oly-…>/v1/...` 仍认（`[...path]/route.ts` 的 `extractToken`） |
+| 上游密钥 | 只在服务端（数据库 AES-256-**GCM**：`createCipheriv("aes-256-gcm")`，`settings.ts:96-120`），**永远不会**转发给任何调用方；调用方的 `Authorization` 与 `x-relay-origin-key` 都在 `REQUEST_HEADER_DENY` 里被整个丢掉再换掉 |
+| 网站密码 | scrypt（N=16384），库里只有哈希；会话是 HMAC 签名 Cookie，httpOnly（`auth.ts:36-40`、`auth.ts:199-205`） |
+| 会话撤销 | Cookie 里签 `session_version`，回库不一致立即作废。改密码 / 管理员强制下线 / 用户「退出所有设备」都会 +1（**封禁不 +1**，靠另外判账号状态） |
+| 请求头泄露 | 公开接口（`/api/ping`、转发错误体）都不出现上游地址；**首页不是这样**——首页 curl 示例里就写着域名（`403` 那一项，被扫的已知前提） |
 
 ### 会话可撤销（2026-12-02）
 
@@ -30,9 +30,14 @@
 | 用户「退出所有设备」 | `POST /api/auth/logout-all`，版本 +1 + 清 Cookie |
 | 普通登出 | 只清本机 Cookie（不改版本，其它设备保留） |
 
+- 封禁**不走**版本号：`resolveSession` 回库查到 `isBanned` 就直接 null（`session.ts:39`），
+  解封后旧 Cookie 又恢复可用。所以「Cookie 失效」这件事有两个来源，别只盯 `session_version`。
 - 老 Cookie 没有版本字段按 0 处理；迁移后库里默认 0，所以部署瞬间不会把所有人踢下线。
 - **降级取舍**：`resolveSession` 查库失败时仍退回「信任签名」。这段窗口里版本比对不了，
   改密 / 强制下线暂时拦不住；数据库恢复后下一请求才作废。数据库都连不上时本来也没法撤销。
+  **同一窗口里封禁也拦不住**：降级分支返回的 user 硬编码 `status: "active"`
+  （`session.ts:55`），所以「被封的人手里还有 Cookie」在数据库抖动那几秒仍能进控制台。
+  真正要紧的转发鉴权不依赖这条路——它每次都回库查，见 `keys.ts`。
 - 管理员改**自己的**密码同样会踢掉自己的会话——这是预期行为，改完要重新登录。
 
 ### 账号封禁（2026-12-02）
@@ -59,17 +64,29 @@
 
 三条设计约束，改这块之前先看：
 
-1. **判断只走 `users.ts` 的 `isBanned()` 一个入口**，别在各处比较 `status === "active"`。
+1. **判断只走 `isBanned()` 一个入口**（它在 `userStatus.ts:46`，2026-12-02 已从 `users.ts` 拆出来，
+   `keys.ts` / `session.ts` 都直接 import 它；`users.ts` 只是再导出），别在各处比较 `status === "active"`。
    以后加限时封禁只改那一处，调用方全都不用动。
-2. **不能封掉最后一个「可用」管理员**。这里用的是 `countAdmins(true)`（只算未封禁的），
-   **不是** `countAdmins()`：否则 A 把 B 封了之后，A 自己再被封时仍会被算成「还有 2 个」，
-   结果全员封死、没人能解封。降级 / 删除仍然用 `countAdmins()`——那些操作不会让
-   「能管后台的人」变少，不该卡住。
+2. **不能弄掉最后一个「可用」管理员**——封禁、降级、删除三处都按这个口径
+   （2026-12-04 修：降级 / 删除原来用的是 `countAdmins()`，数的是全部管理员）。
+   统一用 `countAdmins(true)`（只算 `status='active'`），**不是** `countAdmins()`：
+   否则 A 把 B 封了之后，A 自己再被封时仍会被算成「还有 2 个」，结果全员封死、没人能解封。
+
+   降级 / 删除原来用 `countAdmins()` 的理由是「降级或删除一个**已封禁**的管理员不会让
+   能管后台的人变少」——这话对**操作别人**成立，但同一个判断还兼着「管理员把自己降级」，
+   那里就漏了：A 活跃 + B 已封禁时，A 把自己降级数出来是 2、放行，降完全站可用管理员为 0。
+   已封禁的管理员登不进来，救不了场。
+
+   现在的收敛方式：判定收在 `users.ts` 的 `lastAdminGuard()`（**纯函数，有单测**
+   `tests/admin-guard.test.ts`），调用方先判「目标是可用管理员」再数 `countAdmins(true)`。
+   目标是**已封禁**的管理员时直接放行——弄掉一个登不进来的人，可用数量没变，不该卡住。
 3. **登录失败的文案必须对「密码错」和「账号被封」一模一样**。两边用同一条
-   `用户名或密码不对（如果账号已被停用，请联系管理员）`，前端（`LoginForm.tsx`）
-   与后端（`api/auth/login/route.ts`）**写法必须逐字一致**——前端看到中文会直接显示，
-   两边写法不同就会在页面上露出两套说法。封禁判断放在**密码校验之后**，
+   `用户名或密码不对（如果账号已被停用，请联系管理员）`，前端（`LoginForm.tsx` **:188**）
+   与后端（`api/auth/login/route.ts` **:101**）**写法必须逐字一致**——前端看到中文会直接显示，
+   两边写法不同就会在页面上露出两套说法。封禁判断放在**密码校验之后**（`users.ts` 的 `login()`），
    否则被封账号的响应明显更快，靠计时就能判断出封禁状态。
+   注意**限流拒绝**用的是另一条**不带括注**的文案 + 401 + `Retry-After`（见「公开接口的限流」），
+   别把它一起改成括注版。
 
 ### 计费防白嫖（2026-12-02）
 
@@ -77,9 +94,9 @@
 
 | 措施 | 为什么 |
 | --- | --- |
-| `stream: true` 时**强制**写入 `stream_options.include_usage = true` | 以前客户端传 `{}` / `{"include_usage":false}` 就能阻止注入，流里没 usage → 免费。服务端不信任这个参数 |
+| `stream: true` 时**强制**写入 `stream_options.include_usage = true` | 以前客户端传 `{}` / `{"include_usage":false}` 就能阻止注入，流里没 usage → 免费。服务端不信任这个参数。**只对 `/v1/chat/completions` 注入**（`[...path]/route.ts:452` 的 `reqPath === CHAT_PATH`）：`/v1/messages`、`/v1beta/*` 不认这个参数，硬塞会 400，它们靠自己的流式 usage + 多格式解析兜 |
 | usage 解析兼容 OpenAI / Anthropic / Gemini 三种字段 | catch-all 会转发 `/v1/messages` 等路径，只认 `prompt_tokens` 会让它们全记 0 |
-| 成功但没有 token 的调用写 `estimated_usd` 占限额 | 拿不到用量也不能白送；粗估只占额度，正式金额由 delta 结算 |
+| 成功但没有 token 的调用写 `estimated_usd` 占限额 | 拿不到用量也不能白送；粗估只占额度，正式金额由 delta 结算。**只对对话接口估**，且字节封顶 64KB（`estimateForRow`） |
 | 金额记在 `relay_usage.user_id` 上 | 防止「删密钥 → 已花归零 → 再建密钥」循环绕过限额 |
 | 502 响应体只回通用文案 | 以前带 `upstream: <地址>`，把上游域名告诉了调用方 |
 
@@ -89,24 +106,47 @@
 
 | 接口 | 阈值 | 桶的键 | 为什么 |
 | --- | --- | --- | --- |
-| `/v1/*` 转发（已验证密钥） | **300 次/分钟** | 密钥 id | 每次转发要查库 + 扫金额 + 调上游，一把密钥被脚本刷会把 Supabase 和上游一起拖垮 |
-| `/v1/*` 转发（无效密钥） | **100 次/分钟**（全局一个桶） | 固定桶名 | 假密钥长得像也要查一次库，不挡的话随机串能把查询配额烧掉 |
+| `/v1/*` 转发（已验证密钥） | **300 次/分钟** | 密钥 id（全局令牌用固定桶名 `relay:global`） | 每次转发要查库 + 扫金额 + 调上游，一把密钥被脚本刷会把 Supabase 和上游一起拖垮 |
+| `/v1/*` 转发（无效密钥） | **100 次/分钟**（全局一个桶 `relay:invalid-key`） | 固定桶名 | 假密钥长得像也要查一次库，不挡的话随机串能把查询配额烧掉 |
 | `/api/balance` | **60 次/分钟** | 密钥 id | 免登录查余额 |
 | `/api/auth/login` | **20 次/5 分钟，按用户名 + 按 IP 双桶**（任一超限即拒） | 用户名（小写归一化）**和** 客户端 IP | 暴力破解 + scrypt 是 CPU 重活，打满就把整个实例拖慢；只按用户名挡不住「换着名字扫」 |
 
+阈值出处：`[...path]/route.ts:271-272`（300 / 100）、`api/balance/route.ts:46`（60）、
+`api/auth/login/route.ts:29-30`（20 / 5 分钟）。实现分在 `ratelimit.ts`：
+`hitLoginRateLimit` 双桶、`hitRateLimitShared` 共享后端、`hitRateLimit` 进程内。
+
+**登录只有两道，不要多写**（2026-12-04 核查逐行看过 `api/auth/login/route.ts` + `users.ts` 的 `login()`）：
+1. **限流拒绝**：双桶任一超限 → **401 + `Retry-After`**，状态码**故意不是 429**
+   （见 `api/auth/login/route.ts:24-27` 和 74-81 的注释：改 429 会被客户端当「密码错了」，
+   反而更容易误判成账号问题）。文案是**不带括注**的
+   `"用户名或密码不对"`；密码错 / 账号被封回的是**带括注**的那句
+   `"用户名或密码不对（如果账号已被停用，请联系管理员）"`（见第 2 条）。两句话不同，
+   但都不透露「是被限流了还是密码错了」；`Retry-After` 是唯一的差别，这是**故意**留的：
+   脚本能看出被限了，人类用户看到的仍然是「用户名或密码不对」（`api/auth/login/route.ts:74-81`）；
+2. 没被限流才进 `login()` → 密码错 / 账号被封**共用**同一条带括注的文案
+   `"用户名或密码不对（如果账号已被停用，请联系管理员）"`（`api/auth/login/route.ts:101`）。
+   前端 `LoginForm.tsx:188` 用的是同一条，**两侧必须逐字一致**。
+
+`login()` 内部**没有**额外的账号级失败计数或锁定，只有 scrypt 校验 + `isBanned` 判断。
+另外：**未知用户名也照样消耗用户名桶**（`hitLoginRateLimit` 在查库之前就计数），
+所以「用一个不存在的名字刷」也会把那个名字的桶打满。
+
 **双桶是 2026-12-03 被真实攻击逼出来的**：那天一个 IP（`42.48.78.159`）从 14:05 起，
 用 admin / root / olysad / test / demo / relay / administrator 这些通用名轮着刷，
-11 分钟内刷了 250+ 次 `auth.login_failed`。因为**每个用户名都没到 20 次**，
-原来「只按用户名」的限流一次都没触发。加 IP 桶后，同一个 IP 换多少名字都只共享
-20 次/5 分钟的额度（`src/lib/ratelimit.ts` 的 `hitLoginRateLimit`）。
-那次攻击全部失败，`auth.login` 成功记录里没有它的任何一条。
+一段时间内攒了 250+ 次 `auth.login_failed`（README / PITFALLS 记的最终口径是
+**17 分钟 1421 次**，以那个为准，这里的小数字只是当时盯 `x-vercel-id` 截图时的中间值）。
+因为**每个用户名都没到 20 次**，原来「只按用户名」的限流一次都没触发。
+加 IP 桶后，同一个 IP 换多少名字都只共享 20 次/5 分钟的额度（`src/lib/ratelimit.ts`
+的 `hitLoginRateLimit`）。那次攻击全部失败，`auth.login` 成功记录里没有它的任何一条。
 
-**计数存在哪（2026-12-03 再改一次）**：已验证密钥的转发、`/api/balance` **和登录**
-都走**数据库共享计数**（表 `relay_rate_limits` + 原子函数 `relay_rate_limit_hit`），
+**计数存在哪**：已验证密钥的转发、`/api/balance` **和登录**都走**数据库共享计数**
+（表 `relay_rate_limits` + 原子函数 `relay_rate_limit_hit`，见 `supabase/schema.sql:253` 起），
 多实例看到同一份数。**只有「无效密钥」仍用进程内计数**——那条是攻击者最便宜的入口，
 每次失败都写数据库确实等于帮对方放大压力，而且它防的是量级不是配额，进程内够用。
 数据库计数失败时自动退回进程内并打日志（宁可少拦，不让转发挂掉）。
-`RATE_LIMIT_BACKEND=memory` 可强制回内存实现；**阈值仍然写死，不做成环境变量**。
+`RATE_LIMIT_BACKEND=memory` 可强制回内存实现；**没配 Supabase（`statsEnabled()` 为 false）时也走内存**
+（`ratelimit.ts:237`）——本地空库跑起来时限流是每实例各数各的，别拿它验证跨实例行为。
+**阈值仍然写死，不做成环境变量**（`RATE_LIMIT_BACKEND` 只切后端，不改阈值）。
 
 > **登录为什么从进程内改成共享**（2026-12-03 真实翻车）：加了 IP 桶的那一版仍用进程内
 > `Map`，上线后实测**攻击没被拦住**。连发 6 个请求看 `x-vercel-id`，落到了 6 个不同的
@@ -115,14 +155,16 @@
 > 原来「登录不写库，免得帮攻击者放大压力」的判断跟「限流要真的能拦住」冲突时，
 > 后者优先：拦不住的限流没有任何意义。代价是每次登录多 1~2 次 RPC，
 > 但登录本身有 scrypt（50~100ms CPU），这点往返感知不到，而且是低频操作。
-> **转发路径没有为此改动**。
+> **转发路径当时没为这件事改动**（转发原本就已走共享计数）；2026-12-03 之后转发只做过
+> 性能上的并行化，见 `[...path]/route.ts:312-342`。
 
 ### 管理操作审计
 
-`relay_audit_log` 记录登录、建号、改密、改角色、封禁、改限额、删号、改站点设置、
-调账、改单价、应用费率、强制下线。写入是旁路（`lib/audit.ts` 吞异常），
-**绝不影响业务响应**；detail 里不放密码、上游密钥、请求头值和用户密钥明文。
-查询接口 `GET /api/admin/audit`（仅管理员），管理页「审计」Tab 展示。
+`relay_audit_log` 记录登录、登录失败、改名 / 改密、改角色、封禁、改限额、删号、改站点设置、
+调账、改单价（增改删）、应用费率、强制下线、用户「退出所有设备」，以及爱发电订单的创建 / 入账 /
+取消 / 删除。完整白名单见 `lib/audit.ts:49-71` 的 `AUDIT_ACTIONS`（**以那里为准**）。
+写入是旁路（`lib/audit.ts` 吞异常），**绝不影响业务响应**；detail 里不放密码、上游密钥、
+请求头值和用户密钥明文。查询接口 `GET /api/admin/audit`（仅管理员），管理页「审计」Tab 展示。
 细节见 [AUDIT.md](AUDIT.md)。
 
 ### 按 IP 做限流键：从「靠环境保证」改成「靠配置声明」（2026-12-04 重做）
@@ -150,8 +192,10 @@
 **改动部署架构（加 CDN、加自己的反代、迁出 Vercel）时必须重新确认 `ip_trust_mode`**——
 配错的表现是**静默降级**，不是报错。
 
-客户端 IP 其余用途只限于写进 `relay_usage.client_ip` / 审计日志 / 登录 IP 限流与自检
-（见 `src/lib/clientIp.ts`）。
+客户端 IP 只有四个落点（`grep -rn "clientIp(" src/` 的结果，2026-12-04 核对）：
+`api/auth/login/route.ts`（IP 桶 + 采样）、`[...path]/route.ts`（写 `relay_usage.client_ip`）、
+`lib/audit.ts`（写 `relay_audit_log.client_ip`）、`api/ping`（只回模式名，不取 IP）。
+**用量页 / 记录页里的 `client_ip` 是 `relay_usage` 那一列，不是审计**。
 
 ### 可信客户端 IP（2026-12-04）
 
@@ -182,8 +226,8 @@ CF 出口节点。登录的 IP 桶按「取到的 IP」计数，于是这两次�
 #### 配置在哪、怎么配
 
 两项都是**数据库配置**（`relay_settings` 表），**没有新增环境变量**，改完不用重新部署。
-在 `/admin` 里保存，写入后本进程缓存立即失效；**其它实例最多 60 秒**才看到新值
-（`SETTINGS_CACHE_MS`）。也可以走接口：
+写入后**本进程**缓存立即失效（`setSetting` 成功后才 `invalidateSetting`）；**其它实例最多 60 秒**
+才看到新值（`SETTINGS_CACHE_MS = 60_000`，`settings.ts:142`）。也可以走接口：
 
 ```
 # 读：settings.ip_trust（mode 是生效值、configured 区分「没配」和「配成 none」、
@@ -191,12 +235,18 @@ CF 出口节点。登录的 IP 桶按「取到的 IP」计数，于是这两次�
 GET /api/admin/settings
 
 # 写：ip_trust_mode 只收 cloudflare / vercel / direct / none，其它值 → 400
-#    不传 = 不动，空串 / null = 清除
+#     （含大小写不符的 "Cloudflare"；不做 trim 之外的纠正，见 api/admin/settings/route.ts:235-237）
+#     origin_verify_key 至少 8 位、不含空白字符，否则 400（:252-254）
+#     origin_verify_key 超过 512 字符时接口**照收**，但取 IP 时会被 readSecretHeader 判成「没给」
+#       （clientIp.ts:85-90），即静默退回 XFF —— 自己生成密钥时不会遇到
+#     不传 = 不动，空串 / null = 清除
 POST /api/admin/settings
 { "ip_trust_mode": "cloudflare", "origin_verify_key": "<一串随机长串>" }
 ```
 
 审计只记**改过哪些字段名**，不记值（`origin_verify_key` 绝不进审计、不进日志、不进任何接口返回）。
+两条是**分别校验、顺序写入**（先写模式，见 `api/admin/settings/route.ts:273-279`），
+所以「模式写成功、密钥写失败」时不会整体回滚——留了半截配置，需要重提一次。
 
 #### 四种模式分别信任谁
 
@@ -213,8 +263,14 @@ POST /api/admin/settings
 2. `mode = vercel` → XFF 首段，没有就 `null`；
 3. `mode = cloudflare` → 库里密钥非空**且** `X-Relay-Origin-Key` 头与之相等 → 取
    `CF-Connecting-IP`；否则（密钥没配 / 不匹配 / 有密钥但没 CF 头）→ 退回 XFF 首段；两样都没有 → `null`。
+   **有密钥但没 CF 头这一种会额外打一条 `console.warn`**（`clientIp.ts:172`）——
+   它通常意味着「有人手动 curl 模拟 CF 请求」或 CF 规则漂移，别当没事。
+  **但仍然退回 XFF**：所以前置 CF 的部署上它等于又回到「按节点 IP 计数」，
+  只是这次日志里至少有痕迹。
 
 IP 值一律 `trim` 后截到 64 字符（IPv4 / IPv6 都收）。
+**密钥头的规矩不一样**：只 `trim`、**不截断**，超过 512 字符直接当没给
+（截断会把「前 512 字符相同的两个不同密钥」判成相等，方向正好反了，`clientIp.ts:76-90`）。
 
 #### 共享密钥 `origin_verify_key` 的作用：防止绕开 CF 伪造
 
@@ -226,7 +282,7 @@ IP 值一律 `trim` 后截到 64 字符（IPv4 / IPv6 都收）。
 与库里 `origin_verify_key` 一致，才认 `CF-Connecting-IP`；不一致就当作「这个请求没走 CF」，
 退回 XFF（那才是 Vercel 写的真实 IP）。密钥用恒定时间比较（`timingSafeEqual`）。
 
-它**加密落库**（登记在 `settings.ts` 的 `SECRET_KEYS` 里）：谁能读到明文，谁就能伪造
+它**加密落库**（登记在 `settings.ts:55-60` 的 `SECRET_KEYS` 里）：谁能读到明文，谁就能伪造
 「我来自 CF」让 IP 桶信任一个假的 `CF-Connecting-IP`。所以后台只回
 `origin_key_configured` 这个布尔，**也不回打码预览、不回长度**——旧密钥读不出来，
 要沿用就别传这个字段，别指望先读出来再填回去。
@@ -243,7 +299,11 @@ IP 值一律 `trim` 后截到 64 字符（IPv4 / IPv6 都收）。
   但对「前置了 CF」的部署来说，它就是没修好。**两者必须一起配。**
 
 所以后台保存时、以及模式已是 `cloudflare` 但本次没给密钥时，会打一条 `console.warn`
-提醒；**记得去看日志，或者直接核对 `settings.ip_trust.origin_key_configured`**。
+提醒（`api/admin/settings/route.ts:266-271`）；**记得去看日志，或者直接核对
+`settings.ip_trust.origin_key_configured`**。
+
+`clientIp.ts:145-157` 的注释里还明写了一条取舍：密钥配不上时，**更安全的做法是把模式设成 `none`**
+（明确关掉 IP 桶），而不是裸跑 `cloudflare` 让人误以为限流在工作。
 
 #### CF Transform Rule 的具体配置步骤
 
@@ -277,11 +337,14 @@ IP 值一律 `trim` 后截到 64 字符（IPv4 / IPv6 都收）。
    > 只对「经 CF 的请求」生效——这正是要的：绕过 CF 直连 Vercel 的请求天然没有这个头，
    > 校验必然不过，也就不会被伪造。
 
-3. **把两项一起配**。`/admin` 页面目前**没有这两个字段的输入框**（分步实施的取舍：
-   这一轮先落接口 / 配置层，界面留到后续），所以走 `POST /api/admin/settings`：
+3. **把两项一起配**。**2026-12-04 起有界面了**：`/admin` →「网站设置」Tab →
+   「可信客户端 IP」小节，下拉选模式、密钥框粘贴，分别保存。界面会显示生效模式和
+   「共享密钥已配置 / 未配置」；**选了 cloudflare 却没配密钥会当场红色告警**。
+   （2026-12-03～12-04 之间这段只有接口、没有输入框，当时只能用下面的 curl；
+   现在 curl 仍可用，作应急 / 脚本化手段。）
 
    ```bash
-   # 先在浏览器登录 /admin，从 DevTools 复制 relay_session Cookie
+   # 应急用：先在浏览器登录 /admin，从 DevTools 复制 relay_session Cookie
    curl -X POST https://<你的域名>/api/admin/settings \
      -H "Cookie: relay_session=<会话>" \
      -H "Content-Type: application/json" \
@@ -295,7 +358,10 @@ IP 值一律 `trim` 后截到 64 字符（IPv4 / IPv6 都收）。
    顺序上先配 CF 规则还是先配这里都行，但**两者都到位之前，IP 一直是按 XFF 取的**。
 
    > 走接口时注意：两项一起提交，别只提交模式——`setIpTrustMode` 和
-   > `setOriginVerifyKey` 在同一个 patch 里写入，不留半截配置。
+   > `setOriginVerifyKey` 在同一个 patch 里写入。但要清楚这只是「同一次请求」，
+   > **不是一个事务**：两次写库各自独立，后一次失败不会回滚前一次
+   > （`api/admin/settings/route.ts:273-279`）。所以保存完仍要核对
+   > `origin_key_configured`，别假定「提交成功 = 两项都落库」。
 
    > **踩过的两个坑（2026-12-04 实际配置时遇到）**：
    > ① 在 CF 的 Transform Rules 里选错了模板——用了 **`Remove HTTP header from request`**
@@ -324,6 +390,10 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
 3. **看登录 IP 是否真的按真实 IP 聚合**：登录几次后查审计 / 用量里的 `client_ip`，
    同一台机器的多次请求应当是**同一个 IP**（前置 CF 后它还应当是 CF 出口前的真实 IP，
    而不是 `162.158.x.x` 这类 CF 节点地址）。
+   **注意两个 `client_ip` 是两种调用来的**：`relay_audit_log.client_ip` 由 `logAudit()`
+   每写一条审计取一次（`lib/audit.ts:141-148`），`relay_usage.client_ip` 才是转发请求那次取的
+   （`[...path]/route.ts:481`）。看「登录 IP 是否稳定」应当看**审计**里 `auth.login` 那几条
+   （登录路由自己虽然也算了一次 IP，但只用于限流和采样，**不写进审计**）。
 
    > **2026-12-04 生产已验证**：按上面的步骤配完后，同一台机器连续 5 次登录，
    > 审计里 `client_ip` 全部稳定为 `120.227.33.72`（该机器的真实出口 IP），
@@ -338,18 +408,19 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
 | 情形 | 结果 |
 | --- | --- |
 | `ip_trust_mode` 未配置 / 非法值 / 被清空 | `none` → 一律 `null`，IP 桶关闭 |
-| 读配置的数据库出错（`getIpTrustMode()` 抛错） | 当 `none` → `null`，IP 桶关闭，**不抛异常、不影响请求** |
+| 读配置的数据库出错 | `getSetting()` 把读库失败吞成 `null`（`settings.ts:205-221`），于是解析成 `none` → `null`，IP 桶关闭，**不抛异常、不影响请求**。`resolveClientIp` 外面还包了一层 `try/catch` 兜「理论上不会抛」的情况（`clientIp.ts:206-211`），同样落 `null` |
 | 声明了模式但请求头里没有可用的 IP | `null` |
 | 取到 `null` 时登录限流的行为 | **IP 桶那一半不计数**（`hitLoginRateLimit` 里 `ip ? ... : null`），退化成**只按用户名限流**；用户名桶仍是数据库共享计数 |
 
 方向是**「失效」而不是「误封」**：拿不到 IP 不会把任何人锁在门外，代价是那一半防护没了。
 宁可只剩用户名桶，也不拿一个可能是攻击者写进去的值去限流。
 
-**如实说明一个已知窗口**：`getIpTrustMode()` 走 `getSetting()`，读库失败时**不回落旧缓存**，
-直接返回 `null` → 解析成 `none`。也就是说**数据库抖动的那一刻，IP 桶会临时关掉**，
+**如实说明一个已知窗口**：`getSetting()` 读库失败时**不回落旧缓存、直接返回 `null`**
+（但它**不删**已有的旧缓存，旧值仍按自己的 TTL 自然过期，`settings.ts:213-219`），
+于是 `getIpTrustMode()` 解析成 `none`。也就是说**数据库抖动的那一刻，IP 桶会临时关掉**，
 这几秒里登录只剩用户名桶。这不是设计缺陷，是「失败时不许猜」的直接后果，
 但也不该说成「永不受影响」。`/api/ping` 的 `ipTrust` 在这种时刻同样会显示 `"none"`——
-那反映的就是真实行为（`ping` 自己也把异常兜成 `none`）。
+那反映的就是真实行为（`ping` 自己也把异常兜成 `none`，`api/ping/route.ts:31-38`）。
 
 #### 顺带的一处取舍：转发路径多了一次 await
 
@@ -408,8 +479,15 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
   实际放行量是「实例数 × 阈值」。它防的是量级不是精确配额，够用。
   已验证密钥的转发、`/api/balance` **和登录**已经是全局精确（数据库共享）。
 - **数据库限流的延迟**：每次转发多一次 RPC 往返；登录多 1~2 次。数据库故障时降级为进程内计数。
+  注意降级是**静默的**（只有日志，60 秒节流一条）：故障期间「已验证密钥的转发」也退化成按实例计数，
+  不是只有无效密钥那条。
 - **按用户名限流的副作用**：攻击者反复用某个用户名登录，会让**这个用户名**的人
   暂时登不上（5 分钟窗口）。这是「护住账号本身」的代价。
+  **按 IP 限流的同款副作用**：同一出口 IP 后面的人共用 20 次/5 分钟（NAT / 公司网 / 校园网都是），
+  一个被限就一起被限。
+  ⚠️ 两条叠加后有个**自锁**：用户名桶和 IP 桶额度相同、窗口相同，攻击者把管理员的用户名桶
+  打满的同一段时间里，管理员自己的 IP 桶大概率也被打满——连**换一个新用户名**登录也一起被挡。
+  现在没有豁免名单。
 - **IP 桶取决于 `ip_trust_mode` 配得对不对**（2026-12-04 改口径）：以前写的是「依赖 Vercel
   覆盖 `x-forwarded-for`」，现在改由后台配置声明信任来源。配错 / 没配 / `cloudflare` 但没配
   `origin_verify_key`，表现都是**静默降级**（按 CF 节点 IP 计数、或整条 IP 桶关闭），
@@ -421,29 +499,42 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
   最多每 5 分钟响一次；响不响都不能替代「配对了没有」。
 - **IP 封禁是动的、不是定的**：Vercel 防火墙封的是 IP，家宽动态 IP 重连就可能换掉。
   它是「清噪音」，不是防线；防线是限流 + scrypt + 零成功记录。
-- **请求体上限 30MB**：转发路由 `MAX_BODY_BYTES`。超过回 `413`。真实对话请求远到不了；
-  要传更大的文件得先改这个常量，同时想清楚 Vercel 512MB 内存上限。
-- **`spentByUser` 缓存 2 秒**：金额判断最多滞后 2 秒（`quota.ts`）。
-  这是给「每次转发都要扫金额表」降负载用的，不会算错账，只是拦得晚最多 2 秒。
+  2026-12-04 前置 CF 之后多一层提醒：**Vercel 侧看到的上游来源可能是 CF 节点 IP**，
+  按 IP 封禁前先确认封的是哪一层的地址，否则封掉的是 CF 而不是攻击者。
+- **请求体上限 30MB**：转发路由 `MAX_BODY_BYTES = 30 * 1024 * 1024`（`[...path]/route.ts:28`）。
+  先看 `Content-Length`（超了不读 body 直接 413），读不到再按实际读出的字节数判。超过回 `413`。
+  真实对话请求远到不了；要传更大的文件得先改这个常量，同时想清楚 Vercel 512MB 内存上限。
+- **上游请求硬超时 290 秒**（`[...path]/route.ts:502` 的 `AbortSignal.timeout(290_000)`），
+  和 Vercel Hobby 的 300 秒函数上限留了 10 秒余量。
+- **`spentByUser` 缓存 2 秒**：金额判断最多滞后 2 秒（`quota.ts:129` 的 `SPENT_TTL_MS`，
+  **进程内**缓存）。这是给「每次转发都要扫金额表」降负载用的，不会算错账，只是拦得晚最多 2 秒；
+  多实例时各实例的缓存各自过期，滞后窗口的实际长度在 0~2 秒之间随机。
 
 ### 做安全改动时的自检清单
 
 改鉴权 / 限流 / 转发相关代码后，至少跑一遍这些（本地 `pnpm dev` + `curl` 即可）：
 
 - [ ] `pnpm -s typecheck` 通过
-- [ ] 无密钥 / 假密钥 / 旧头 `X-Relay-Key` 三种请求都回 **401**
+- [ ] 无密钥 / 假密钥 / 旧头 `X-Relay-Key` 三种请求都回 **401**（这三条都会被当成「无效密钥」）
+- [ ] **路径里的密钥仍然能过**：`/sk-oly-<真key>/v1/models` 应当放行，不只是 `Authorization`
+      （`extractToken` 还认 URL 首段这条历史入口，见本文「鉴权与凭据」表）
 - [ ] 真实密钥能把 `Authorization: Bearer` 一路打穿到上游
 - [ ] 上游收到的 `Authorization` 是**站点那把**，不是调用方的 relay 密钥（拿本地回显服务验）
+- [ ] 上游**收不到** `x-relay-origin-key`（`REQUEST_HEADER_DENY` 里有它）
 - [ ] `/api/ping` 不返回上游地址
-- [ ] 无效密钥刷 100 次以上出现 **429**；登录错 20 次以后带 **Retry-After**
-- [ ] `grep -rn "X-Relay-Key" src/` 的结果全是注释里的历史说明，没有活代码
-- [ ] **封禁三道门都生效**：封一个测试账号后，他的密钥调 `/v1/models` 回 **401**、
-      重新登录回 **401**、已登录的 Cookie 访问 `/api/me` 回 **401**
+- [ ] 无效密钥刷 100 次以上出现 **429**；登录超限回 **401 + `Retry-After`**
+      （不是 429，见 `api/auth/login/route.ts:74-81`）
+- [ ] `grep -rn "X-Relay-Key" src/` 的结果全是注释里的历史说明（外加 `REQUEST_HEADER_DENY` /
+      `RESERVED` 两个「防御性拒收」名单），没有把它当鉴权入口读的活代码
+- [ ] **封禁四道门**：封一个测试账号后，他的密钥调 `/v1/models` 回 **401**、
+      重新登录回 **401**、已登录的 Cookie 访问 `/api/me` 回 **401**、`/api/balance` 也回 **401**
 - [ ] **解封后密钥恢复**：同一个密钥再调 `/v1/models` 应当能通（不再 401）
 - [ ] 封禁 / 解封的响应只改 `status`，**`relay_keys` 里那把密钥的 status 仍是 `active`**
-- [ ] 尝试封禁最后一个可用管理员 → **400**
-- [ ] **封禁四道门**：被封账号的 Cookie 访问 `/api/me` 回 401、密钥调 `/v1/models` 回 401、
-      重新登录回 401、`/api/balance` 也回 401
+- [ ] 尝试封禁最后一个可用管理员 → **400**；降级 / 删除最后一个可用管理员 → **400**
+- [ ] **自我降级 / 自我删除被拦**（2026-12-04 加的漏洞回归用例）：造两个管理员 A（`active`）
+      和 B（`banned`，已封禁），用 **A** 登录，把 **A 自己**降成 user → 必须 **400**
+      （旧实现数全部管理员 = 2，会放行，降完全站可用管理员变 0）。顺手验：删 **B**
+      不受影响（B 已封禁，不占可用名额），应当成功
 - [ ] **会话可撤销**：登录拿 Cookie → 管理员点「下线」（或改密）→ 同一条 Cookie
       访问 `/api/me` 回 **401**；重新登录后正常
 - [ ] 改密码后其他设备上的旧 Cookie 全部失效（版本 +1），新登录的 Cookie 正常
@@ -451,6 +542,7 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
       detail 里**没有**密码、上游密钥、请求头值
 - [ ] **数据库限流生效**：连调多次后 `relay_rate_limits` 里对应 bucket 的 count 在涨；
       `RATE_LIMIT_BACKEND=memory` 时不写这张表
+      （**本地没配 Supabase 时它也会自动走内存**，见 `ratelimit.ts:237`——那种环境下这条验不了）
 - [ ] **删密钥不清零额度**：到限的账号删掉自己一把 key，再请求仍回 **402**
   （`relay_usage.user_id` 还在，金额继续算在这个账号头上）
 - [ ] **客户端关不掉 usage**：传 `stream_options: {}` / `{"include_usage": false}`
@@ -462,11 +554,16 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
         `origin_key_configured` 与「密钥到底配没配」一致；**响应里没有任何密钥明文 / 掩码 / 长度**
   - [ ] `ip_trust_mode` 传 `Cloudflare`（大小写错）或乱串 → **400**（不是静默存成 `none`）
   - [ ] `origin_verify_key` 传 7 位 / 含空格 → **400**
+  - [ ] `ip_trust_mode` 传**空串**能真的清掉（回 `"none"` + `configured:false`）——
+        接口用 `!== undefined` 判「传没传」，写成了真假值判断就会把「清除」静默吞掉
+        （`api/admin/settings/route.ts:215-217` 的注释专门写了这个坑）
   - [ ] 同一台机器连续登录几次，审计里 `client_ip` 是**同一个** IP（不是 `162.158.x.x` 这种
         会变的 CF 节点地址）
   - [ ] `mode=cloudflare` 且密钥配好：带正确 `X-Relay-Origin-Key` 的请求按 `CF-Connecting-IP` 计数；
         不带 / 带错密钥的请求**无视**伪造的 `CF-Connecting-IP`，按 XFF 首段
   - [ ] `mode=none` 时即使头和密钥都对，也**取不到 IP**（fail-closed），登录仍能正常放行（只按用户名）
-  - [ ] 5 分钟内同一 IP 打 20 次登录，日志里**恰好一条** `[ratelimit] 登录 IP 集中度异常`；
-        19 次不告警
+  - [ ] 5 分钟内同一来源打满 20 次登录，日志里**恰好一条** `[ratelimit] 登录 IP 集中度异常`；
+        **19 次一条都不出**。注意两个门槛是分开的：登录限流自己就是 20 次/5 分钟，
+        所以第 20 次请求已经被 401 挡掉——但采样在拒绝分支之前，它照样进样本
+        （`api/auth/login/route.ts:69-73`）
   - [ ] 改 `ip_trust_mode` 后**最多 60 秒**（其它实例的缓存 TTL）才全站生效，`/api/ping` 会晚一拍

@@ -69,8 +69,14 @@ JWT 是**无状态**的：验签只证明「这是我们签发的」，**证明�
 那兑换码就是凭空印钱，印多少取决于生成了多少张、发给了谁。
 
 现在 `/admin` 改限额有一道硬校验（`checkAllocation`：**所有用户限额之和 ≤ 剩余估算余额**），
-兑换码这条路**必须复用同一道校验**，不能另开一个入口绕过它。
-否则会出现「后台改限额改不上去，但换个兑换码就加上去了」——两条路口径不一致。
+兑换码这条路**必须在签发时复用它**（见下面「余额的两道检查」），不能另写一套余额口径。
+
+> ⚠️ **但兑换那一刻不跑 `checkAllocation`。** 这一条被 2026-12-03 的爱发电实践修正过：
+> 爱发电入账（`relay_afdian_credit_order`）**只做 CAS + 原子加额度，不查余额**——
+> 钱已经收到，不能因为「估算余额不够」把用户的充值卡住（详见
+> [../AFDIAN.md](../AFDIAN.md#幂等与并发) 的「入账不查余额」）。
+> 兑换码是同一条充值路径，口径必须一致：**签发时把关，兑换时只兜底**。
+> 早期写的「兑换时也跑同一道硬校验」已作废——那会让「发了码兑不了」。
 
 ## 已定的设计（对应上面的需求）
 
@@ -224,7 +230,8 @@ create table if not exists public.relay_redeem_codes (
 两种解法，建议用第一种：
 
 1. **用数据库原子自增**：`update relay_users set credit_limit_usd = credit_limit_usd + N where id = ?`。
-   现成入口是 `quota.ts` 的 `addUserLimit(userId, delta)`（原子 RPC，已写好、目前无业务调用）。
+   现成入口是 `quota.ts` 的 `addUserLimit(userId, delta)`（原子 RPC，已写好、目前无业务调用；
+   底层就是迁移 20261210 建的 `relay_credit_limit_add`）。
    **加额度时不要跑 `checkAllocation`**：兑换码和爱发电入账同口径——钱已经收了、
    先垫资后补仓，用户兑换属于充值路径，不能因为估算余额不够被卡；
    余额校核只在管理员手动分配额度时做（见 [../QUOTA.md](../QUOTA.md) 与 [../AFDIAN.md](../AFDIAN.md)）。
@@ -327,7 +334,7 @@ create table if not exists public.relay_redeem_codes (
 | 码的记录 | **新表 `relay_redeem_codes`** | 长期留存：密文 + 哈希、面额、状态、生成人、兑换人、时间。见上面「存储」一节 |
 | 查看明文（管理员） | `api/admin/redeem/<id>/reveal`，GET | 单条解密，返回完整码。**必须留日志**：谁、何时、看了哪张 |
 | 防重用锁 | Redis `redeem:<sha256(码)>`，`SET NX EX 2592000` | 只做原子占位，不放业务数据 |
-| 迁移 | 新文件 `supabase/migrations/20261206_redeem_codes.sql` | ~~先跑迁移再部署~~，这次吸取上次教训：迁移**必须**先跑 |
+| 迁移 | 新文件 `supabase/migrations/<下一个可用编号>_redeem_codes.sql` | ~~先跑迁移再部署~~，这次吸取上次教训：迁移**必须**先跑 |
 | 加额度 | `lib/quota.ts` 的 `addUserLimit()`（原子自增，**不校核余额**） | 见上面「竞态点」 |
 | 限流 | 按用户 | 兑换接口是登录后接口，仍要挡刷码 |
 | 审计 | 复用 `relay_redeem_codes` 的 `used_by` / `used_at` | 不再另开表：兑换记录本身就是审计，同一份数据不要存两处 |
@@ -356,7 +363,7 @@ SETTINGS_SECRET=...          # ★ 必须单独配，且永远不要改（见上
 
 1. 确认 `SETTINGS_SECRET` 已配；
 2. 确认 `REDIS_URL` 已配，且能连通；
-3. **先跑迁移** `20261206_redeem_codes.sql`；
+3. **先跑迁移** `<下一个可用编号>_redeem_codes.sql`；
 4. 再部署代码。
 
 > 第 3 步不能省。上一次封禁功能就是「代码先上、迁移没跑」，
@@ -367,7 +374,7 @@ SETTINGS_SECRET=...          # ★ 必须单独配，且永远不要改（见上
 - [ ] 线上 Vercel 环境变量里有 `SETTINGS_SECRET`，且**不是**空值
       （本地 `.env.local` 已配，但线上的要单独确认——两边不是一份）
 - [ ] `REDIS_URL` 已配，并且在 Vercel 那边能连通（本地能连不代表线上能连）
-- [ ] `20261206_redeem_codes.sql` 已在 Supabase **执行完**，
+- [ ] `<下一个可用编号>_redeem_codes.sql` 已在 Supabase **执行完**，
       用 `\d relay_redeem_codes` 能看到表
 - [ ] 以上都确认之后，才推代码部署
 - [ ] 部署后手工验一遍：生成一张 $1 的码 → 自己兑换 → 额度加了 → 列表显示「已使用」
@@ -386,4 +393,7 @@ SETTINGS_SECRET=...          # ★ 必须单独配，且永远不要改（见上
 > **余额检查两道**：签发时把关（不够就不给生成）、兑换时兜底（不够就报错让他找管理员，
 > 且**不能把码核销掉**）。余额是实时变的，两道缺一不可。
 >
-> **加额度必须原子自增 + 总额校核**，否则并发下会丢钱或凭空印钱。
+> **加额度必须原子自增**（并发下 read-modify-write 会丢钱）。
+> 但**入账路径本身不跑 `checkAllocation`**——钱已经收了，先垫资后补仓；
+> 总额校核只在管理员手工分配额度时做，签发时另做一次「够不够」的预检（见「余额的两道检查」）。
+> 口径与 [../AFDIAN.md](../AFDIAN.md#幂等与并发) 一致。

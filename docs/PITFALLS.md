@@ -6,10 +6,14 @@
 **鉴权判断错字段 = 全站放行（2026-12-01 真实踩过）**。`requireApiAdmin` 返回
 `{ user, error }` 时，非管理员分支 `user` 有值；所有接口写 `if (!user) return error!`，
 条件不成立 → 403 被丢掉 → 普通用户能读改管理员设置、能改充值额。16 个接口都是这个写法。
-现在 `AuthResult` 是判别联合，`if (error) return error;` 是唯一正确写法，写错编译不过。
+现在 `AuthResult` 是判别联合（`src/lib/apiAuth.ts:51-53`），`if (error) return error;`
+是唯一正确写法，写错编译不过。**已修（2026-12-01）**，这条留着是因为「多一种放行方式就多一处能漏」
+这个教训还在——`apiAuth.ts` 现在只认会话 Cookie 一种身份。
 
 **页面关了不等于功能关了**。关闭注册时先改了 `/register` 页面成提示页，
 但 `POST /api/auth/register` 一行没动，直接 `curl` 还是能自助注册。功能开关要落在接口上。
+**已修**：现在 `src/app/api/auth/register/route.ts` 只回 400「注册已关闭，请联系管理员开通账号」，
+建号唯一入口是管理员。（这条坑没有代码兜底，改注册相关的东西时按接口去验，不要只看页面。）
 
 **本地跑服务会连生产数据库（2026-12-01 真实踩过）**。`.env.local` 里的
 `SUPABASE_URL` 指向的就是线上那个 Supabase 库——本地起 `next start` 既是「测试」，
@@ -22,53 +26,90 @@
   否则加解密对不上（或者干脆别在本地读写 `relay_settings`）；
 - 真要隔离就另建一个 Supabase 测试项目，别拿生产库练手。
 
+（2026-12-04 补）**这条没有代码防护**（`src/` 里没有任何「本地 / 生产」区分逻辑），
+全靠人记住。另外注意：没配 Supabase 时限流会自动退回**进程内**计数
+（`ratelimit.ts:237`），所以本地空库跑出来的限流结果不代表线上的多实例行为。
+
 **Vercel Hobby 函数上限 5 分钟**（官方文档写明 300 秒）。正常 LLM 调用远到不了，但如果接了特别慢的模型要留意。
+（2026-12-04 补：转发路由自己设了 **290 秒**硬超时，`[...path]/route.ts:502` 的
+`AbortSignal.timeout(290_000)`——改这个值时别超过平台上限，否则连接被平台先掐断，
+日志里只剩一条意义不明的 504。）
 
 **流式调用的统计要兜底**。上游 SSE 有时在最后几个分片里带 `usage`，有时压根不带
 （实测 `claude-sonnet-5-5` 就不带）。所以：
 
-1. 转发时给流式请求补 `stream_options.include_usage: true`（客户端自己传了就不动），
-   让上游把 usage 回出来，token 才统计得到；
+1. 转发时给流式请求补 `stream_options.include_usage: true`（客户端传了 `false` 也**强制覆盖**，
+   见下一条「拿不到用量就是免费通道」），让上游把 usage 回出来，token 才统计得到。
+   **只对 `/v1/chat/completions` 注入**（`[...path]/route.ts:452` 的 `reqPath === CHAT_PATH`）——
+   `/v1/messages`、`/v1beta/*` 不认这个参数，硬塞可能直接 400；它们靠自己的流式 usage
+   和 `stream.ts` 的多格式解析拿到 token；
 2. `src/lib/stream.ts` 用 `tee()` 复制一条流旁路嗅探，不影响返回给客户端的字节流；
 3. **不管有没有嗅到 usage 都记一行**——拿不到就只留空 token，绝不能整条丢掉，
    否则那次调用会在控制台上凭空消失（这个坑真踩过）；
 4. 写库放在 Next 的 `after()` 里，响应（含流）结束后还能跑完，不被 Vercel 提前掐掉。
 
-**写库失败不能影响转发**。`recordUsage` 全包了 try/catch，Supabase 挂了最多丢统计，不会让请求失败。
+**写库失败不能影响转发**。`recordUsage`（`src/lib/usage.ts:145`）和它的上层 `trackCall`
+全包了 try/catch，Supabase 挂了最多丢统计，不会让请求失败。
 
 **同类查询写两遍 = 迟早漏一处（2026-12 真实踩过）**。给「用量限额」写
 `spentByUser` 时，按用户查密钥 id 的 SQL 又在 `quota.ts` 里写了一版——
 `usage.ts` 的 `buildScope` 早就有一份一模一样的。两份都在就得同步改，
 漏一处就是「用量页看到的是自己的、限额算的是别人的」。现在收归 `keys.ts` 的 `keyIdsOfUser`。
-**判断逻辑同理**：`spent >= limit` 一度在三个地方各写一遍，现在只有 `quota.ts` 的 `isOverLimit`。
+**判断逻辑同理**：`spent >= limit` 一度在三个地方各写一遍，现在只有 `quota.ts:194` 的 `isOverLimit`。
+（2026-12-04 再补一刀：`usage.ts` 的报表明细**也**从「按现存密钥 id 筛」改成了按 `relay_usage.user_id` 筛，
+见 `scopeFilterIds`——同一条「密钥是入口不是归属」的教训，这次踩在了**展示侧**：
+删掉一把用过的 key 后，那批记录在用户自己的用量页里凭空消失。）
 
 **PostgREST 不翻页会静默截断（这个是拿钱做判断，尤其危险）**。`quota.ts` 第一版用
 `.limit(50_000)` 一次取回金额求和——数据一多就少算，少算 = 让人白花超支。
 现在用 `.order("id").range(from, to)` 一页页翻，`.range` 是闭区间所以 `to = from + 页大小 - 1`。
 `pricing.ts` 早就因为同样的原因踩过一次（单价表 500+ 条只读到前 500）。
 
+**现在的实现覆盖到哪些地方**（2026-12-04 核对）：`quota.ts:50-51` 的 `PAGE_SIZE` / `HARD_CAP`、
+`meter.ts:79` 的 `ALLOC_PAGE_SIZE`、`billing.ts:63` 的 `CHARGE_PAGE_SIZE` 三处都是同一个写法。
+**翻页循环有三个容易写错的地方，缺一个就会静默漏钱**：
+① 结束条件用「**读到空页**」，不是「这页不满一页」；
+② 步进用「**实际拿到的行数**」（`from += rows.length`），不是写死 `PAGE_SIZE`——
+否则服务端 max-rows 比 PAGE_SIZE 小时会跳过中间一整段；
+③ 必须 `.order("id")`，否则翻页会重复 / 漏。
+
 **自定义请求头曾经明文落库（2026-12 真实踩过）**。`settings.ts` 只对白名单里的键加密，
 新加的「请求头」键没登记进去，JSON 里全是密钥却按明文存了。同一个坑还导致一次奇怪的 bug：
 测试时手工按加密格式写入，读取时却按明文解析，最后上游收到一个叫 `v1` 的头（密文的第一段）。
 **新增设置项时，先想清楚它要不要加密、要不要登记进 `SECRET_KEYS`。**
+（2026-12-04 现状：`SECRET_KEYS` 是 `settings.ts:55-60` 的 4 个键——上游密钥、自定义请求头、
+爱发电 token、`origin_verify_key`。最后一个正是靠这条坑的教训才登记进去的。）
 
 **「待定」永远挂着 = 结算逻辑漏了一类记录（2026-12 真实踩过）**。控制台有 5 条记录一直显示「待定」，
 查库发现是 `status=200` 但 token 全是空的。原因是两处筛选各管一半：
 `settleFailed` 只处理 `status >= 400`，`loadPending` 只处理**有 token** 的——
 两边都不认「成功但没 token」，这些记录就成了永久孤儿，还把「+N 待定」计数撑高。
 **定这类规则时要反问一句：两个分支的并集覆盖了所有记录吗？** 现在合到 `settleFailed` 里统一收口。
+**已修（2026-12-02）**，而且后来还有一次**反向踩坑**（值得连着记）：
+2026-12-04 的复核发现，`loadPending` 一度加减了 `.eq("path", CHAT_PATH)`，
+看似「只结算对话路径更安全」，实际把 `/v1/messages`、`/v1/responses` 这些**有 token 的非 chat 调用**
+排除在外，它们永远结算不了。正确口径是「按**有没有可结算的金额来源**（token 或估算）筛，不按路径筛」
+（`meter.ts:620-632`）。同一类错误的两次表现：一次是**漏了并集**，一次是**多加了过滤条件**。
 
 **点了没反应 ≠ 按钮坏了，可能是在等上游（2026-12 真实踩过）**。改限额要查上游算余额，
 `fetchUsage` 默认超时 20 秒。那 20 秒里按钮只是变灰、文字不变，人的判断就是「没反应」。
 两件事都要做：**给慢操作设可见的进行中状态**，以及**别让非关键的外部查询拖住主流程**
 （超时 → 按「未知」处理，让人先拿到结果）。
+**已修**：`budget.ts` 的 `remainingBudget()` 用 3 秒 fetch 超时 + 5 秒外层硬时限两道保险，
+到点就返回「未知」，不再让改限额卡 20 秒。
 
 **`AbortSignal.timeout` 不等于请求立刻结束**。它只保证「我们不再等了」，
 底层 socket 的收尾（尤其建连卡死时）仍可能拖住事件循环，外面测出来照样慢好几秒。
 要真正掐时间，得**同时**把超时传进 `fetch` 和在外面 race 一个硬时限。
 另外 `Promise.race` 里那个 `setTimeout` 用完记得 `clearTimeout`，不然请求一多就攒一堆待触发定时器。
+**已按这样实现**：`budget.ts` 的 `remainingBudget()` 是「传超时给 fetch + 外面 race 硬时限 +
+`finally` 里 `clearTimeout`」的完整版；`[...path]/route.ts:502` 给上游调用设了 290 秒硬超时。
+⚠️ **反例还在**：`lib/upstream.ts:50` 的 `fetchUpstreamUsage` **只**传了 `AbortSignal.timeout`，
+既没有外层 race、也没有 `clearTimeout`（它根本没用定时器）——
+也就是说「拿不到上游响应时会拖住事件循环好几秒」这个问题，**在那一层仍然存在**，
+只有走 `budget.ts` 的调用方被保护到了。
 
-**Route Handler 里不能引用 `react-dom/server`（2026-12 真实踩过）**。想在 `[...path]/route.ts`
+**Route Handler 里不能引用 `react-dom/server`（2026-12 真实踩过，已修）**。想在 `[...path]/route.ts`
 里渲染一个 React 组件当 404 页面，写了 `renderToStaticMarkup`，`next build` 直接拒绝：
 
 ```
@@ -79,16 +120,28 @@ You're importing a component that imports react-dom/server.
 别只看类型检查过了就放心。解决办法：把页面内容抽成纯字符串
 （`src/app/_components/notFoundPage.ts`），组件和 route handler 各取所需。
 
+> **现状**：`[...path]/route.ts` 只 import `notFoundDocument`（纯字符串），**没有任何 React 引用**，
+> 这条坑的**症状已经不可能再现**。但它背后的规矩仍然有效，而且**换了一个方向继续存在**：
+> `src/app/_components/session.ts:6` 记录了同族的坑——客户端组件里 import 服务端模块
+> 会炸成 `"You're importing a component that needs next/headers"`。所以「route handler / 客户端组件
+> 里别乱 import」这条要一直留着，验证手段仍然是 `pnpm build`（tsc 拦不住）。
+
 **重命名路径后记得重新核对相对导入**。`notFoundPage.ts` 建在 `_components/` 里，
 却写了 `from "./_components/styles"`，编译报 `Module not found`。
 移动文件时，`./x` 和 `../x` 这种相对导入最容易出错，而且报错信息指向的是**引用方**不是定义方，
-要按 import trace 往上找。
+要按 import trace 往上找。**已修**：`notFoundPage.ts` 现在写的是 `from "./styles"`，
+`_components/styles.ts` 就在同一个目录，编译正常。
 
 **别在 Next.js Route Handler 里指望「头名严格区分大小写」**。`Request.headers` 是标准 `Headers`，
 会把头名归一化成小写、同名头合并成 `"a, b"`（`Authorization` 也被归一化成小写 `authorization`）；
 原始头名只在 undici 的 `#private` 字段里，
 没有公开访问器。想做「只认一种写法」只能靠「**只有这一条路**」（现在是 `Authorization`），
 而不是靠大小写比较——后者在运行时根本做不到。
+
+> **精确一点说**：「只有这一条路」指的是**头**。转发鉴权其实还有**第二条入口**——
+> URL 首段 `/sk-oly-xxx/v1/...`（`[...path]/route.ts:184-186`，老 curl 用法）。
+> 它对安全没有影响（密钥本来就在 URL 里，只是换了个位置），但**写测试时别漏**：
+> 只测「无 Authorization 头 → 401」会把这条路径误判成已关闭。
 
 **Supabase 免费项目 7 天不活动会暂停**。只要还在调 relay 就不会触发；长期不用的话被暂停了，要在控制台里点一下恢复。
 
@@ -116,11 +169,20 @@ catch-all 转发 `/v1/messages` 时只认 OpenAI 的 token 字段；客户端中
 `migrations/20261205` 给 `relay_users` 加了 `status`，但全量 `schema.sql` 没同步，而
 `users.ts` 的每条查询都 select 它。新库只跑 `schema.sql` 就没有这一列，登录/会话全挂。
 **加列时两处一起改**：迁移管老库，schema 管新库，缺一不可。
+**已修**：`supabase/schema.sql:113-116` 现在同时有 `status`（含 check 约束）和 `session_version`。
+**没法靠代码兜住**：`userStatus.toStatus()` 对认不出的值**故意**返回 `active`（防止迁移没跑就全员被拦），
+所以「漏了迁移」在封禁这条路上**不会报错、只会静默失效**——
+判断有没有漂移只能自己对照 `schema.sql` 和 `migrations/`。
 
 **自签 Cookie 默认撤不掉（2026-12-02 修过）**。HMAC 签名只能证明「是我们签的」，
 证明不了「现在该不该有效」。改密码、管理员踢人、用户自己登出，旧 Cookie 照样能用满 7 天。
 现在账号上带 `session_version`、签进 Cookie、回库比对，版本 +1 就让所有旧会话作废。
 **任何「无状态会话」都要想清楚撤销路径**，不能只靠过期时间。
+**已修（2026-12-02）**：`auth.ts` 的 `signSession` 把 `v`（会话版本）签进 Cookie，
+`session.ts:42` 回库比对。补两条当时没写清的现状：
+① **封禁不走版本号**——`session.ts:39` 每次回库都查 `isBanned`，所以解封后旧 Cookie 会「复活」；
+② 查库失败时 `session.ts:55` 退化成「信任签名 + `status: "active"`」，**这段窗口里封禁也拦不住**。
+这两条都是有意取舍，改动这里时别把任何一条当成 bug 顺手「修」掉。
 
 **审计日志不能记密钥（2026-12-02 定的红线）**。审计表是给多人查、导出、备份的，
 密码 / 上游密钥 / 请求头值一旦写进 detail，等于凭空多一个长期泄露面。
@@ -128,7 +190,8 @@ catch-all 转发 `/v1/messages` 时只认 OpenAI 的 token 字段；客户端中
 
 **数据库限流别用在攻击面路径上（2026-12-02 定，2026-12-03 部分推翻）**。跨实例精确限流需要
 共享计数（表 + RPC），但「无效密钥」「登录」恰恰是攻击者最容易打的入口——让它们每次失败都写
-数据库，等于帮对方放大压力。
+数据库，等于帮对方放大压力。**原始结论已不成立**（见下面的 2026-12-03 修正），
+这段保留只是为了记住当初的判断和它错在哪。
 
 > **2026-12-03 修正**：这条对「登录」不再成立，见下面「进程内限流在 Vercel 上等于没有」。
 > 结论变成：**「无效密钥」继续留在进程内**（它防的是量级、每次失败都写库确实亏）；
@@ -153,10 +216,19 @@ oly / administrator / relay / demo 这些通用名轮着刷登录，**17 分钟 
 Vercel 上就别指望它精确。现在的做法：`ratelimit.hitLoginRateLimit` 走数据库共享 RPC，
 两个桶（用户名 + IP）**都先计数再判断**（否则攻击者每个名字打满就能让 IP 桶永远是 0）。
 
+> **2026-12-04 核查到的现状**（这条最容易在文档里留旧说法）：
+> - 走共享计数：已验证密钥的转发（`relay:key:<id>` / `relay:global`）、`/api/balance`、登录双桶；
+> - 仍走进程内（`hitRateLimit` → `ratelimit.ts:82` 的 `hitRateLimitMemory`）：**只有「无效密钥」**
+>   （`relay:invalid-key`）；
+> - **两条会静默退回进程内的路**：① RPC 失败（`ratelimit.ts:259-263`，60 秒节流打一条日志）；
+>   ② **没配 Supabase**（`statsEnabled()` 为 false，`ratelimit.ts:237`）——本地空库跑时所有限流
+>   都是每实例各数各的。所以「我本地测过限流生效」不能拿去证明线上是全局精确的。
+
 **关于「按 IP 做限流键」的老结论也改了（2026-12-03 实测，2026-12-04 又改一次）**。文档原来写
 「不能按 IP 做键，因为 x-forwarded-for 可以伪造」。这在自建服务器上成立，但本项目跑在 **Vercel**，
 实测它会**覆盖**这个头：发 `X-Forwarded-For: 1.2.3.4` 或 `9.9.9.9, 8.8.8.8`，
-审计里记的都是真实 IP。所以 2026-12-03 的结论是「这里 IP 可信」。
+审计里记的都是真实 IP（注意：那次看的是 `relay_audit_log.client_ip`，审计的 IP 由 `logAudit()`
+自己取，不是登录路由算的那个）。所以 2026-12-03 的结论是「这里 IP 可信」。
 
 > **2026-12-04 再改**：那条结论的前提是「站点直接跑在 Vercel 上」，前置 Cloudflare 之后就不成立了
 > （见下面「CDN 前置后按首段取 IP」）。现在**不再由谁「实测过所以可信」来兜**，
@@ -169,10 +241,16 @@ Vercel 上就别指望它精确。现在的做法：`ratelimit.hitLoginRateLimit
 都是从**域名本身**拆出来的，不需要看代码。**别把「被扫」当成「有内鬼」去过度分析**。
 处置：限流（已做）+ Vercel 防火墙 IP 封禁（Hobby 免费版也支持，最多 10 条）。
 封禁命令要两步：`block` 只暂存草稿，必须 `publish` 才生效。
+**但别把它当成防线**：Vercel 防火墙封的是 IP，家宽动态 IP 重连就换了（`rules` 里也写了这一点），
+而且 2026-12-04 之后站点前置了 Cloudflare，**Vercel 侧看到的来源可能是 CF 节点**——
+按 IP 封禁前先确认哪一层的 IP 才是你想要的。真正的防线是限流 + scrypt + 零成功记录。
 
 **加列时 schema 和迁移要一起改（又踩了一次）**。`20261207` 加的 `session_version`
 如果只进迁移、不补 `schema.sql`，新库按 README 建完就会在登录时 500。
 迁移管老库、schema 管新库，两边少一处就是一次「新部署直接起不来」。
+**已修**：`schema.sql:116` 已有 `session_version integer not null default 0`。
+但同一个坑**在别的列上又出现过**（2026-12-12 的 `allocated_usd` / `baseline_initialized_at`）——
+所以这不是「补一次就永久解决」的问题，是每次加列都要走一遍的检查项。
 
 **CDN 前置后按首段取 IP，取到的是 CDN 节点 IP（2026-12-04 真实踩过，静默失效）**。
 用户给站点前置了 Cloudflare，取 IP 的代码一行没动、还是取 `x-forwarded-for` 的第一段。
@@ -191,23 +269,34 @@ Vercel 上就别指望它精确。现在的做法：`ratelimit.hitLoginRateLimit
   随**部署架构**变：Vercel 直接对外写的是真实 IP；前置 CF 后写的是 CF 节点；
   自建服务器上则是客户端自己能填的。代码里没有信息判断当前是哪种，只能猜，猜错就是这次。
 - **修法（2026-12-04）**：「信哪个头」改成**部署时声明**，代码照声明取，拿不到就不信：
-  1. 库里 `ip_trust_mode` ∈ `cloudflare` / `vercel` / `direct` / `none`，**未配置 = `none`**（fail-closed）；
+  1. 库里 `ip_trust_mode` ∈ `cloudflare` / `vercel` / `direct` / `none`，**未配置 / 非法值 = `none`**（fail-closed）；
   2. `cloudflare` 模式下只有 CF Transform Rule 注入的 `X-Relay-Origin-Key` 与库里
      `origin_verify_key`（加密存储）一致，才认 `CF-Connecting-IP`；否则退回 XFF
      ——防止「绕开 CF 直连、自己伪造 CF 头」；
   3. 拿不到可信 IP → `null`，登录退化成只按用户名限流（宁可少拦，不误封）；
   4. 外加一道自检：5 分钟内单 IP 占登录请求 **> 50% 且样本 ≥ 20** 打 `console.warn`，
      让下一次同类问题**至少有个信号**，不用再等人工排查。
-  配置步骤与三种模式各信任谁，见 [SECURITY.md](SECURITY.md) 的「[可信客户端 IP](SECURITY.md#可信客户端-ip2026-12-04)」。
-- **⚠️ 修法本身有两个能再次踩空的点**：
-  - `ip_trust_mode=cloudflare` 却**没配** `origin_verify_key`：代码判定「密钥没配 → 退回 XFF 首段」
+  配置步骤与**四种**模式各信任谁，见 [SECURITY.md](SECURITY.md) 的「[可信客户端 IP](SECURITY.md#可信客户端-ip2026-12-04)」。
+  模式全集是 `cloudflare` / `vercel` / `direct` / `none`，**`direct` 和 `none` 都返回 `null`**
+  （`direct` 是「明确声明这是直连、谁都不信」，`none` 是「没声明」），效果一样、语义不同，
+  写部署文档时别把它们混成一种。
+- **⚠️ 修法本身有三个能再次踩空的点**：
+  - `ip_trust_mode = cloudflare` 却**没配** `origin_verify_key`：代码判定「密钥没配 → 退回 XFF 首段」
     = CF 节点 IP = **原样的 bug 回来了**，同样静默。两项必须一起配，
     配完核对 `settings.ip_trust.origin_key_configured` 是不是 `true`。
   - 数据库抖动时 `getIpTrustMode()` 读不到 → 当 `none` → IP 桶临时关闭（只按用户名）。方向是「失效」不是「误封」。
+    机制是 `getSetting()` 读库失败**返回 `null` 但不删旧缓存**（旧值仍按自己的 60 秒 TTL 自然过期，
+    `settings.ts:213-219`），所以「抖动」与「缓存过期」叠在一起时，IP 桶关掉的窗口可以长过一个请求。
+  - **还有第三种配错方式**：密钥超过了 512 字符。后台接口只校验「≥ 8 位且不含空白」
+    （`api/admin/settings/route.ts:252-254`），照收；但取 IP 时 `readSecretHeader`
+    把超过 512 字符的头直接当「没给」（`clientIp.ts:85-90`），于是**恒定退回 XFF**。
+    后台显示 `origin_key_configured: true`，实际等于没配——和「没配密钥」同一个症状。
+    实际用 `openssl rand -hex 32`（64 字符）遇不到，但**手贴一段很长的东西**就会中招。
 - **口径：换部署架构时必须重新确认**。加 CDN、加自己的反向代理、迁出 Vercel、
   改 Vercel 的自定义域配置——**每一次都要重新问一遍「现在 XFF 首段是谁写的、
   `CF-Connecting-IP` 还在不在、要不要改 `ip_trust_mode`」**，然后用
-  `curl /api/ping` 看 `ipTrust` 对不对、同一台机器连登几次看 `client_ip` 是否稳定。
+  `curl /api/ping` 看 `ipTrust` 对不对、同一台机器连登几次看 `client_ip` 是否稳定
+  （看**审计**里 `auth.login` 的 `client_ip`；登录路由算出来的那个 IP 只用于限流和采样，不进审计）。
   「以前在 Vercel 上是好的」不能作为证据——这次翻车的正是这条推理。
   **任何「按请求头判断来源」的设计，都要有一个能看出它坏掉了的信号**，否则失效起来是无声的。
 
@@ -236,6 +325,10 @@ Vercel 上就别指望它精确。现在的做法：`ratelimit.hitLoginRateLimit
 - **别静默降级**：读快照时如果 `allocated_usd` 列不存在（迁移没跑），**不要**兜底成 0
   ——那等于悄悄回到旧公式，又开始分历史花费。现在直接报错、本轮不结算，错误信息里
   能看出缺哪一列。
+  ⚠️ **补一句边界，免得被 `?? 0` 误导**：`readSnapshot()` 里对读到的值写的是
+  `Number(data.allocated_usd ?? 0)`（`meter.ts:111`）。它**只**处理「列存在但值为 null」，
+  「列不存在」是 `select` 那一步直接报错，**不会**被这句话吞掉，所以上面的结论仍然成立。
+  但这也说明：想「照抄一行 `?? 0` 把缺列兜住」很容易，改这里时别图省事。
 - **一对基线必须同一时刻采样（2026-12-04 复核抓到的 P0）**。修法第一版把「初始化」
   写进了迁移 SQL：只把 `allocated_usd` 填成当时的 `sum(cost_usd)`，`used_usd` 留着
   **上一次管理员刷新账单时**采到的旧值。两个时间点之间（旧采样 → 迁移）的上游花费
@@ -244,9 +337,10 @@ Vercel 上就别指望它精确。现在的做法：`ratelimit.hitLoginRateLimit
   教训：**成对出现、用于求差的两个数，必须同一时刻采样**。SQL 迁移拿不到上游当前
   累计（要调上游账单接口），所以初始化只能放在服务端：读到 `baseline_initialized_at`
   为 null 时，用**刚查到的上游值 + 此刻的本地累计**同刻写入，本轮不分配。
-  迁移只加列、不填基线。
+  迁移只加列、不填基线。（代码现状：`meter.ts:276-300` 用刚查到的 `used` + 此刻的 `sumAllocated()`
+  同刻写 `used_usd` / `allocated_usd` / `baseline_initialized_at`，本轮返回 0 budget。）
 
-**没配单价的记录不该无限期等管理员刷新账单，均分也不该没有上限（2026-12-04 修）**。
+**没配单价的记录不该无限期等管理员刷新账单，单条金额也不该没有上限（2026-12-04 修）**。
 两个问题都在同一条链上：
 
 - **只等管理员 = 用户一直看到「待定」**。以前调用结束后的结算传 `includeDelta: false`，
@@ -255,10 +349,35 @@ Vercel 上就别指望它精确。现在的做法：`ratelimit.hitLoginRateLimit
   做差值结算，用 **5 秒短超时**（`DEGRADED_FETCH_TIMEOUT_MS`），查不到就本轮不做差值分配、
   下一轮再试。**按需降级**：有单价的正常调用 `unpriced` 为空，不会多发一次上游请求。
   但上游计费延迟或查询失败时，记录仍可能短暂「待定」——这不是永久状态。
+  **还有两个补充细节（2026-12-04 核对 `meter.ts`）**：
+  ① 只有**权重 > 0**（有 token，或按估算折算）的待结算记录才触发查上游，
+  纯估算、权重为 0 的记录不会让每笔调用都去打上游；
+  ② 降级路径还有 **30 秒冷却**（`DEGRADED_FETCH_MIN_INTERVAL_MS`），是**进程内**变量——
+  Vercel 多实例时每个实例各算各的，全站实际查上游频率 ≈ 实例数 / 30 秒；
+  管理员主动刷新账单不传冷却，永远实时查。
 - **均分没有上限 = 异常 budget 全塞给单条**。那次事故里 budget 混进了上游历史花费，
   分配规则又是「budget / 条数」，4 条记录每条被塞 $3.78。现在按 `prompt + completion`
-  **token 占比**分配，并给单条加 **$2** 上限（`DELTA_MAX_PER_ROW_USD`）。
-  **超过上限的部分本轮直接丢弃、不写进任何记录**（基线照样推进，会打 warn）——
-  宁可少记，也不给单条一个离谱金额。
+  **token 占比**分配，并给单条加 **$2** 上限（`DELTA_MAX_PER_ROW_USD = 2`）。
+- **$2 上限是「单条封顶」，不是「本轮截断」——余量会顺延给后面的记录**（`meter.ts:356-378`）。
+  一条记录按占比算出来超过 $2 时，**它这条只记 $2**（打一条 `console.warn`），
+  省下的那部分留在 `rest` 里，**继续分给后面的记录**；循环里 `rest -= amt` 扣的是截断后的值，
+  所以余量不会丢。**真正被丢弃的只有整轮分完之后还剩的那点零头**：
+  `rest > MIN`（`MIN = 0.000001`）时才打一条
+  `本轮 delta 有 X 美元受单条上限限制未分配`，那部分不写进任何记录、也不留到下一轮
+  （基线已经按本轮 `used_now` 推进，`meter.ts:409-413`）。
+
+  > **别按「2 + 丢弃 8」去理解**。举例：4 条待结算记录、budget $10、
+  > 按 token 占比算出来第 1 条该拿 $8 → 它只记 $2，剩 $8 继续往后分；
+  > 若后面几条都用不满上限，实际是**4 条各拿 $2、合计 $8**，只有最后剩下的零头被丢。
+  > 换句话说上限限制的是**单条金额**，不是「本轮总额」。
+  >
+  > 唯一的例外是**最后一条**：它 `amt = rest`（吃掉舍入余量），如果这条自己的占比金额
+  > 就超了 $2，截断后剩余的 `rest` 就没地方可去了——这是「整轮末尾零头」最常见的一种。
+  > 警示保留：**上限是安全阀，宁可少记，也不给单条一个离谱金额**；
+  > 只是「少记」发生的位置是**整轮末尾**，不是每超一条就丢一段。
 - **定分配规则时反问一句**：当输入来自外部、可能离谱时，分配器有没有自己的安全阀？
   是把异常值分出去、还是截断？截断后剩下的钱去哪了，要在注释和文档里写清楚。
+- **还有一个已知的窄窗口（`meter.ts:384-390` 注释里写明的）**：并发结算时「先写基线、再写记录」，
+  如果两条路径同时结同一批记录、其中一条以**不同金额**（配了单价 / 7 天估算转正）抢先结掉，
+  基线里已经扣掉的差额会变成「幻影预算」分给别的 unpriced 记录——窄窗口的小额多记，
+  已知局限，不是 bug。改结算顺序前先看那段注释。

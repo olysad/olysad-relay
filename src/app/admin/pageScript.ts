@@ -59,6 +59,148 @@ function renderStatus() {
 
   // 爱发电充值（收费管理 Tab）。user_id 完整回显、token 只给打码状态
   renderAfdian();
+
+  // 可信客户端 IP（网站设置 Tab，2026-12-04 加）
+  renderIpTrust(s.ip_trust);
+}
+
+/**
+ * 可信客户端 IP 块的状态渲染。
+ *
+ * 数据来自 settings.ip_trust（{ mode, configured, origin_key_configured }）：
+ *   - mode 是**解析后的生效值**（库里没配 / 配了乱码都落到 none）；
+ *   - configured 区分「没配」和「配成了 none」——后者不该提示人去配；
+ *   - origin_key_configured 只有布尔，界面**绝不能**显示密钥本身或任何打码预览
+ *     （见 settings.ts 的注释：泄露一点就够缩小试错空间）。
+ *
+ * 下拉框的 value 用「库里的原值」语义：没配过就选中空选项，避免把 none 当成
+ * 「已显式配成 none」，导致保存时静默写进一个值。
+ */
+function renderIpTrust(info) {
+  const it = info || {};
+  const mode = it.mode || 'none';
+  const configured = it.configured === true;
+  const keyOk = it.origin_key_configured === true;
+
+  const el = $('ip-trust-state');
+  if (el) {
+    // 生效模式 + 两项各自的配置状态。
+    // 「没配」和「配成 none」要分开说：前者要提示去配，后者是管理员有意关掉的。
+    let html = '<span class="badge ' + (mode === 'none' ? 'off-badge' : 'ok-badge') + '">' +
+      esc(mode) + '</span>';
+    if (!configured) {
+      html += '<span class="dim">（库中没有配置，IP 桶关闭）</span>';
+    }
+    html += '<span class="dim">· 共享密钥：</span>' +
+      (keyOk
+        ? '<span class="badge ok-badge">已配置</span>'
+        : '<span class="badge off-badge">未配置</span>');
+    el.innerHTML = html;
+  }
+
+  // 下拉只反映「库里配过什么」；没配过就留空选项，不改动它
+  const sel = $('f-ip-mode');
+  if (sel) sel.value = configured ? mode : '';
+
+  // 提示 / 警告
+  const note = $('ip-trust-note');
+  const err = $('ip-trust-err');
+  if (err) err.textContent = '';
+  if (note) {
+    if (mode === 'cloudflare' && !keyOk) {
+      // 最危险的组合：有意漏配会静默退回 XFF，等于原来的 bug 原样回来
+      note.innerHTML = '<b style="color:#b42318">⚠️ 已选 cloudflare 但共享密钥没配</b>：' +
+        '这时无法区分真假 CF 头，会退回按 X-Forwarded-For 首段取 IP，' +
+        '也就是 CF 节点 IP —— <b>IP 限流等于没修</b>。请把密钥也配上。';
+    } else if (mode === 'cloudflare') {
+      note.textContent = 'cloudflare 模式已就绪：只有带了正确 X-Relay-Origin-Key 的请求才认 CF-Connecting-IP。';
+    } else if (mode === 'none') {
+      note.textContent = configured
+        ? '已显式关闭：不取客户端 IP，登录限流只按用户名。'
+        : '未配置：不取客户端 IP。前置了 CDN 的话请选对应模式。';
+    } else {
+      note.textContent = '';
+    }
+  }
+}
+
+/** 保存取 IP 模式：只提交下拉当前选中的值（空 = 不改动） */
+async function saveIpMode() {
+  const sel = $('f-ip-mode');
+  const v = sel ? sel.value : '';
+  if (!v) {
+    tip('先在下拉框里选一个模式。', 'info');
+    return;
+  }
+  await postIpTrust({ ip_trust_mode: v }, '取 IP 模式已保存为 ' + v + '。');
+}
+
+/** 保存 CF 共享密钥：留空 = 不修改 */
+async function saveOriginKey() {
+  const inp = $('f-origin-key');
+  const v = inp ? inp.value.trim() : '';
+  if (!v) {
+    tip('密钥是空的，没有要保存的改动。', 'info');
+    return;
+  }
+  // 和后端（api/admin/settings 的 origin_verify_key 分支）保持**完全一致的**粗检：
+  // 至少 8 位、不含空白。后端只查这两条，前端不要多查（否则后端能存的值前端存不进去）。
+  if (v.length < 8) {
+    tip('密钥太短（至少 8 位），检查是否粘贴完整。', 'err');
+    return;
+  }
+  if (/\s/.test(v)) {
+    tip('密钥不能含空格或换行（用 openssl rand -hex 32 生成）。', 'err');
+    return;
+  }
+  await postIpTrust({ origin_verify_key: v }, 'CF 共享密钥已保存。');
+  if (inp) inp.value = '';
+}
+
+/** 清除 CF 共享密钥：二次确认后发空串 */
+async function clearOriginKey() {
+  if (!confirm('确定清除 CF 共享密钥？\n\n清除后 cloudflare 模式无法校验「请求确实过了 CF」，' +
+    '会退回按 X-Forwarded-For 首段取 IP（等于 IP 限流失效）。\n\n确定清除？')) return;
+  await postIpTrust({ origin_verify_key: '' }, 'CF 共享密钥已清除。');
+}
+
+/**
+ * 统一的 POST 入口：只发传进来的那几个字段，其余字段后端保持不动
+ * （后端用 !== undefined 判断，所以传空串才是「清除」，不传就是「不动」）。
+ */
+async function postIpTrust(payload, okMsg) {
+  const btnIds = ['save-ip-mode', 'save-origin-key', 'clear-origin-key'];
+  btnIds.forEach(id => { const b = $(id); if (b) b.disabled = true; });
+  tip('保存中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      const errEl = $('ip-trust-err');
+      if (errEl) errEl.textContent = '保存失败：' + (e.error || res.status);
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderIpTrust((last.settings || {}).ip_trust);
+    // 选 cloudflare 但密钥没配时，后端会带回提示；这里再确认一次状态
+    const it = (last.settings || {}).ip_trust || {};
+    if (it.mode === 'cloudflare' && !it.origin_key_configured) {
+      tip(okMsg + ' 但共享密钥还没配，IP 限流仍不生效。', 'err');
+    } else {
+      tip(okMsg, 'ok');
+    }
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    btnIds.forEach(id => { const b = $(id); if (b) b.disabled = false; });
+  }
 }
 
 /* ================= 模型单价明细 ================= */
@@ -1040,7 +1182,8 @@ async function clearAllHeaders() {
   await saveHeaders();
 }
 
-const btns = ['save-key', 'save-hdr', 'clear-key', 'clear-hdr', 'hdr-add'];
+const btns = ['save-key', 'save-hdr', 'clear-key', 'clear-hdr', 'hdr-add',
+  'save-ip-mode', 'save-origin-key', 'clear-origin-key'];
 function setBusy(b) { btns.forEach(id => { $(id).disabled = b; }); }
 
 /** 保存：只把「填了新内容」的字段带上；没填的不发，避免误清空 */
@@ -2291,10 +2434,19 @@ function init() {
 
   });
 
-  /* ---- 网站设置：上游密钥 + 请求头 ---- */
+  /* ---- 网站设置：上游密钥 + 可信 IP + 请求头 ---- */
   safeInit('网站设置', () => {
   $('save-key').addEventListener('click', save);
   $('clear-key').addEventListener('click', () => clearField('aihubmix_api_key', '上游密钥'));
+
+  /* ---- 可信客户端 IP（2026-12-04 加）---- */
+  $('save-ip-mode').addEventListener('click', saveIpMode);
+  $('save-origin-key').addEventListener('click', saveOriginKey);
+  $('clear-origin-key').addEventListener('click', clearOriginKey);
+  // 密钥框回车 = 保存，和别处的输入习惯一致
+  $('f-origin-key').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveOriginKey(); }
+  });
 
   /* ---- 请求头 ---- */
   $('hdr-add').addEventListener('click', () => {

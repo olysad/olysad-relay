@@ -74,8 +74,11 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 >    - `Place at` 选一个（必填，不填存不下）
 >    - **最后一定要点 Deploy / 保存并部署**——Transform Rules 是「保存」和「部署」两步，
 >      只保存不部署不生效，这是最常见的坑。
-> 3. 写入后台配置。⚠️ **`/admin` 页面目前没有这两个字段的输入框**（分步实施的取舍：
->    先落接口、界面留到后续），所以要用 `POST /api/admin/settings` 写：
+> 3. 写入后台配置。**2026-12-04 起有界面了**：登录 `/admin` →「网站设置」Tab →
+>    「可信客户端 IP」小节，下拉选 `cloudflare`、密钥框粘贴第 1 步那串，分别点保存。
+>    界面直接显示当前生效模式、共享密钥配没配；**选了 cloudflare 却没配密钥会当场报警**。
+>
+>    命令行方式仍然可用（应急 / 脚本化时用）：
 >
 >    ```bash
 >    # 先在浏览器登录 /admin，从开发者工具复制 relay_session Cookie
@@ -172,8 +175,10 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 >    改单价、应用费率、登录与强制下线全部留痕（表 `relay_audit_log`，
 >    管理页「审计」Tab 可查）。**不记**密码、上游密钥、请求头值。
 > 3. **跨实例限流**：已验证密钥的转发和 `/api/balance` 改用数据库共享计数
->    （原子 RPC），多实例不再「各数各的」；无效密钥与登录仍用进程内计数
->    （攻击面路径不写库）。可用 `RATE_LIMIT_BACKEND=memory` 强制回内存实现。
+>    （原子 RPC），多实例不再「各数各的」。这一条上线时**登录仍在进程内计数**，
+>    2026-12-03 已单独改成数据库共享（见上面爆破那条）；现在只剩**无效密钥**
+>    一条路径是进程内计数（攻击面路径不写库）。可用 `RATE_LIMIT_BACKEND=memory`
+>    把所有走共享计数的路径强制回内存实现。
 > 4. **`/api/balance` 也查封禁**：被封账号拿密钥查余额同样 401，和转发、登录对齐。
 > 5. **CI + 纯函数测试**：GitHub Actions 跑 typecheck / test / build。
 >
@@ -305,10 +310,14 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
   短暂「待定」，这段时间它不占限额，判断会略微宽松（宁可晚拦，不乱拦）。
   配了单价就没有这个延迟。
 - **拿不到 usage 的调用按估算占额**：客户端断开、上游不回 usage 时，按
-  请求/响应字节粗估一个 `estimated_usd` 先占住限额（字节按 64KB 封顶，图片不会估爆）；
-  调用结束后（或管理员刷新账单时）会用上游差额结出正式金额并替换掉估算。超过 7 天仍结算不了的，
-  直接按估算转正，不会永久卡限额。估算期间用户看到的「已花」可能略高于真实值。
-- **Vercel Hobby 函数上限 5 分钟**：正常 LLM 调用远到不了，接特别慢的模型要留意。
+  请求/响应字节粗估一个 `estimated_usd` 先占住限额（字节按 64KB 封顶，图片不会估爆）。
+  **只有 `/v1/chat/completions` 且模型配了单价**才会写这个估算（没单价就没法估）；
+  响应状态码 ≥ 400 的失败调用不估。调用结束后（或管理员刷新账单时）会用上游差额结出
+  正式金额并替换掉估算；超过 7 天仍结算不了的，直接按估算转正（`cost_kind='estimate'`），
+  不会永久卡限额。估算期间用户看到的「已花」可能略高于真实值。
+- **Vercel Hobby 函数上限 5 分钟**：转发路由 `maxDuration = 300`（`vercel.json` 和
+  `src/app/[...path]/route.ts` 两处都写了），内部 `fetch` 上游的超时是 290 秒——
+  留 10 秒给记账和回包。正常 LLM 调用远到不了，接特别慢的模型要留意。
 
 ## 调用方式
 
@@ -412,6 +421,9 @@ curl https://你的域名/v1/chat/completions \
 > 跑完先在 `/admin`「收费管理」填爱发电凭据，充值入口才对用户可见。
 > **2026-12-04 的计费修复要先跑 `20261212_usage_snapshot_baseline.sql`，再部署代码**
 > （顺序不能反，见顶部那条升级须知）。
+> **`20261213_afdian_orders_revoke_public.sql` 是纯加固、不赶时间**：
+> 收回 `anon` / `authenticated` 对订单表的表级权限，跑不跑都不影响功能（应用全走
+> `service_role`）。它的意义是给「RLS 被误关」补一层保险——生产库 2026-12-04 已手工执行。
 
 ### 1. 建 Supabase 项目
 
@@ -425,7 +437,8 @@ curl https://你的域名/v1/chat/completions \
 
 #### 已经有库的老项目：按文件名顺序执行增量迁移
 
-新装的**跳过这一节**，`schema.sql` 已经是全量结构（含账号、密钥、设置三张表）。
+新装的**跳过这一节**，`schema.sql` 已经是全量结构（最新的那张点表 `relay_usage_snapshot`
+已经是「一对基线」形状，带 `allocated_usd` / `baseline_initialized_at`）。
 
 **建过表的老项目**要先把 `supabase/migrations/` 里的迁移按文件名顺序各跑一次
 （都是可重复执行的，重复跑不会出错）：
@@ -437,13 +450,14 @@ curl https://你的域名/v1/chat/completions \
 | `20261203_user_limits.sql` | `relay_users` 加 `credit_limit_usd`（账号累计花费上限） | **所有人**（不跑的话限额功能不生效） |
 | `20261204_limit_no_unlimited.sql` | 取消「null = 不限」：回填 null → 0，列改 `not null default 0` | **所有人**（不跑的话新语义不生效；跑了之后所有「不限」账号都会变成 $0） |
 | `20261205_user_ban.sql` | `relay_users` 加 `status`（`active` / `banned`）+ 约束 + 部分索引 | **所有人**（不跑的话封禁功能没有这一列；代码会按 `active` 兼容，但封了不生效） |
-| `20261206_usage_user_estimate.sql` | `relay_usage` 加 `user_id`（归属账号，删 key 不清零）+ `estimated_usd`（无 usage 占位）+ 索引，并回填 `user_id` | **所有人**（不跑的话限额按 `user_id` 查不到记录、等同于全站放开；代码写新列会静默丢记录） |
+| `20261206_usage_user_estimate.sql` | `relay_usage` 加 `user_id`（归属账号，删 key 不清零）+ `estimated_usd`（无 usage 占位）+ 限额用的部分索引（`user_id where cost_usd/estimated_usd 非空`），并回填 `user_id` | **所有人**（不跑的话限额按 `user_id` 查不到记录、等同于全站放开；代码写新列会静默丢记录） |
 | `20261207_session_version.sql` | `relay_users` 加 `session_version`（改密 / 强制下线让旧会话立即失效） | **所有人**（不跑的话代码 select 这一列会 500，登录都进不去） |
 | `20261208_audit_log.sql` | 新建 `relay_audit_log`（管理操作审计）+ 索引 | **所有人**（不跑的话审计写失败被吞，只是没有日志） |
 | `20261209_rate_limits.sql` | 新建 `relay_rate_limits` + 原子计数函数 `relay_rate_limit_hit` | **所有人**（不跑的话数据库限流降级回进程内，多实例仍各数各的） |
-| `20261210_afdian_orders.sql` | 新建 `relay_afdian_orders`（爱发电充值订单）+ 原子加额度函数 `relay_credit_limit_add` + **事务化入账** `relay_afdian_credit_order` | **所有人**（不跑的话 `/orders` 和 4 个充值接口 500，后台配置块也存不进去） |
+| `20261210_afdian_orders.sql` | 新建 `relay_afdian_orders`（爱发电充值订单）+ 原子加额度函数 `relay_credit_limit_add` + **事务化入账** `relay_afdian_credit_order` + 订单状态 / 时间索引 | **所有人**（不跑的话 `/orders` 和 4 个充值接口 500，后台配置块也存不进去） |
 | `20261211_afdian_usd_amount.sql` | 订单表加 `usd_amount`（目标本金）/ `fee_usd`（服务费），`amount_cny` 语义改为应付人民币；旧单按汇率快照回填 | **所有人**（不跑的话建单 500；列表 / 查单 / 报价只读旧列，不受影响。必须在 `20261210` 之后跑） |
 | `20261212_usage_snapshot_baseline.sql` | 快照加 `allocated_usd`（本地已登记金额基线）+ `baseline_initialized_at`（是否对齐过）；**只加列不初始化**，基线由服务端在首次结算时同刻对齐 | **所有人**（不跑的话差值结算报错、没配单价的调用永远「待定」，因为读快照缺列会直接报错而不是静默降级；**必须先跑本迁移再部署代码**） |
+| `20261213_afdian_orders_revoke_public.sql` | **收回 `anon` / `authenticated` 对订单表的全部表级权限**（只 revoke，不动 RLS、不动 `service_role`） | **所有人**（不跑不会坏，只是少一层防护：订单表以前只靠「RLS 开启 + 无策略」兜底，一旦 RLS 被误关，这两个角色就能直接读全表订单与支付流水。**已部署的生产库 2026-12-04 已手工执行过**） |
 
 > ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
 > 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。
@@ -473,6 +487,8 @@ curl https://你的域名/v1/chat/completions \
 node scripts/hash-password.mjs '你的密码'
 # → scrypt$16384$8$1$<盐>$<哈希>
 ```
+
+脚本会拒绝**少于 8 位**的密码（和后端校验一致），位数上限 128。
 
 **第 2 步：把账号插进库**（Supabase SQL Editor）
 
@@ -508,6 +524,16 @@ values ('你的用户名', '把上一步整串粘这里', 'admin');
 
 4. 点 **Deploy**
 
+> **这张表之外，代码还会读这三个环境变量**（都是可选 / 应急用，普通部署不用配）：
+>
+> | 变量 | 什么时候用 |
+> | --- | --- |
+> | `RATE_LIMIT_BACKEND` | 只有填 `memory` 时生效：强制所有走共享计数的限流退回进程内实现（本地调试 / 应急）。不填 = 走数据库 |
+> | `NEXT_PUBLIC_BUILD_TIME` | **不要手配**。`next.config.ts` 在构建时自动写死一个时间戳，首页底部「最后更新」就是它 |
+> | `AIHUBMIX_BILLING_HEADER` | 见上表「老字段」那条 |
+>
+> 注意 `RATE_LIMIT_BACKEND=memory` **管不到无效密钥那一条**——它本来就固定用进程内计数。
+
 > **上游密钥、单价、充值额都存数据库**（`relay_settings`），登录管理员后在 `/admin` 改，
 > 改完不用重新部署。环境变量 `AIHUBMIX_API_KEY` 只是「第一次把老密钥搬进库」的跳板。
 >
@@ -537,7 +563,7 @@ values ('你的用户名', '把上一步整串粘这里', 'admin');
 
 > | 域名 | 结果 |
 > | --- | --- |
-> | `https://olysad-relay.site/api/ping` | `HTTP/2 200`，无跳转，`{"ok":true,"stats":"enabled"}` |
+> | `https://olysad-relay.site/api/ping` | `HTTP/2 200`，无跳转，`{"ok":true,"stats":"enabled"}`（2026-12-01 实测，当时还没有 `time` / `ipTrust`；现在实际返回 4 个字段，见「5. 验证」第 8 条） |
 > | `https://www.olysad-relay.site/api/ping` | `HTTP/2 200`，无跳转 |
 > | `https://olysad-relay.site/v1/models`（不带密钥） | `401 invalid or missing relay key` —— 说明请求真的打到了转发路由，头没在跳转里丢 |
 >
@@ -604,18 +630,26 @@ for i in $(seq 1 110); do
     -H "Authorization: Bearer sk-oly-$(printf '%032d' $i)" \
     -H "content-type: application/json" -d '{}'
 done | sort | uniq -c
-#   期望：前半段 401，后半段出现 429（多实例部署时 429 会晚一点出现）
+#   期望：前 100 次 401，第 101 次起 429。
+#   注意「快 429」不等于正常：这一桶是**进程内计数**（见文末说明），多实例下
+#   429 会晚出现，属预期；真正的共享计数只在数据库不可用时才退回进程内。
 
 # 7) 安全：登录暴力破解应当被限流（20 次/5 分钟）
 for i in $(seq 1 25); do
   curl -s -o /dev/null -w '%{http_code}\n' -X POST https://你的域名/api/auth/login \
     -H "content-type: application/json" -d '{"username":"不存在的人","password":"x"}'
 done | sort | uniq -c
-#   期望：前 20 次 401，之后响应带 Retry-After 头
+#   期望：前 20 次 401，第 21 次起 401 且带 Retry-After 头。
+#   （被限流时状态码仍是 401、文案与「密码错」完全相同，只靠 Retry-After 分辨，
+#     所以看状态码计数是看不出区别的，要加 -D 或 %header{retry-after} 才看得到。
+#   这一桶是数据库共享计数，多实例下也不会被摊薄。）
 
 # 8) 安全：公开的 ping 不能泄露上游地址
 curl -s https://你的域名/api/ping
-#   期望只有 {"ok":true,"stats":"...","time":"..."}，绝不能有上游域名
+#   期望 {"ok":true,"stats":"enabled","time":"<ISO>","ipTrust":"<模式>"} 四个字段：
+#   stats 为 disabled = Supabase 没配好；ipTrust 是 cloudflare / vercel / direct / none
+#   （none = 没配或读配置失败，IP 限流等于关闭）。绝不能有上游域名，也绝不能有
+#   origin_verify_key 或其任何派生信息。
 
 # 9) 站点图标与 robots.txt：必须可达（以前会被 catch-all 网关拦成 401）
 for p in /robots.txt /icon.png /apple-icon.png /favicon.ico; do
@@ -626,6 +660,8 @@ done
 # 10) 浏览器打错网址应当看到 404 页面，而不是一坨 JSON
 curl -s -H 'Accept: text/html' -o /dev/null -w '%{http_code} %{content_type}\n' https://你的域名/随便一个不存在的路径
 #   期望：404 text/html
+#   ⚠️ 必须带 Accept: text/html。网关判断的是「Accept 里有 text/html、JSON 不优先、
+#      且没带 Authorization」，不是「客户端是不是浏览器」；头都发齐了 curl 同样拿到 404 页面。
 
 # 11) 但接口路径的鉴权行为不能变：仍然必须是 JSON 401
 curl -s https://你的域名/v1/models
@@ -637,14 +673,24 @@ curl -s https://你的域名/v1/models
 1. 建一个测试账号，给它建一把密钥，确认这把密钥调用 `/v1/models` 能通（不是 401）
 2. 在 `/admin` 的「用户管理」里点这个账号的「封禁」
 3. 用**同一把密钥**再调 `/v1/models` → **必须是 401**（这是「封禁后 key 失效」的核心）
-4. 用这个账号登录 → **必须失败**，提示「用户名或密码不对（如果账号已被停用，请联系管理员）」
+4. 用这个账号登录 → **必须失败**，`401`，提示「用户名或密码不对（如果账号已被停用，请联系管理员）」
 5. 点「解封」→ 同一把密钥再调 `/v1/models` 应当**恢复可用**（密钥本身没被改动）
 
 > 第 5 步是关键：封禁**不删也不停用**密钥，只加一道账号状态检查，所以解封后自动恢复。
 > 如果这里需要用户重新建密钥，说明有人把实现改成了「封禁时禁用密钥」，那是行为变更。
 
-> 限流是**进程内计数**（见「[安全与限流](docs/SECURITY.md)」），多实例部署时实际放行量是
-> 「实例数 × 阈值」，上面第 6/7 条看到 429 比阈值晚出现属正常。
+> 上面第 6/7 条验的是**两种不同的限流后端**（见「[安全与限流](docs/SECURITY.md)」）：
+>
+> | 路径 | 计数存在哪 | 多实例下的实际放行量 |
+> | --- | --- | --- |
+> | 已验证密钥的转发（300 次/分钟） | 数据库 `relay_rate_limits`（原子 RPC） | 真的 300 |
+> | `/api/balance`（60 次/分钟） | 同上 | 真的 60 |
+> | 登录（用户名 + IP 双桶，20 次/5 分钟） | 同上 | 真的 20 |
+> | **无效密钥**（第 6 条，100 次/分钟） | **进程内 Map** | **约「实例数 × 100」** |
+>
+> 所以只有第 6 条会「429 比阈值晚出现」，属正常；第 7 条多实例下也是第 21 次就被拦。
+> 共享计数在数据库 RPC 失败时会**退回进程内计数**并打日志（宁可少拦，不让转发挂掉），
+> 那一刻所有路径都退化成「实例数 × 阈值」。用 `RATE_LIMIT_BACKEND=memory` 可强制全部走内存。
 
 然后用手工建的那个管理员账号登录 `https://你的域名/login`，逐项确认：
 
@@ -653,14 +699,15 @@ curl -s https://你的域名/v1/models
 - [ ] 拿新密钥调一次转发（带 `Authorization: Bearer` 头），
       **用量信息**里能查到这次调用
 - [ ] 用量信息顶部切到那把密钥，数字跟着变
-- [ ] 用量信息顶部有**额度区**（普通用户 = 限额/已用/余额 + 进度条；管理员 = 全站账单）
-- [ ] **管理面板 → 上游密钥**显示「已配置」（打码）
+- [ ] 用量信息顶部有**额度区**：不分角色都只显示**自己的**限额 / 已用 / 余额 + 进度条
+      （全站账单在 `/admin` 的「上游账单」Tab，`/dashboard` 上没有）
+- [ ] **管理面板 →「网站设置」→ 上游密钥**显示「已配置」（打码）
 - [ ] 管理面板 → 用户管理里能新建账号，用新账号登录看不到管理面板
 - [ ] 管理面板 → 用户管理顶部有「已分配限额 / 剩余估算余额」总览
 - [ ] 点某行的「限额」能弹出设置框；设一个超过余额的数应当被拒绝并说明差多少
 - [ ] **拿新账号的密钥调一次应当被 402**（额度默认 $0 = 不给用）；去「限额」给一个数之后再调就通了
 - [ ] 限额弹窗里**留空保存**会先确认「设为 $0」，确认后这个人立刻调不动
-- [ ] 管理面板 → 请求头能新增第二条并保存（保存后值只显示掩码）
+- [ ] **管理面板 →「网站设置」→ 请求头**能新增第二条并保存（保存后值只显示掩码）
 
 > **迁移别忘**：`20261203_user_limits.sql` / `20261204_limit_no_unlimited.sql` 没跑的话，
 > 限额读不出来——2026-12-01 起这种情况**一律按 $0 拦**，症状是「所有人都调不动」，
@@ -683,10 +730,12 @@ pnpm dev                     # http://localhost:3000
 并先在 Supabase 执行过 `supabase/schema.sql`（含账号/密钥三张表）。
 `SESSION_SECRET` 不填也能跑（会退回派生），但建议填一个固定值，免得每次重启会话都换。
 
-**第一个本地管理员**：按「部署 → 1.5 开第一个管理员」那节用 SQL 插一条，
+**第一个本地管理员**：按「部署 → 2. 开第一个管理员」那一节用 SQL 插一条，
 `node scripts/hash-password.mjs '密码'` 生成 `password_hash`。
 
 > ⚠️ **同一个仓库里不要同时跑 `pnpm dev` 和 `next build`**：两者共用 `.next` 目录会互相踩
 > （构建到一半被 dev 改写缓存，报一堆莫名其妙的「找不到模块」「路由不存在」）。
 > 也不要随手 `rm -rf .next`——如果确实要清，先确认没有别的进程在构建。
-> 只想检查类型就 `pnpm -s typecheck`（纯 `tsc --noEmit`，不碰 `.next`）。
+> 只想检查类型就 `pnpm -s typecheck`（就是 `tsc --noEmit`，不碰 `.next`）。
+> 单元测试是 `pnpm test`（`node --test` + `tests/*.test.ts`，纯函数为主，不连库）；
+> CI 三个都跑，见 `.github/workflows/ci.yml`。

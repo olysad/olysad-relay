@@ -178,14 +178,22 @@ export async function listUsersWithKeyCount(): Promise<AdminUserRow[]> {
 /**
  * 管理员个数。
  *
- * `activeOnly` 决定算不算已封禁的管理员，两种用途**必须用不同的值**：
+ * `activeOnly` 决定算不算已封禁的管理员。**「能不能把最后一个管理员弄没」的判定一律用 true**
+ * （2026-12-04 改：删号 / 降级也改成 true 了，见下）。
  *
- *   - **删号 / 降级**（`activeOnly: false`，默认）：
- *     只要库里还有别的管理员就算安全——降级或删除一个**已封禁**的管理员
- *     不会让「能管后台的人」变少，不该卡住。
- *   - **封禁**（`activeOnly: true`）：
- *     只能算「还能用的」。否则 A 把 B 封了之后，A 自己再被封时仍会被算成
- *     「还有 2 个管理员」而放行，结果全员封死、没人能解封。
+ *   - **封禁**（`activeOnly: true`）：只能算「还能用的」。否则 A 把 B 封了之后，
+ *     A 自己再被封时仍会被算成「还有 2 个管理员」而放行，结果全员封死、没人能解封。
+ *   - **删号 / 降级**（也是 `activeOnly: true`，2026-12-04 起）：
+ *     原来用 false 的理由是「降级或删除一个**已封禁**的管理员不会让能管后台的人变少」，
+ *     这话本身没错，但它只对**操作别人**成立。同一个判断还兼着「管理员把自己降级」
+ *     这个场景，而那时用 false 会漏判：A 活跃 + B 已封禁、A 把自己降级时数出来是 2、
+ *     放行，降完可用管理员是 0，谁也进不去。已封禁的管理员救不了场。
+ *     所以统一按「可用管理员」算。
+ *
+ *     ⚠️ 调用方必须自己先判断「目标是不是**可用**管理员」再调这个函数：
+ *     目标已封禁时，删/降级他根本不减少可用数量，不该因为「全站只剩 1 个可用管理员」
+ *     就把删除操作拒掉（那是 users 表里另一条设计意图）。见
+ *     `api/admin/users/[id]/route.ts` 的 PATCH / DELETE 两处检查。
  *
  * 两个计数合到一个函数里而不是写两遍：除了这一个 `eq` 条件，查询和
  * 出错处理完全一样，分开写迟早会有一边漏掉错误处理或者写法走样。
@@ -199,6 +207,50 @@ export async function countAdmins(activeOnly = false): Promise<number> {
   const { count, error } = await q;
   if (error) throw new Error(error.message);
   return count ?? 0;
+}
+
+/** 目标账号的「角色 + 状态」里，判断「弄得没管理员」要用的那部分 */
+export interface AdminTarget {
+  role: Role;
+  status: UserStatus;
+}
+
+/**
+ * 「这次改动会不会把全站最后一个可用管理员弄没」——**纯函数**，不查库。
+ *
+ * 抽出来单独成函数的原因（2026-12-04）：这条判定原来是写在
+ * `api/admin/users/[id]/route.ts` 里的两个 if，靠调用方各自记得
+ * 「先判目标是不是可用管理员、再数可用管理员」，写完没人能单测它——
+ * 而它正是「A 活跃 + B 已封禁，A 把自己降级 → 全站零可用管理员」那个漏洞所在。
+ * 现在判定只有这一处，调用方（PATCH / DELETE）只管把 `activeAdmins` 查出来。
+ *
+ * 参数：
+ *   - `target`：**改动之前**的目标账号。传改前的状态——这正是漏洞的根因：
+ *     先前用改后的语义也能骗过检查。
+ *   - `activeAdmins`：全站**可用**管理员数（`countAdmins(true)` 的结果），**含目标本人**。
+ *   - `action`：这次要做的事，只影响返回的文案。
+ *
+ * 返回 null = 放行；返回字符串 = 拒绝理由（直接回给前端）。
+ */
+export function lastAdminGuard(
+  target: AdminTarget,
+  activeAdmins: number,
+  action: "demote" | "delete",
+): string | null {
+  // 目标必须是「可用管理员」才需要保护：
+  //   - 普通用户（role=user）：删/降级他都不影响管理员数量；
+  //   - 已封禁的管理员：他本来就用不了后台，弄掉他也不会让可用管理员变少。
+  // 这两种情况一律放行——注意这是**有意**放行的，别因为「全站只剩 1 个可用管理员」
+  // 就把「删一个已封禁的管理员」也拒掉（那是另一条设计意图，见 countAdmins 注释）。
+  if (target.role !== "admin" || target.status !== "active") return null;
+
+  // 目标是可用管理员：全站可用管理员只剩他一个时，弄没他就等于没人能管后台。
+  // 注意 `activeAdmins` 含目标本人，所以「只剩 1 个」= 就是他自己。
+  if (activeAdmins > 1) return null;
+
+  return action === "demote"
+    ? "这是最后一个可用的管理员，不能降级；否则没人能再管理后台"
+    : "这是最后一个可用的管理员，不能删除；否则没人能再管理后台";
 }
 
 export type AdminCreateResult =
