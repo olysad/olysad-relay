@@ -1,6 +1,6 @@
 import { adminClient } from "./supabase";
 import { statsEnabled } from "./config";
-import { getKeyById, keyIdsOfUser } from "./keys";
+import { getKeyById } from "./keys";
 
 /**
  * 控制台只统计对话请求。
@@ -65,36 +65,75 @@ export async function buildScope(
 }
 
 /**
- * 给查询加上可见范围。
- * 返回 "all" = 管理员看全部（含没有 key_id 的老记录）；
- * 返回数组 = 只允许这些 key_id（普通用户）——空数组就是一条都看不到。
+ * 用量查询的可见范围（**由 `scopeFilterIds` 翻译出来的筛选条件**）。
+ *
+ * 为什么不再是「密钥 id 数组」：2026-12-04 修的一个漏洞——
+ * 普通用户以前按「他现存的所有密钥 id」筛，而 `relay_usage.key_id` 是
+ * `on delete set null`。用户删掉一把用过的 key，那批记录 `key_id` 变 null，
+ * **从此在控制台和记录页里消失**；额度照常累计、照常 402，但用户核对不了账。
+ *
+ * 现在普通用户按 `relay_usage.user_id` 筛（那一列每笔调用都写，删 key 不影响）。
+ * 三种形态，语义各不相同，别混：
+ *   - `"all"`：不加条件（管理员）
+ *   - `{ column: "key_id", value }`：只看这一把密钥（带 ?key_id= 时）
+ *   - `{ column: "user_id", value }`：只看这个账号（普通用户的默认范围）
+ *   - `number[]`：**旧形态**，仅保留给还没迁移的调用方；空数组 = 恒假
  */
-export async function scopeFilterIds(scope: Scope): Promise<number[] | "all"> {
-  if (scope.keyId != null) return [scope.keyId];
+export type UsageScopeFilter =
+  | "all"
+  | number[]
+  | { column: "key_id" | "user_id"; value: number };
+
+/**
+ * 把范围翻译成查询条件。
+ *
+ * **普通用户按 `user_id` 筛，不按密钥 id 筛**（2026-12-04 修）。
+ * 以前返回 `keyIdsOfUser(userId)`——「他名下现存的密钥」，
+ * 删掉的 key 不在这个列表里，那批记录就永久看不到了。
+ * `user_id` 是每笔调用当场写下的一列，跟密钥还在不在无关，
+ * 语义上也正好对得上「这是他花的钱」。
+ *
+ * 顺带消掉一个旧行为：以前「一把密钥都没有 → 空数组 → 一条都看不到」，
+ * 现在不看密钥表，新账号 / 删光密钥的账号照样能看自己的记录。
+ *
+ * 注意：`user_id` 为 null 的老记录（全局令牌时代）普通用户**仍然看不到**——
+ * 那些记录确实分不清是谁的，只有管理员「全部」能看到。
+ */
+export async function scopeFilterIds(scope: Scope): Promise<UsageScopeFilter> {
+  if (scope.keyId != null) return { column: "key_id", value: scope.keyId };
   if (scope.role === "admin") return "all";
-  // 普通用户可见的调用范围：key_id 必须落在自己名下的密钥里。
-  // 用量记录里只存 key_id、不存 user_id，所以要先回密钥表拿 id 列表（keys.ts 统一管这件事）。
-  return keyIdsOfUser(scope.userId);
+  return { column: "user_id", value: scope.userId };
 }
 
 /**
  * 把范围套到查询上。
  *
  * 老记录没有 key_id（全局令牌时代的调用）。管理员看「全部」时要算进去；
- * 普通用户永远看不到它们——那些记录分不清是谁的。
+ * 普通用户按 user_id 筛，自然只命中自己的（那些老记录 user_id 也是 null）。
  * 按某把具体密钥筛选时，自然只剩 key_id 匹配的。
  *
- * 用最小结构描述查询构造器：只要它提供 in / is 并且原样返回自己就够了，
+ * 用最小结构描述查询构造器：只要它提供 eq / in / lt 并且原样返回自己就够了，
  * 这样 Supabase 的完整链式类型能一路带到调用点（.order / .range / .limit 都还在）。
  */
-export function applyUsageScope<Q extends { in(column: "key_id", values: number[]): Q; lt(column: "id", value: number): Q }>(
-  q: Q,
-  ids: number[] | "all",
-): Q {
+export function applyUsageScope<
+  Q extends {
+    eq(column: never, value: never): Q;
+    in(column: "key_id", values: number[]): Q;
+    lt(column: "id", value: number): Q;
+  },
+>(q: Q, ids: UsageScopeFilter): Q {
   if (ids === "all") return q;
-  // 一把密钥都没有：用恒假条件（id < 0）让查询返回空，而不是不加条件就放行
-  if (!ids.length) return q.lt("id", 0);
-  return q.in("key_id", ids);
+  // 旧形态：密钥 id 数组。一把都没有时用恒假条件（id < 0）让查询返回空，
+  // 而不是不加条件就放行——否则普通用户会看到全站记录。
+  if (Array.isArray(ids)) {
+    if (!ids.length) return q.lt("id", 0);
+    return q.in("key_id", ids);
+  }
+  if (ids.column === "key_id") {
+    return (q as unknown as { eq(column: "key_id", value: number): Q }).eq("key_id", ids.value);
+  }
+  // user_id 走 eq。类型上 eq 的形参是 never，这里一次具体化交给 Supabase 的链式类型。
+  return (q as unknown as { eq(column: "user_id", value: number): Q }).eq("user_id", ids.value);
 }
 
 /**
@@ -223,7 +262,6 @@ function emptyStats(days: number): StatsSummary {
 export async function loadStats(scope: Scope, limitDays = 7): Promise<StatsSummary> {
   const days = Math.min(Math.max(Math.round(limitDays) || 7, 1), 90);
   const ids = await scopeFilterIds(scope);
-  if (ids !== "all" && !ids.length) return emptyStats(days);
 
   // 多拉一天，避免时区偏移把窗口边缘的记录漏掉
   const since = new Date(Date.now() - (days + 1) * 86400_000).toISOString();
@@ -363,9 +401,6 @@ export async function loadCallsPage(opts: CallsQuery): Promise<CallsPage> {
   let p = Math.max(Math.round(Number(opts.page)) || 1, 1);
 
   const ids = await scopeFilterIds(opts.scope);
-  if (ids !== "all" && !ids.length) {
-    return { rows: [], total: 0, page: 1, pages: 1, limit: lim };
-  }
 
   // 先数总数：Supabase 的 range 越界会直接回 416（range not satisfiable），
   // 所以页码要先按总数夹住，再取那一页。
