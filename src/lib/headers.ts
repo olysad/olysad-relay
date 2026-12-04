@@ -33,9 +33,15 @@ const NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /** 我们自己的头，不许在后台配置——否则会把鉴权搞乱。
  *  authorization 是 relay 密钥的位置（也是上游密钥的位置），由服务端管；
- *  x-relay-key 是已经废弃的旧 auth 头，同名自定义头只会误导人，一并挡掉。 */
+ *  x-relay-key 是已经废弃的旧 auth 头，同名自定义头只会误导人，一并挡掉；
+ *  x-relay-origin-key（2026-12-04）是**本站的来源校验凭据**：Cloudflare 用
+ *  Transform Rule 把它注入进来，服务端拿它和库里的 origin_verify_key 比对，
+ *  判定请求是否真的经过 CF（见 lib/clientIp.ts）。允许在这里配同名头，等于
+ *  让管理员一不小心把全站共用的密钥当成上游请求头发出去——泄露后别人就能伪造
+ *  「我来自 CF」并用任意 CF-Connecting-IP 绕过登录 IP 桶。所以必须挡掉。 */
 const RESERVED = new Set([
   "x-relay-key",
+  "x-relay-origin-key",
   "authorization",
   "host",
   "content-length",

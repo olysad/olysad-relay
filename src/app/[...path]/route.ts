@@ -92,8 +92,15 @@ const HOP_BY_HOP = new Set([
 //     后面再 set 成上游那把——调用方的密钥永远到不了上游。
 //   - x-relay-key：已经彻底废弃的旧头。留着这一条只是防御性地把老客户端
 //     顺手带上的东西也挡在门外（它本来也不带密钥了，鉴权不认它）。
+//   - x-relay-origin-key（2026-12-04）：**本站自己的来源校验凭据**，由 Cloudflare
+//     用 Transform Rule 注入，服务端拿它和库里的 origin_verify_key 比对，
+//     判定「这个请求确实经过了 CF」（见 lib/clientIp.ts）。
+//     **绝不能转发给上游**：它是全站共用的静态密钥，转发一次就等于把它交给第三方；
+//     上游（或上游日志）拿到之后，就能在 Vercel 域名上伪造这个头 + 伪造
+//     CF-Connecting-IP，让登录 IP 桶按攻击者指定的 IP 计数——等于拆掉这一道防线。
+//     同理它也不允许被管理员配成「自定义上游请求头」（见 lib/headers.ts 的 RESERVED）。
 // 按原样拼小写比较，来源是 req.headers.forEach 给出的（它已经统一小写）。
-const REQUEST_HEADER_DENY = new Set(["x-relay-key", "authorization"]);
+const REQUEST_HEADER_DENY = new Set(["x-relay-key", "authorization", "x-relay-origin-key"]);
 
 /**
  * 这次请求是不是「浏览器在找一个网页」，而不是「程序在调接口」？
@@ -455,12 +462,29 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
     }
   }
 
+  // 客户端 IP：clientIp() 自 2026-12-04 起是 async（要读 IP 信任配置，见 clientIp.ts），
+  // 所以必须在 baseRow **之前**单独 await 出来。baseRow 是同步字面量，里面塞不了 await。
+  //
+  // 为什么在这里而不是等到写库时（after() 里）再取：
+  //   - client_ip 是 baseRow 的一部分，三个后置回调（502 / 流式 / 非流式）都用它的展开值，
+  //     放这里只有一处，语义和以前一致（就是「转发那一刻」的来源 IP）；
+  //   - 放 after() 里确实能完全避开首字节延迟，但那就得把 baseRow 改成延迟求值、
+  //     或者让 ip 变成一个 Promise 再在每个回调里 await —— 三种回调 + 展开写法都要动，
+  //     改动面和出错面都比「多一个 await」大得多。
+  //
+  // 开销（实测依据见 settings.ts：SETTINGS_CACHE_MS = 60_000）：
+  //   - 缓存命中（绝大多数请求）：两次内存 Map 查找 + 一次解密缓存比对，纯 CPU、约微秒级，
+  //     不产生任何网络往返，对首字节的影响可以忽略；
+  //   - 缓存未命中（进程冷启动后的第一个请求 / 后台刚改过配置后的第一个请求）：
+  //     会真的查一次库（模式 + 密钥两个配置，resolveClientIp 内 Promise.all 并行）。
+  //     这一次与 fetch 上游**串行**，会加在这一个请求的首字节上；之后 60 秒内都命中内存。
+  const ip = await clientIp(req);
   const baseRow = {
     path: reqPath,
     prompt_tokens: null,
     completion_tokens: null,
     total_tokens: null,
-    client_ip: clientIp(req),
+    client_ip: ip,
     // 记账关联到密钥：用量页按密钥筛选靠这一列
     key_id: keyId,
     // 记账关联到账号：限额按 user_id 求和，删密钥 / 换密钥都不会漏。

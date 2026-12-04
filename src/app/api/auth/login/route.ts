@@ -3,7 +3,7 @@ import { badRequest, jsonError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit } from "@/lib/audit";
 import { SESSION_COOKIE, sessionCookieOptions, serializeCookie, signSession } from "@/lib/auth";
 import { statsEnabled } from "@/lib/config";
-import { hitLoginRateLimit } from "@/lib/ratelimit";
+import { hitLoginRateLimit, recordLoginIpSample } from "@/lib/ratelimit";
 import { clientIp } from "@/lib/clientIp";
 import { login, normalizeUsername } from "@/lib/users";
 
@@ -50,7 +50,27 @@ export async function POST(req: NextRequest) {
   //
   // 用户名先归一化再当键：大小写 / 首尾空格的变体算同一个桶，否则「Bob」「bob」
   // 就能各刷一份额度。空用户名不算用户名桶（但要算 IP 桶）。
-  const rl = await hitLoginRateLimit(username, clientIp(req), LOGIN_LIMIT, LOGIN_WINDOW_MS);
+  //
+  // clientIp() 自 2026-12-04 起是 async（要读 IP 信任配置，见 clientIp.ts）：
+  // **只取一次存进 ip**，限流和后面的采样共用同一个值——取两次等于白白多跑一遍解析，
+  // 而且两次之间的配置若刚好过期，同一个请求还会被算出两个不同的 IP。
+  const ip = await clientIp(req);
+  const rl = await hitLoginRateLimit(username, ip, LOGIN_LIMIT, LOGIN_WINDOW_MS);
+  // 登录 IP 采样（自检旁路，2026-12-04）：记的就是**这个请求拿到的 IP**，与放不放行无关。
+  //
+  // 位置：在**限流计数之后、拒绝分支之前**（不是「限流判定之前」——上面的
+  // `hitLoginRateLimit` 已经先把两个桶都记了一票）。放在 `if (!rl.allowed)` 之前，
+  // 是为了让「被限流挡掉的请求」也进样本——爆破时最需要的正是这批。
+  // 注意：**顺序无助于样本准确性**（`ip` 在限流调用之前就算好了，放前放后样本内容一样），
+  // 只是为了让样本更完整。别把「放在这里」误读成「这样采到的 IP 更准」。
+  //
+  // 调用本身同步、无 I/O、自己不抛；外面再包一层 try/catch 是双保险，
+  // 理由只有一个：这是旁路，采样怎么坏都不许影响登录，连响应都不许变。
+  try {
+    recordLoginIpSample(ip);
+  } catch {
+    // 吞掉：旁路失败只丢这一次样本
+  }
   if (!rl.allowed) {
     // 文案与密码错**完全一致**，不告诉对方「是被限流了还是密码错了」——
     // 否则等于确认「这个用户名存在且我在爆破它」。Retry-After 保留，脚本能看出节奏。

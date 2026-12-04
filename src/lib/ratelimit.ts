@@ -267,3 +267,250 @@ export async function hitRateLimitShared(
 export function resetRateLimits(): void {
   buckets.clear();
 }
+
+// ---------------------------------------------------------------------------
+// 登录 IP 采样 + 单 IP 占比告警（自检旁路，2026-12-04）
+// ---------------------------------------------------------------------------
+
+/**
+ * 为什么要这块东西（2026-12-04 真实事故）：
+ *   站点前置 Cloudflare 之后，取 IP 的逻辑还取 `x-forwarded-for` 的首段，
+ *   拿到的是 **CF 节点 IP**（同一台机器的两次请求甚至会是两个不同节点）。
+ *   结果是登录的 IP 桶按 CF 节点 IP 计数——等于没按真实 IP 限流，
+ *   **静默失效，没有任何报错**，最后靠人工排查才发现。
+ *
+ * 所以除了修根因（clientIp.ts 按配置声明信任哪个头），这里再加一道**自检**：
+ * 如果 5 分钟内某个 IP 占到登录请求的 50% 以上，说明 IP 来源大概率坏了
+ * （要么取的是代理节点 IP，要么大量请求取不到 IP），打一条告警日志。
+ * 它是**事后发现**机制，不参与任何判断。
+ *
+ * ## 设计约束（都很硬）
+ *
+ * - **纯旁路**：同步、无 I/O、绝不抛。登录路径在限流之后调一下就行，
+ *   这里出任何问题都不许影响登录。所以整个 body 包在 try/catch 里，
+ *   告警走 `console.warn`（不带堆栈、不抛）。
+ * - **不刷屏**：一个窗口只告警一次。
+ * - **内存有上限**：采样数组最多 `LOGIN_IP_MAX_SAMPLES` 条，超出丢最老的；
+ *   比对前按窗口过期清理（做法同上面的 `sweep`），别让它无限涨。
+ * - **可测**：时间用 `now` 参数注入（默认 `Date.now()`），测试不用 sleep；
+ *   告警次数记在内部状态里，用 `getLoginIpSkewWarnings()` 读，测试不用抓日志。
+ */
+
+/** 采样窗口：5 分钟。和登录限流的窗口一致——看的就是「这一轮的登录请求」。 */
+export const LOGIN_IP_SAMPLE_WINDOW_MS = 5 * 60_000;
+
+/**
+ * 单 IP 占比阈值：超过 50% 就告警。
+ * 正常用户分布的登录 IP 天然是散的（每个 IP 占比个位数），50% 已经是
+ * 「要么全是同一台机器（CF 节点 / 代理），要么取不到 IP」的量级，
+ * 阈值再放宽会漏掉「一半请求坏掉」的情形。
+ */
+export const LOGIN_IP_SKEW_RATIO = 0.5;
+
+/**
+ * 最少样本数：少于这个数不告警，避免误报。
+ * 20 是登录限流本身的额度：一个正常用户 5 分钟不可能登录 20 次，
+ * 所以样本够 20 时「100% 占比」基本只能来自机器流量或 IP 来源坏掉。
+ * 反过来样本只有 2 条时「占比 100%」太正常了（一个人试了两次密码），不值得告警。
+ */
+export const LOGIN_IP_SKEW_MIN_SAMPLES = 20;
+
+/**
+ * 采样数组的硬上限。窗口内正常登录量远低于这个数（登录是低频操作），
+ * 真被打到上限说明有人在猛刷——这时**丢最老的**，保留最近的样本：
+ * 告警要反映的是「现在还在发生的事」，旧样本被攻击流量挤掉不算损失。
+ */
+const LOGIN_IP_MAX_SAMPLES = 512;
+
+/** null 在采样里的内部表示（Map 的键不能是 null，用这个哨兵，统计时再还原） */
+const NULL_IP_KEY = "\u0000null";
+
+interface LoginIpSample {
+  /** 客户端 IP；拿不到时是 null（本身也是异常信号，照样采样） */
+  ip: string | null;
+  at: number;
+}
+
+/** 采样队列（按时间递增，队头最老） */
+let ipSamples: LoginIpSample[] = [];
+
+/**
+ * 节流：上次告警的时间点。窗口是滚动的（`now` 往前 5 分钟），所以「同一窗口」
+ * 按「距上次告警不足一个窗口」判定——这样集中度一直在时，最多每 5 分钟吼一声，
+ * 既不会刷屏，也不会因为一点点新样本就又告一遍。
+ */
+let lastWarnAt = Number.NEGATIVE_INFINITY;
+/** 累计告警次数（测试读它，生产运维也能据此看出告警频率；只增不减，直到 reset） */
+let ipSkewWarnings = 0;
+
+/** 窗口起点：现在是 `now` 时，采样窗口覆盖 (now - WINDOW, now] */
+function windowStart(now: number): number {
+  return now - LOGIN_IP_SAMPLE_WINDOW_MS;
+}
+
+/** 丢掉窗口外的旧样本。采样量很小，直接重建数组即可，语义比原地 splice 清楚。 */
+function dropExpiredSamples(now: number): void {
+  const start = windowStart(now);
+  // 队头最老，从头丢到第一个还在窗口里的
+  let i = 0;
+  while (i < ipSamples.length && ipSamples[i].at <= start) i++;
+  if (i > 0) ipSamples = ipSamples.slice(i);
+}
+
+/**
+ * 记一条登录 IP 采样，并顺手判断要不要告警。**同步、无 I/O、绝不抛**，
+ * 由登录路由在限流之后调用（一行，不用另外再调检查函数）。
+ *
+ * `ip === null` 也记：拿不到可信 IP 本身可能就是「IP 来源坏了」的信号
+ * （比如前置代理没写头）。null 在统计里当成同一个「IP」参与占比，
+ * 所以「拿不到 IP 的比例过高」也会触发告警。
+ *
+ * @param ip  客户端 IP（`clientIp()` / `resolveClientIp()` 的结果）
+ * @param now 注入当前时间（毫秒），默认 `Date.now()`；测试用
+ */
+export function recordLoginIpSample(ip: string | null, now: number = Date.now()): void {
+  let at: number;
+  try {
+    at = Number.isFinite(now) ? now : Date.now();
+    // 正常情况 ip 是 "1.2.3.4" 这种；不合类型的一律按 null 记，绝不因为脏输入抛错
+    const value = typeof ip === "string" && ip.length > 0 ? ip : null;
+
+    dropExpiredSamples(at);
+    ipSamples.push({ ip: value, at });
+
+    // 内存上限：超出丢最老的（登录是低频，正常到不了这里）
+    if (ipSamples.length > LOGIN_IP_MAX_SAMPLES) {
+      ipSamples = ipSamples.slice(ipSamples.length - LOGIN_IP_MAX_SAMPLES);
+    }
+  } catch {
+    // 采样失败就放弃这一次：旁路永远不许影响登录
+    return;
+  }
+
+  try {
+    const hit = shouldWarnSkew(at);
+    if (hit) warnSkew(hit, at);
+  } catch {
+    // 告警失败同样吞掉
+  }
+}
+
+/**
+ * 算窗口内出现最多的 IP 及其占比；样本不足 `LOGIN_IP_SKEW_MIN_SAMPLES` 时返回 null（不告警）。
+ *
+ * **纯计算 + 只读**，不起告警——告警由 `recordLoginIpSample` 决定，
+ * 这样测试能直接断言统计结果，不用去拽日志。
+ *
+ * `mostCommon` 为 `null`：样本里 null 最多（「拿不到 IP」占了大头）。
+ * 这与「函数整体返回 null（样本不足）」是两回事，且 null 占大头**照样要告警**。
+ */
+export function checkLoginIpConcentration(
+  now: number = Date.now(),
+): { mostCommon: string | null; ratio: number; total: number } | null {
+  try {
+    const at = Number.isFinite(now) ? now : Date.now();
+    const start = windowStart(at);
+
+    const counts = new Map<string, number>();
+    let total = 0;
+    for (const s of ipSamples) {
+      if (s.at <= start) continue; // 窗口外的旧样本不参与
+      total++;
+      const key = s.ip === null ? NULL_IP_KEY : s.ip;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+
+    if (total < LOGIN_IP_SKEW_MIN_SAMPLES) return null;
+
+    let bestKey = NULL_IP_KEY;
+    let bestCount = 0;
+    for (const [key, count] of counts) {
+      // 平手时保持先出现的那个（Map 保序），结果稳定、可复现
+      if (count > bestCount) {
+        bestKey = key;
+        bestCount = count;
+      }
+    }
+
+    return {
+      mostCommon: bestKey === NULL_IP_KEY ? null : bestKey,
+      ratio: bestCount / total,
+      total,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 判断当前是否该告警（纯计算，不产生副作用）。
+ * 告警条件：样本够 + 占比 > 阈值 + 本窗口没告过。
+ */
+function shouldWarnSkew(at: number): { ip: string | null; ratio: number; total: number } | null {
+  const c = checkLoginIpConcentration(at);
+  if (!c) return null;
+  if (!(c.ratio > LOGIN_IP_SKEW_RATIO)) return null;
+  // 同一窗口只告一次：距上次告警不足一个窗口就压掉
+  if (at - lastWarnAt < LOGIN_IP_SAMPLE_WINDOW_MS) return null;
+  return { ip: c.mostCommon, ratio: c.ratio, total: c.total };
+}
+
+/**
+ * 实际打日志的地方。所有分支都走 `warnSink`（默认 = `console.warn`），
+ * 生产行为不变，测试里换成收集器即可断言，不必去抓 process.stdout。
+ *
+ * 为什么要可注入：测试断言「告警了没有、内容对不对」时不能真往 stdout 打，
+ * 那会污染 `pnpm test` 的输出、也抓不准。可注入不改变生产行为（默认仍是 console.warn）。
+ * 不做成公开 API 的第二个参数，是为了让 `recordLoginIpSample(ip, now?)` 的签名
+ * 和生产调用点保持干净——测试用下面的 `setLoginIpSkewWarnSink`。
+ */
+let warnSink: (message: string) => void = (message) => {
+  console.warn(message);
+};
+
+/**
+ * 测试 / 运维用：替换告警输出。只接受函数或 null（null = 恢复默认 stdout 告警）。
+ * 生产代码不调用它。
+ */
+export function setLoginIpSkewWarnSink(sink: ((message: string) => void) | null): void {
+  warnSink =
+    typeof sink === "function"
+      ? sink
+      : (message) => {
+          console.warn(message);
+        };
+}
+
+/** 发告警并记账。`warnSink` 理论上也可能被环境弄坏，所以整体包 try/catch。 */
+function warnSkew(hit: { ip: string | null; ratio: number; total: number }, at: number): void {
+  // 先记账再打日志：日志通道炸了也不至于同一个窗口反复重试
+  lastWarnAt = at;
+  ipSkewWarnings++;
+  try {
+    const total = hit.total;
+    const who = hit.ip === null ? "（取不到 IP）" : hit.ip;
+    const pct = (hit.ratio * 100).toFixed(0);
+    // 拼成一行再吐，避免 console.warn 的多参数在不同环境里被截断或打乱顺序
+    warnSink(
+      `[ratelimit] 登录 IP 集中度异常：窗口内 ${total} 次登录中「${who}」占 ${pct}%` +
+        " —— IP 来源大概率有问题（前置代理 / CF 头未正确解析），登录 IP 限流可能已失效，请检查 ip_trust_mode。",
+    );
+  } catch {
+    // 告警通道坏了不影响任何业务
+  }
+}
+
+/**
+ * 测试 / 运维用：清空采样与告警状态。
+ * 不碰 `buckets`（限流桶由 `resetRateLimits` 负责），也不重置 `warnSink`。
+ */
+export function resetLoginIpSamples(): void {
+  ipSamples = [];
+  lastWarnAt = Number.NEGATIVE_INFINITY;
+  ipSkewWarnings = 0;
+}
+
+/** 测试 / 运维用：读累计告警次数（只读，不暴露内部采样数组）。 */
+export function getLoginIpSkewWarnings(): number {
+  return ipSkewWarnings;
+}

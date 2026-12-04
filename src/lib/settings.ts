@@ -28,6 +28,10 @@ export const SETTING_KEYS = {
   afdianToken: "afdian_token",
   /** 爱发电充值开关："1" 开启 / 其它 = 关闭（未配置时默认开启） */
   afdianEnabled: "afdian_enabled",
+  /** 可信 IP 的取法：cloudflare / vercel / direct / none（明码；未配置或非法一样落到 none，见 getIpTrustMode） */
+  ipTrustMode: "ip_trust_mode",
+  /** Cloudflare 注入的共享密钥，用来判定「请求确实经过了 CF」（加密存储，见 SECRET_KEYS） */
+  originVerifyKey: "origin_verify_key",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -43,8 +47,17 @@ export const CUSTOM_HEADERS_KEY = "aihubmix_billing_header";
 /**
  * 要加密存储的键；其余按明文存。
  * 自定义请求头也登记在这：它存的是 JSON、里面全是密钥类的值，不登记会被当明文落库。
+ *
+ * origin_verify_key 同理：它是一把「只有 CF 和本站知道」的共享密钥，
+ * 谁能读到它谁就能伪造「我来自 CF」让 IP 桶信任伪造的 CF-Connecting-IP，
+ * 所以必须密文落库 —— 漏登记不会报错，只会静悄悄地明文入库，正是 PITFALLS 记过的坑。
  */
-const SECRET_KEYS = new Set<string>([SETTING_KEYS.upstreamKey, CUSTOM_HEADERS_KEY, SETTING_KEYS.afdianToken]);
+const SECRET_KEYS = new Set<string>([
+  SETTING_KEYS.upstreamKey,
+  CUSTOM_HEADERS_KEY,
+  SETTING_KEYS.afdianToken,
+  SETTING_KEYS.originVerifyKey,
+]);
 
 /* ---------------- 加密 ---------------- */
 
@@ -402,6 +415,87 @@ export async function afdianConfigured(): Promise<boolean> {
   return Boolean(s.userId && s.token);
 }
 
+/* ---------------- 可信 IP 配置 ---------------- */
+
+/**
+ * 可信 IP 取法的四种取值。
+ *
+ * 为什么要显式声明「信哪个头」，而不是让 clientIp() 自己猜：
+ * 前置 Cloudflare 之后，X-Forwarded-For 首段变成了 CF 节点 IP（同一台机器两次请求
+ * 还是不同节点），拿它做登录限流会让「一桶」变成「无数桶」—— 爆破防护直接失效。
+ * 但反过来，直接无脑信 CF-Connecting-IP 也不行：从 Vercel 默认域名绕过 CF 直连时，
+ * 那个头根本不存在，而这时唯一真实的来源是 XFF。所以「信谁」必须由部署形态决定，
+ * 不能靠代码猜。
+ *
+ * 代价（明说）：配置错了就是错的。比如实际走 CF 却配成 vercel，限流又会退回到按
+ * 节点 IP 计数；实际没 CF 却配成 cloudflare 且配了 origin_verify_key，会导致
+ * 密钥校验不过、整体降级走 XFF。所以这个值要在后台按部署实况设置，改部署形态要同步改它。
+ */
+export type IpTrustMode = "cloudflare" | "vercel" | "direct" | "none";
+
+/** 合法取值全集，按「从保守到信任」之外的固定顺序列出，供后台下拉和校验共用 */
+export const IP_TRUST_MODES: readonly IpTrustMode[] = ["cloudflare", "vercel", "direct", "none"];
+
+/**
+ * 把库里的原始字符串解析成生效模式。纯函数、无 I/O，方便单测和调用方复用。
+ *
+ * **非法 / 未配置 / 空白一律 → "none"（fail-closed，等于关掉 IP 桶）**。
+ * 这是有意为之，不是偷懒：宁可登录只剩全局限流，也不能因为「配置写错了」「表里被塞了
+ * 乱码」就退回某个宽松模式去相信一个可以随便伪造的头。不做大小写宽松、不做 trim 之外的
+ * 猜测、也不给默认值 —— "none" 就是安全侧的默认值。
+ */
+export function parseIpTrustMode(raw: string | null | undefined): IpTrustMode {
+  const v = (raw ?? "").trim();
+  return (IP_TRUST_MODES as readonly string[]).includes(v) ? (v as IpTrustMode) : "none";
+}
+
+/**
+ * 当前生效的可信 IP 模式。读不到（没配 Supabase / 读库失败 / 表里没有）一律返回 "none"，不抛：
+ * 它挂在请求路径上（clientIp → resolveClientIp），那里不允许因为一个配置项把请求打挂。
+ *
+ * 走 getSetting，所以带 60 秒内存缓存 —— 每个请求都要读的模式值，不值得每请求查一次库。
+ */
+export async function getIpTrustMode(): Promise<IpTrustMode> {
+  return parseIpTrustMode(await getSetting(SETTING_KEYS.ipTrustMode));
+}
+
+/**
+ * 管理员改可信 IP 模式。非法值**抛错**（让调用方有回 400 的机会），而不是悄悄写成 none：
+ * 后台点保存后「看起来存上了、其实是关掉了限流」是最难查的一类故障。
+ *
+ * 传 null / 空串 = 清除这一项（回落到未配置，也就是 none）。
+ */
+export async function setIpTrustMode(mode: string | null): Promise<void> {
+  const raw = (mode ?? "").trim();
+  if (!raw) {
+    await setSetting(SETTING_KEYS.ipTrustMode, null);
+    return;
+  }
+  if (!(IP_TRUST_MODES as readonly string[]).includes(raw)) {
+    throw new Error(`ip_trust_mode 非法：${raw}（可选 ${IP_TRUST_MODES.join(" / ")}）`);
+  }
+  await setSetting(SETTING_KEYS.ipTrustMode, raw);
+}
+
+/**
+ * Cloudflare 注入的共享密钥（解密后的明文）。未配置 / 解不开返回 null，不抛。
+ *
+ * 它只用来做一次相等比较：请求头里的值 == 这里的值，才认为「这个请求确实经过了 CF」。
+ * 所以调用方拿到的明文**绝不能回给前端、不能进日志、不能进审计 detail**，
+ * 需要展示「配没配」时一律用 settingsSummary().ip_trust.origin_key_configured。
+ */
+export async function getOriginVerifyKey(): Promise<string | null> {
+  return getSecret(SETTING_KEYS.originVerifyKey);
+}
+
+/**
+ * 管理员改 CF 共享密钥（自动加密，见 SECRET_KEYS）。传空串 = 清除，
+ * 清除后 clientIp 不再做密钥校验，cloudflare 模式会整体退回按 XFF 取 IP（有意降级，见 clientIp）。
+ */
+export async function setOriginVerifyKey(value: string | null): Promise<void> {
+  await setSetting(SETTING_KEYS.originVerifyKey, value);
+}
+
 /* ---------------- 给后台展示用 ---------------- */
 
 export interface SecretView {
@@ -432,6 +526,15 @@ export interface SettingsSummary {
     enabled: boolean;
     /** user_id 和 token 是否都配齐 */
     configured: boolean;
+  };
+  /** 可信 IP 配置。只回「配了什么」和「配没配」，绝不回密钥明文 */
+  ip_trust: {
+    /** 当前解析后的生效值（未配置 / 非法 → "none"） */
+    mode: IpTrustMode;
+    /** 库里是否显式配置过 —— 区分「没配」和「配成了 none」，后台据此提示人要不要去配 */
+    configured: boolean;
+    /** origin_verify_key 是否已配；只回布尔，不回明文也不回打码预览 */
+    origin_key_configured: boolean;
   };
 }
 
@@ -470,6 +573,13 @@ export async function settingsSummary(): Promise<SettingsSummary> {
   const afdianUserId = (await getSetting(SETTING_KEYS.afdianUserId))?.trim() || null;
   const afdianEnabledRaw = (await getSetting(SETTING_KEYS.afdianEnabled))?.trim();
   const afdianEnabled = afdianEnabledRaw == null ? true : afdianEnabledRaw === "1";
+  /*
+   * 可信 IP 两项单独读原始值：这里既要「解析后的生效值」，又要「库里到底有没有显式配过」，
+   * 不能直接用 getIpTrustMode() 的结果 —— 它把「没配」和「配成了 none / 配了非法值」
+   * 都压成了 "none"，后台就没法区分该提示「去配一下」还是「你已经关了」。
+   */
+  const ipTrustModeRaw = (await getSetting(SETTING_KEYS.ipTrustMode))?.trim() || null;
+  const originVerifyKey = await getOriginVerifyKey();
   return {
     upstream_key: upstream,
     pricing_source: {
@@ -482,6 +592,11 @@ export async function settingsSummary(): Promise<SettingsSummary> {
       token: afdianToken,
       enabled: afdianEnabled,
       configured: Boolean(afdianUserId && afdianToken.configured),
+    },
+    ip_trust: {
+      mode: parseIpTrustMode(ipTrustModeRaw),
+      configured: ipTrustModeRaw != null,
+      origin_key_configured: Boolean(originVerifyKey),
     },
   };
 }

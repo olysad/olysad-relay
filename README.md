@@ -3,6 +3,57 @@
 AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用户密钥、用量统计、
 **按账号计费限额**和管理控制台。
 
+> **2026-12-04 前置 Cloudflare 后登录 IP 限流失效（已修，需要你去后台配一次）**
+>
+> 用户给站点前置了 Cloudflare。取 IP 的代码没动、仍取 `X-Forwarded-For` 第一段，
+> 前置 CF 后那段变成 **CF 节点 IP**：实测同一台机器的两次请求被记成 `162.158.14.22` 和
+> `162.158.19.23` 两个节点，**登录 IP 桶被摊成无数个桶，IP 限流彻底失效**——
+> 而且完全静默，限流照样回 200，审计里的来源 IP 也全部失真，是人工翻日志才发现的。
+>
+> **改了什么**：
+>
+> 1. **「信哪个头」改成由配置声明**，不再由代码猜。库里新增 `ip_trust_mode`：
+>    `cloudflare` / `vercel` / `direct` / `none`，**未配置 = `none`**（fail-closed，IP 桶关闭）。
+>    三种模式分别信任 `CF-Connecting-IP` / `X-Forwarded-For` 首段 / 谁都不信。
+> 2. **新增共享密钥 `origin_verify_key`**（加密存储）：`cloudflare` 模式下只有 CF 注入的
+>    `X-Relay-Origin-Key` 与它一致才认 `CF-Connecting-IP`，否则当作「没走 CF」退回 XFF
+>    ——挡住「绕开 CF 直连、自己伪造 CF 头」。
+> 3. **拿不到可信 IP 就返回 `null`**，登录限流退化成**只按用户名**（宁可这一半失效，不误封）。
+> 4. **新增登录 IP 集中度自检**：5 分钟内单 IP 占登录请求 **> 50% 且样本 ≥ 20** 打一条
+>    `[ratelimit] 登录 IP 集中度异常` 告警——这次失效完全没有信号，补一道事后发现机制。
+> 5. `/api/ping` 新增 `ipTrust` 字段（只回模式字符串，**绝不回密钥**）；
+>    `GET /api/admin/settings` 新增 `ip_trust: { mode, configured, origin_key_configured }`。
+>
+> **需要你做什么（不配 = 没修好）**：全部是**数据库配置，没有新增环境变量**，改完不用重新部署。
+> 在 `/admin` 里配，或 `POST /api/admin/settings`：
+>
+> 1. 生成密钥：`openssl rand -hex 32`（≥ 8 位、不含空白，否则 400）；
+> 2. CF 控制台 → **Rules → Transform Rules → Modify Request Header** → 建规则：
+>    `Hostname equals <你的域名>` 时 **Set static** 头 `X-Relay-Origin-Key` = 第 1 步那串；
+> 3. 后台把 `ip_trust_mode` 设为 `cloudflare`，`origin_verify_key` 填同一串，**一起保存**。
+>
+> > ⚠️ **两项必须一起配**。只设 `ip_trust_mode=cloudflare` 而不配密钥，
+> > 代码无法区分真假 CF 头，会按「密钥没配 → 退回 XFF 首段」= CF 节点 IP = **原来的 bug 原样回来**，
+> > 同样静默。这是有意的降级（不把 IP 限流整个关掉），但对前置了 CF 的部署就等于没修。
+> > 配完请核对 `origin_key_configured` 是 `true`。
+>
+> **怎么验证**：
+>
+> ```bash
+> curl -s https://<你的域名>/api/ping       # 期望 "ipTrust":"cloudflare"（回 "none" = 没配 / 配错 / 读配置失败）
+> # 管理员身份：期望 "mode":"cloudflare","configured":true,"origin_key_configured":true
+> curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
+> # 同一台机器连登几次，审计 / 用量里的 client_ip 应当是同一个 IP，而不是 162.158.x.x
+> ```
+>
+> **如实提醒**：① 配置有 **60 秒缓存**，其它实例最坏 60 秒后才生效；
+> ② 数据库抖动时 `getIpTrustMode()` 读库失败、不回落旧缓存 → 当 `none` → **IP 桶临时关闭**
+> （方向是「失效」不是「误封」，但确实存在）；③ 集中度告警是**事后发现**，不代替正确配置。
+>
+> **没有迁移、没有 schema 改动**（`relay_settings` 是现成的 key/value 表），直接部署即可。
+> 细节见 [docs/SECURITY.md](docs/SECURITY.md) 的「可信客户端 IP」和
+> [docs/PITFALLS.md](docs/PITFALLS.md) 的「CDN 前置后按首段取 IP」。
+
 > **2026-12-03 被爆破了一轮（已处置，零成功）**
 >
 > 一个湖南联通家宽 IP（`42.48.78.159`）拿通用用户名轮着刷 `/api/auth/login`，
@@ -15,6 +66,8 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 > **处置**：登录限流改成**用户名 + IP 双桶**，且计数走**数据库共享**（第一版用进程内
 > `Map`，被 Vercel 多实例摊薄、实测没拦住，见 [PITFALLS](docs/PITFALLS.md)）。
 > 另在 Vercel 防火墙封了这个 IP（Hobby 免费版支持，最多 10 条）。
+> （**注**：IP 桶「取哪个头」的口径 2026-12-04 又改了一次——改成按 `ip_trust_mode` 声明，
+> 见上面最新那条。）
 >
 > **别过度解读**：首页 curl 示例就写着域名，扫全网的机器人撞上来很正常；
 > 字典里的 `olysad-relay` / `olysad` 就是**域名本身**拆出来的，不需要看代码。

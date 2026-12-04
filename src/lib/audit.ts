@@ -138,7 +138,11 @@ export async function logAudit(input: AuditInput): Promise<void> {
       try {
         // clientIp 的参数类型是 NextRequest（Route Handler 里拿到的就是它），
         // 契约里 req 声明成 Request 是为了让 lib 层不绑 Next.js；这里窄化一下即可。
-        ip = clientIp(input.req as NextRequest);
+        // clientIp 自 2026-12-04 起是 async（要读 IP 信任配置），必须 await：
+        // 漏了 await 拿到的是 Promise，会被原样写进 client_ip 列。
+        // 它内部吞掉所有异常、时长为一次缓存命中的函数调用，不会把审计拖住；
+        // 万一真走到这个 catch，也只是这一条的 IP 记成 null，业务不受影响。
+        ip = await clientIp(input.req as NextRequest);
       } catch {
         ip = null;
       }

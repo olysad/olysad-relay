@@ -3,8 +3,11 @@ import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/api
 import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
+  IP_TRUST_MODES,
   SETTING_KEYS,
   setAfdianSettings,
+  setIpTrustMode,
+  setOriginVerifyKey,
   setSetting,
   setPricingSourceUrl,
   setServiceFeeTiersRaw,
@@ -24,8 +27,10 @@ export const dynamic = "force-dynamic";
  *         settings.upstream_key 是打码预览；headers 是自定义请求头的
  *         `[{name, preview, length}]`，值同样只有打码预览。
  *         settings.afdian 是爱发电充值配置（user_id 完整回显；token 只有打码预览）。
+ *         settings.ip_trust 是可信 IP 配置（见下方「可信 IP」一段）。
  *   POST { aihubmix_api_key?, headers?, pricing_source_url?, service_fee_tiers?,
- *          afdian_user_id?, afdian_token?, afdian_enabled? } → { settings, headers }
+ *          afdian_user_id?, afdian_token?, afdian_enabled?,
+ *          ip_trust_mode?, origin_verify_key? } → { settings, headers }
  *        - aihubmix_api_key：空串 = 清除，不传 = 不动；
  *        - headers：**整份覆盖**，`[{name, value}]`，传 [] = 全部清掉。
  *          某条 value 留空 = 这条不算数（页面删行用），不想动就别传这个字段。
@@ -35,6 +40,13 @@ export const dynamic = "force-dynamic";
  *        - afdian_user_id / afdian_token / afdian_enabled：爱发电充值配置。
  *          不传 = 不动，传空串 = 清除（token 会加密落库）；enabled 只收布尔值。
  *          这三个字段跟环境变量无关，全站只认 relay_settings 里的值。
+ *        - ip_trust_mode：可信 IP 取法，只收 cloudflare / vercel / direct / none。
+ *          不传 = 不动；空串 / null = 清除（回落到未配置，生效值同样是 none）；
+ *          **其它任何值 → 400**，不做大小写宽松、不做 trim 之外的纠正。
+ *        - origin_verify_key：CF 注入的共享密钥，用来判定「请求确实经过了 CF」。
+ *          不传 = 不动；空串 / null = 清除（清除后 cloudflare 模式不再校验密钥，
+ *          整体退回按 XFF 取 IP——这是有意的降级，见 lib/clientIp.ts）。
+ *          会加密落库（settings.ts 的 SECRET_KEYS），这里不用管加密。
  *
  * 返回里永远只有打码预览，读不回明文。
  *
@@ -45,6 +57,33 @@ export const dynamic = "force-dynamic";
  * 安全：值会原样加进**所有**上游请求，包括别的用户触发的转发，
  * 所以这里只收「上游（第三方）要的鉴权头 / 定制头」，绝不能放本站自己的秘密；
  * 校验在 lib/headers.ts 的 normalizeHeaders（头名合法性、长度上限、保留名单）。
+ *
+ * ## 可信 IP（2026-12-04 新增）
+ *
+ * 背景：前置 Cloudflare 后 `X-Forwarded-For` 首段变成 CF 节点 IP，
+ * 登录 IP 限流和审计来源 IP 一起失真（见 lib/clientIp.ts 顶部）。
+ * 「信哪个头」不再由代码猜，而是读库里的 `ip_trust_mode`：
+ *
+ *   GET  settings.ip_trust = {
+ *          mode: "cloudflare" | "vercel" | "direct" | "none",  // 解析后的生效值
+ *          configured: boolean,          // 库里有没有显式配过（区分「没配」和「配成 none」）
+ *          origin_key_configured: boolean // `origin_verify_key` 配没配；只回布尔
+ *        }
+ *        mode 报的是**生效值**，不是库里的原始串：表里被塞了乱码时这里回 "none"，
+ *        跟运行时取 IP 的实际行为一致。要查「库里到底写了什么」看 configured。
+ *
+ * 1. `origin_verify_key` 明文**任何情况下都不回**，也不回打码预览 / 长度 /
+ *    「值有没有变」——它只用于一次相等比较，泄露一丁点都是在缩小攻击者的试错空间。
+ *    管理员只需要知道「配了没有」，所以只有上面那个布尔。旧密钥也不回显：
+ *    想「沿用旧密钥」就别传这个字段，别指望先读出来再填回去。
+ *
+ * 2. `ip_trust_mode` 非法值的处理**故意不交给 setIpTrustMode 抛错**：
+ *    它在 lib/settings.ts 里确实会 throw（那是为了不让调用方悄悄写进一个
+ *    降级值），但如果让它冒到下面兜底的 catch，就变成「保存设置失败」500——
+ *    管理员会以为是数据库挂了，实际是填错了一个词。所以写入前先在这里
+ *    用 `IP_TRUST_MODES` 校验，直接给 400 + 可选值清单。
+ *    setIpTrustMode 抛错那条路仍然保留 catch 兜底（例如别处约束变严），
+ *    绝不能让它变成 500。
  */
 
 export async function GET(req: NextRequest) {
@@ -75,6 +114,8 @@ export async function POST(req: NextRequest) {
     afdian_user_id?: unknown;
     afdian_token?: unknown;
     afdian_enabled?: unknown;
+    ip_trust_mode?: unknown;
+    origin_verify_key?: unknown;
   };
   try {
     body = await req.json();
@@ -168,9 +209,83 @@ export async function POST(req: NextRequest) {
     tasks.push(setAfdianSettings(patch));
   }
 
+  // 可信 IP：模式 + CF 共享密钥。两项一起改（配 cloudflare 得同时有密钥，见 clientIp.ts），
+  // 所以合成一个 patch 一次写入，别在两个字段之间留下半截配置。
+  //
+  // 语义跟上面的密钥类字段一致：**不传 = 不动，空串 / null = 清除**。
+  // 判「传没传」一律用 `!== undefined`，不能判真假值——空串恰恰是「清除」这个有意义的指令，
+  // 写成 `if (body.ip_trust_mode)` 就会把「清除」静默吞掉，管理员点了没反应。
+  if (body.ip_trust_mode !== undefined || body.origin_verify_key !== undefined) {
+    const patch: { mode?: string | null; originKey?: string | null } = {};
+
+    if (body.ip_trust_mode !== undefined) {
+      const raw = body.ip_trust_mode;
+      // null 跟空串一样算清除（跟 afdian 那几个字段的写法保持一致），其余只收字符串
+      if (raw !== null && typeof raw !== "string") return badRequest("ip_trust_mode 必须是字符串");
+      const v = raw === null ? "" : raw.trim();
+      /*
+       * 非法值在这里拦成 400，**不指望 setIpTrustMode 抛错来兜**：
+       * 它抛的错会落到下面统一的 catch，变成「保存设置失败」500——
+       * 管理员填错一个词却看到 500，会以为是库炸了，白白去查错方向。
+       * 错误信息里把可选值原样列出来，照着改就行。
+       *
+       * 注意校验的是「是否在枚举里」，不是 parseIpTrustMode（它对非法值返回 "none"，
+       * 拿它来校验会把 "Cloudflare" 这种大小写错法**悄悄存成关掉 IP 桶**）。
+       */
+      if (v && !(IP_TRUST_MODES as readonly string[]).includes(v)) {
+        return badRequest(`ip_trust_mode 不合法：${v}（可选 ${IP_TRUST_MODES.join(" / ")}）`);
+      }
+      patch.mode = v || null;
+      changedFields.push("ip_trust_mode");
+    }
+
+    if (body.origin_verify_key !== undefined) {
+      const raw = body.origin_verify_key;
+      if (raw !== null && typeof raw !== "string") return badRequest("origin_verify_key 必须是字符串");
+      const v = raw === null ? "" : raw.trim();
+      /*
+       * 跟 aihubmix_api_key 同一个道理：太短基本是粘贴不全，存进去之后
+       * CF 规则那边的头和库里的值再也对不上，表现是「配了密钥但 IP 一直走 XFF」，
+       * 而且从后台看不出来（只回布尔）。宁可当场 400。
+       * 不含空格：密钥要原样拼进 HTTP 头，带空白/换行会被头解析吃掉或报错。
+       */
+      if (v && (v.length < 8 || /\s/.test(v))) {
+        return badRequest("origin_verify_key 看起来不对（至少 8 位且不含空白字符）");
+      }
+      patch.originKey = v || null;
+      changedFields.push("origin_verify_key");
+    }
+
+    /*
+     * 把模式配成 cloudflare 却没顺带给密钥：这不是错误（密钥可以之后单独配，
+     * 没配时 clientIp 会整体降级按 XFF 取 IP —— 见 lib/clientIp.ts，那是有意设计），
+     * 所以不返回 400。但这是最容易配错、而且配错了**看不出来**的一步，
+     * 留一行 warn：后台点完保存之后，运维在日志里能立刻看到「IP 其实没按 CF 头取」。
+     * 页面上则靠 settings.ip_trust.origin_key_configured 提示。
+     */
+    if (patch.mode === "cloudflare" && patch.originKey === undefined) {
+      console.warn(
+        "[settings] ip_trust_mode 已设为 cloudflare，但本次没提供 origin_verify_key；" +
+          "若库里也没有，IP 将退回按 X-Forwarded-For 取（等于按 Vercel 真实 IP，不按 CF 头）",
+      );
+    }
+
+    tasks.push(
+      (async () => {
+        // 模式先写：它的校验最严，写失败时密钥那步没必要执行
+        if (patch.mode !== undefined) await setIpTrustMode(patch.mode);
+        if (patch.originKey !== undefined) await setOriginVerifyKey(patch.originKey);
+      })(),
+    );
+  }
+
   if (!tasks.length) return badRequest("没有要改的设置");
   try {
     await Promise.all(tasks);
+    // 审计只记字段名，**不记值**：origin_verify_key 是密钥，落进审计表等于多开一个
+    // 长期留存的泄露面（备份、导出、运维查询都会带着它，见 lib/audit.ts 顶部）。
+    // detail 形如 { fields: ["ip_trust_mode", "origin_verify_key"] }，看不出选了哪个模式、
+    // 也看不出密钥任何一位——要还原「当时配了什么」，去看库里当前值。
     await logAudit({
       action: "settings.update",
       actor: { id: actor.id, username: actor.username },
@@ -184,6 +299,17 @@ export async function POST(req: NextRequest) {
       headers: publicHeaders(await getCustomHeaders()),
     });
   } catch (e) {
-    return jsonError(500, "保存设置失败", (e as Error).message);
+    /*
+     * 写库阶段出错要分两种，不能一律 500：
+     *   - setIpTrustMode 的「非法值」错误 → 400。它是输入问题不是服务故障，
+     *     报 500 会把人引去查数据库。理论上上面写库前已经拦过一遍，
+     *     这里是为了「settings 层的约束以后变严」时不至于又变回 500；
+     *   - 其余（库连不上、upsert 失败…）→ 500，跟原来一样。
+     * 用文案里的「非法」识别，因为 settings.ts 目前只有这一个「为输入而抛」的错误，
+     * 而我不允许改它去加错误类型；这段是兜底，正常流程走不到。
+     */
+    const msg = (e as Error)?.message ?? "";
+    if (/非法/.test(msg)) return badRequest(`保存失败：${msg}`);
+    return jsonError(500, "保存设置失败", msg);
   }
 }
