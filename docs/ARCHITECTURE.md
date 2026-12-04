@@ -202,9 +202,11 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
   单价」且能参与分配（有 token 或估算）的待结算记录时**才查一次上游
   （`DEGRADED_FETCH_TIMEOUT_MS = 5 秒`，查不到就本轮不做差值分配）。有单价的正常调用
   不会多发上游请求；不再需要等管理员刷新账单才能拿到钱。
-  注意这条路只在 `usage.ts` 的 `trackCall()` 里触发，**只对对话接口（`CHAT_PATH`）+
-  拿到了 token / 估算的调用**生效；`/v1/models` 之类的辅助请求不结算，
-  `/v1/messages` 等非 chat 路径有 token 时仍由管理员账单的全量结算兜底。
+  注意这条路只在 `usage.ts` 的 `trackCall()` 里触发，触发条件是**这次调用成功、
+  且有 token 或估算**（2026-12-04 复核后放宽，**不再按路径筛**）：
+  `/v1/messages`、`/v1/responses` 这些有 token 的非 chat 调用同样会当场结算；
+  `/v1/models` 之类既没 token 也没估算的辅助请求不参与。同一实例两次查上游至少
+  间隔 30 秒（`DEGRADED_FETCH_MIN_INTERVAL_MS`），管理员账单不受冷却限制。
 - **`relay_usage_snapshot` 记的是一对基线**（2026-12-04 改）：`used_usd`（上次对齐时
   上游累计花费）+ `allocated_usd`（上次对齐时本地已登记金额和）+ `baseline_initialized_at`
   （`null` = 还没对齐过，只对齐、本轮不分配）。差值预算 =

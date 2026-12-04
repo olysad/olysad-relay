@@ -162,7 +162,7 @@ export async function recordUsage(row: UsageRow): Promise<number | null> {
 }
 
 /**
- * 转发路由用的唯一入口：记一条调用，然后（如果是对话请求）异步结算金额。
+ * 转发路由用的唯一入口：记一条调用，然后（如果这次调用可能有金额）异步结算金额。
  *
  * 路由只调这一个函数，不直接碰 meter.ts。三层各管各的：
  *   - recordUsage：写库，失败只丢统计
@@ -172,9 +172,14 @@ export async function recordUsage(row: UsageRow): Promise<number | null> {
 export async function trackCall(row: UsageRow): Promise<void> {
   const id = await recordUsage(row);
   if (id == null) return;
-  // 只有对话请求参与金额分摊（辅助请求没有 token）
-  if (!row.path.startsWith(CHAT_PATH)) return;
-  if (row.prompt_tokens == null && row.completion_tokens == null) return;
+  // 触发面（2026-12-04 复核后放宽）：**不按路径筛**。只要这次调用可能有金额来源
+  // （状态成功 + 有 token 或有估算）就触发一次结算，让「匹配不上单价」的记录
+  // 当场拿到金额。以前只对 /v1/chat/completions 触发，/v1/messages、/v1/responses
+  // 这些有 token 的非 chat 调用只能等管理员刷新——与「不用干等刷新」的设计不符。
+  // /v1/models 这类辅助请求既没 token 也没估算，仍然不进金额结算（记录照写）。
+  if (row.status >= 400) return;
+  const hasToken = row.prompt_tokens != null || row.completion_tokens != null;
+  if (!hasToken && row.estimated_usd == null) return;
 
   const { settleAfterCall } = await import("./meter");
   await settleAfterCall().catch((e) => {

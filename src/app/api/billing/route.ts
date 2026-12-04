@@ -74,7 +74,10 @@ export async function GET(req: NextRequest) {
 
   try {
     // 先结算再读流水：刚按差值结出来的金额要立刻出现在页面上。
-    // 不单独调 fetchUsage：settleOnce 已经查过上游并推进了快照，再查一次是白跑。
+    // 注意这里会查两次上游：settleOnce 只在「确实有待分配的 unpriced 记录」时才查，
+    // 而账单页不管有没有待分配都要显示最新的「已用 / 余额」，所以下面还要补一次
+    // fetchUsage()。管理员手动刷新频率低，两次请求可以接受；想省一次就把
+    // settleOnce 查到的 used 回传给 summarize。
     await settleOnce();
     // 合计走全量求和；ledger 只是最近 100 条，给页面展示
     const charged = await sumAllCharges();

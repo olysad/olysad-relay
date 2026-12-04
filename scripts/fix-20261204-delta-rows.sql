@@ -42,10 +42,14 @@ update public.relay_usage
    and prompt_tokens is null
    and completion_tokens is null;
 
--- 3) 人工改过金额后，把基线标记为「需要重新对齐」（没有 initialized 列时跳过本句）
+-- 3) 人工改过金额后，把基线标记为「需要重新对齐」，让下一次结算同刻重对齐。
+--    守卫：只在基线已初始化时才重置，重复跑本脚本不会把已对齐的基线反复清零
+--    （否则每跑一次都会吞掉「上次对齐以来」的上游增量）。
+--    如果库还没跑 20261212 迁移（没有这一列），删掉本句即可——首轮结算本来就会对齐。
 update public.relay_usage_snapshot
    set baseline_initialized_at = null, seq = seq + 1, sampled_at = now()
- where id = 1;
+ where id = 1
+   and baseline_initialized_at is not null;
 
 commit;
 

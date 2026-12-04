@@ -51,6 +51,22 @@ const MIN = 0.000_001;
 const DEGRADED_FETCH_TIMEOUT_MS = 5_000;
 
 /**
+ * 降级结算查上游的**最小间隔**（进程内冷却，2026-12-04 复核后加）。
+ *
+ * 背景：一条「匹配不上单价」的记录如果因为上游计费延迟一直分不到钱（budget 为负），
+ * 它会一直 pending；加上每笔调用结束都会结算一次，就会变成「每一笔调用都打一次上游」，
+ * 高频时等于放大上游压力。有单价、正常结算的调用本来不该受影响。
+ * 冷却只作用于**调用结束后的那条降级路径**；管理员打开账单 / 主动刷新不受限制。
+ *
+ * 注意：这是进程内计数，Vercel 多实例下每个实例各冷却各的——它只是减压阀，
+ * 不承担精确性（精确性靠快照基线 + seq CAS）。
+ */
+const DEGRADED_FETCH_MIN_INTERVAL_MS = 30_000;
+
+/** 上一次降级结算真的去查上游的时刻（ms）；多实例下不共享，仅用于本实例冷却 */
+let lastDegradedFetchAt = 0;
+
+/**
  * 单条 delta 分配上限（美元）。
  *
  * 防御「异常 budget 把钱塞给单条」：2026-12-04 那次事故里，上游历史花费全落进
@@ -191,10 +207,12 @@ export async function settleFailed(): Promise<number> {
  *                     去查上游（见函数内 shouldFetch）。
  * @param opts.fetchTimeoutMs 查上游的超时（毫秒），不传用 upstream.ts 的默认 20 秒。
  *                     调用结束后的那次传 5 秒：查不到就当本轮不结，不抛错。
+ * @param opts.deltaCooldownMs 降级路径的查上游冷却（毫秒）。只在「调用结束后的
+ *                     降级结算」传（默认 30 秒）；管理员账单 / 主动刷新不传，永远实时查。
  */
 export async function settleOnce(
   knownUsedUsd?: number | null,
-  opts: { includeDelta?: boolean; fetchTimeoutMs?: number } = {},
+  opts: { includeDelta?: boolean; fetchTimeoutMs?: number; deltaCooldownMs?: number } = {},
 ): Promise<SettleResult> {
   const empty: SettleResult = { budget: 0, settled: 0, settledUsd: 0 };
   if (!statsEnabled()) return empty;
@@ -227,8 +245,17 @@ export async function settleOnce(
     if (!wantDelta) return base;
     // 只有「真能参与分配」的记录（权重 > 0）才值得为它查上游：
     // 一条无 token、无估算的记录不参与分配，却会让之后每一笔调用都白打一次上游。
-    const shouldFetch = knownUsedUsd !== undefined || unpriced.some((r) => r.weight > 0);
+    // 再加一道冷却：调用结束后的降级路径最多每 30 秒查一次上游（见常量注释），
+    // 避免「一条一直分不到钱的记录」让每笔调用都打上游。管理员账单不传冷却，永远实时查。
+    const cooledDown =
+      opts.deltaCooldownMs == null || Date.now() - lastDegradedFetchAt >= opts.deltaCooldownMs;
+    const shouldFetch =
+      knownUsedUsd !== undefined || (unpriced.some((r) => r.weight > 0) && cooledDown);
     if (!shouldFetch) return base;
+
+    // 记下这次真的要去查上游的时刻（放在查询前：并发请求也按「最近一次尝试」冷却，
+    // 否则查询耗时的窗口里会挤进更多请求）。
+    if (opts.deltaCooldownMs != null) lastDegradedFetchAt = Date.now();
 
     const used = await fetchUsed(knownUsedUsd, opts.fetchTimeoutMs);
     if (used === null) {
@@ -355,8 +382,11 @@ export async function settleOnce(
     if (!claimed) return base;
 
     // 第三步：按计划写金额。0 行 = 并发中被别人先结掉了，不能算进 settled。
-    // （那种情况下快照的 allocated_usd 会略大于真实累计，属于「下次少分一点」的
-    //  保守方向，不会重复给钱。）
+    // 那种情况下快照的 allocated_usd 会略大于真实累计：下一轮 allocatedGain 偏小、
+    // budget 偏大，差额会重新进入待分配——正常情况下会补回给仍然 pending 的记录
+    // （不丢钱）。但若那条记录已被并发的另一条路径以**不同金额**结掉（配了单价 /
+    // 7 天估算转正），差额就成了「幻影预算」，会分给别的 unpriced 记录——
+    // 窄窗口的小额多记，属已知局限（复核 2026-12-04 指出）。
     let settledN = settledBase;
     let settledUsd = settledUsdBase;
     const now = new Date().toISOString();
@@ -647,12 +677,15 @@ async function loadPending(): Promise<PendingRow[]> {
  * 用户也没法核对账。现在：
  *   - 有单价的正常调用：settleOnce 里 unpriced 为空，不会发任何上游请求（行为不变）；
  *   - 真碰上没单价的：当场尝试按 token 占比分配，查上游用 5 秒短超时，
- *     超时/失败按「本轮不结」静默处理（只打日志），不影响调用响应。
+ *     超时/失败按「本轮不结」静默处理（只打日志），不影响调用响应；
+ *   - 同一实例内两次查上游至少间隔 `DEGRADED_FETCH_MIN_INTERVAL_MS`（30 秒）：
+ *     一条一直分不到钱的记录不会让每笔调用都去打上游。管理员账单不受这个冷却限制。
  * 全程不抛异常，调用方的转发正确性不依赖这里。
  */
 export async function settleAfterCall(): Promise<void> {
   await settleOnce(undefined, {
     includeDelta: true,
     fetchTimeoutMs: DEGRADED_FETCH_TIMEOUT_MS,
+    deltaCooldownMs: DEGRADED_FETCH_MIN_INTERVAL_MS,
   });
 }

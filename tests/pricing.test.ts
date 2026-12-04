@@ -190,4 +190,19 @@ describe("lookup：放宽匹配后仍要守住的错配边界", () => {
     const table = buildTable({ "gemini-*": [1, 1] });
     assert.equal(lookup(table, "google-vertex/gemini-4-hydrogen"), null);
   });
+
+  it("变体词不算版本后缀：表里只有 gpt-4o 时，gpt-4o-mini 不能按 gpt-4o 计价", () => {
+    // 2026-12-04 复核 P2：第三层只要求「表名是前缀 + 紧跟分隔符」，会把 -mini
+    // 当成版本后缀，导致 mini 按大模型价格记（差十几倍）。现在排除已知变体词。
+    const table = buildTable({ "gpt-4o": [2.5, 10] });
+    assert.equal(lookup(table, "gpt-4o-mini"), null);
+    assert.equal(lookup(table, "vendor/gpt-4o-mini"), null);
+    assert.equal(lookup(table, "gpt-4o-flash"), null);
+    // 日期 / 版本后缀仍然允许（这才是后缀匹配的本来用途）
+    assert.equal(lookup(table, "gpt-4o-2024-11-20")?.prompt_per_mtok, 2.5);
+    assert.equal(lookup(table, "gpt-4o-v2")?.prompt_per_mtok, 2.5);
+    // 表里真的有 mini 条目时完全同名优先，不受影响
+    const withMini = buildTable({ "gpt-4o": [2.5, 10], "gpt-4o-mini": [0.15, 0.6] });
+    assert.equal(lookup(withMini, "gpt-4o-mini")?.prompt_per_mtok, 0.15);
+  });
 });

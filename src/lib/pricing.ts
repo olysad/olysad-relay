@@ -76,6 +76,37 @@ export async function loadPrices(force = false): Promise<Map<string, Price>> {
 }
 
 /**
+ * 已知的「模型变体」后缀词：`gpt-4o` 与 `gpt-4o-mini` 是两个不同模型、价格不同，
+ * 不能把 mini 当成 `gpt-4o` 的版本后缀去命中。
+ *
+ * 为什么需要：第三层只要求「表名是模型名前缀 + 紧跟分隔符」，所以表里只有 `gpt-4o`
+ * 时，调用 `gpt-4o-mini` 会命中 `gpt-4o` 的价格（实测差十几倍）。日期 / 版本后缀
+ * （`-2024-11-20`、`-v2`）仍要允许，所以只排除已知的变体词。
+ * 宁可漏配（退回差值估算），也不能把 mini 按大模型计价。
+ */
+const VARIANT_SUFFIXES = new Set([
+  "mini",
+  "micro",
+  "nano",
+  "tiny",
+  "small",
+  "flash",
+  "lite",
+  "light",
+  "turbo",
+  "fast",
+  "search",
+  "preview",
+  "thinking",
+]);
+
+/** rest 形如 "-mini" / "-mini-2024-01-01"：取第一段判断是不是已知变体词 */
+function isVariantSuffix(rest: string): boolean {
+  const first = rest.slice(1).split(/[-.:_]/)[0];
+  return first != null && first !== "" && VARIANT_SUFFIXES.has(first.toLowerCase());
+}
+
+/**
  * 找「表里的名字是模型名的前缀」的单价：完全同名，或表名后面紧跟分隔符。
  *
  * 禁止反向匹配（表名比模型名长）——以前允许 "name.startsWith(model)"，
@@ -96,6 +127,8 @@ function lookupExactOrPrefix(table: Map<string, Price>, model: string): Price | 
     // 得留给 lookup 的第四层「前缀剥离」去试 `b`。模型名里的 "/" 是厂商前缀，
     // 不是版本后缀分隔符。
     if (!rest || !/^[-.:_]/.test(rest)) continue;
+    // 变体词不算版本后缀：表里只有 gpt-4o 时，gpt-4o-mini 不能按 gpt-4o 计价。
+    if (isVariantSuffix(rest)) continue;
     if (!best || name.length > best.name.length) best = { name, price };
   }
   return best?.price ?? null;
