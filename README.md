@@ -25,12 +25,30 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 >    `GET /api/admin/settings` 新增 `ip_trust: { mode, configured, origin_key_configured }`。
 >
 > **需要你做什么（不配 = 没修好）**：全部是**数据库配置，没有新增环境变量**，改完不用重新部署。
-> 在 `/admin` 里配，或 `POST /api/admin/settings`：
 >
-> 1. 生成密钥：`openssl rand -hex 32`（≥ 8 位、不含空白，否则 400）；
-> 2. CF 控制台 → **Rules → Transform Rules → Modify Request Header** → 建规则：
->    `Hostname equals <你的域名>` 时 **Set static** 头 `X-Relay-Origin-Key` = 第 1 步那串；
-> 3. 后台把 `ip_trust_mode` 设为 `cloudflare`，`origin_verify_key` 填同一串，**一起保存**。
+> 1. 生成密钥：`openssl rand -hex 32`（≥ 8 位、不含空白，否则 400；**只用 ASCII**）。
+> 2. CF 控制台 → **Rules → Transform Rules** → 选 **`Modify Request Header`**
+>    （⚠️ **别选 `Remove HTTP header from request`**，那是删头的模板，配完不生效）→ 建规则：
+>    - If incoming requests match：**All incoming requests**（或 Custom filter 里
+>      `Hostname equals <你的域名>`；两种都行，前者覆盖更全）
+>    - Then → Modify request header → Operation **`Set static`**
+>      → Header name `X-Relay-Origin-Key` → Value 填第 1 步那串
+>    - `Place at` 选一个（必填，不填存不下）
+>    - **最后一定要点 Deploy / 保存并部署**——Transform Rules 是「保存」和「部署」两步，
+>      只保存不部署不生效，这是最常见的坑。
+> 3. 写入后台配置。⚠️ **`/admin` 页面目前没有这两个字段的输入框**（分步实施的取舍：
+>    先落接口、界面留到后续），所以要用 `POST /api/admin/settings` 写：
+>
+>    ```bash
+>    # 先在浏览器登录 /admin，从开发者工具复制 relay_session Cookie
+>    curl -X POST https://<你的域名>/api/admin/settings \
+>      -H "Cookie: relay_session=<你的会话>" \
+>      -H "Content-Type: application/json" \
+>      -d '{"ip_trust_mode":"cloudflare","origin_verify_key":"<第 1 步那串>"}'
+>    ```
+>
+>    也可以在能连库的环境里调 `setIpTrustMode()` + `setOriginVerifyKey()` 直接写
+>    （密钥会自动加密；**不要手写 SQL 贴明文**，那样 `getSecret` 解不开，等于没配）。
 >
 > > ⚠️ **两项必须一起配**。只设 `ip_trust_mode=cloudflare` 而不配密钥，
 > > 代码无法区分真假 CF 头，会按「密钥没配 → 退回 XFF 首段」= CF 节点 IP = **原来的 bug 原样回来**，
@@ -42,13 +60,18 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 > ```bash
 > curl -s https://<你的域名>/api/ping       # 期望 "ipTrust":"cloudflare"（回 "none" = 没配 / 配错 / 读配置失败）
 > # 管理员身份：期望 "mode":"cloudflare","configured":true,"origin_key_configured":true
-> curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
 > # 同一台机器连登几次，审计 / 用量里的 client_ip 应当是同一个 IP，而不是 162.158.x.x
 > ```
 >
+> > **2026-12-04 生产已验证**：按上面配完后，同一台机器连续 5 次登录，审计里
+> > `client_ip` 全部稳定为同一个真实出口 IP（`120.227.33.72`，不再是 CF 节点地址），
+> > IP 限流恢复工作。**注意规则保存后 CF 边缘节点同步需要几分钟**，刚配完可能还延用旧的
+> > 降级行为，等一会儿再测，别急着判定失败。
+>
 > **如实提醒**：① 配置有 **60 秒缓存**，其它实例最坏 60 秒后才生效；
 > ② 数据库抖动时 `getIpTrustMode()` 读库失败、不回落旧缓存 → 当 `none` → **IP 桶临时关闭**
-> （方向是「失效」不是「误封」，但确实存在）；③ 集中度告警是**事后发现**，不代替正确配置。
+> （方向是「失效」不是「误封」，但确实存在）；③ 集中度告警是**事后发现**，且采样是进程内的，
+> **Vercel 多实例下触发率偏低，只能当弱信号**——判断 IP 是否正常以审计里 `client_ip` 是否稳定为准。
 >
 > **没有迁移、没有 schema 改动**（`relay_settings` 是现成的 key/value 表），直接部署即可。
 > 细节见 [docs/SECURITY.md](docs/SECURITY.md) 的「可信客户端 IP」和

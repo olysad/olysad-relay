@@ -277,12 +277,32 @@ IP 值一律 `trim` 后截到 64 字符（IPv4 / IPv6 都收）。
    > 只对「经 CF 的请求」生效——这正是要的：绕过 CF 直连 Vercel 的请求天然没有这个头，
    > 校验必然不过，也就不会被伪造。
 
-3. **在后台把两项一起配**：`/admin` 里 `ip_trust_mode` 选 `cloudflare`，
-   `origin_verify_key` 填第 1 步那串，保存。顺序上先配 CF 规则还是先配后台都行，
-   但**两者都到位之前，IP 一直是按 XFF 取的**。
+3. **把两项一起配**。`/admin` 页面目前**没有这两个字段的输入框**（分步实施的取舍：
+   这一轮先落接口 / 配置层，界面留到后续），所以走 `POST /api/admin/settings`：
+
+   ```bash
+   # 先在浏览器登录 /admin，从 DevTools 复制 relay_session Cookie
+   curl -X POST https://<你的域名>/api/admin/settings \
+     -H "Cookie: relay_session=<会话>" \
+     -H "Content-Type: application/json" \
+     -d '{"ip_trust_mode":"cloudflare","origin_verify_key":"<第 1 步那串>"}'
+   ```
+
+   也可以在能连库的环境里调 `setIpTrustMode()` + `setOriginVerifyKey()` 直接写。
+   **不要手写 SQL 贴明文**：密钥必须走 `encryptValue`（`setOriginVerifyKey` 内部会做），
+   直接写明文的话 `getSecret` 解不开、返回 null，等于没配。
+
+   顺序上先配 CF 规则还是先配这里都行，但**两者都到位之前，IP 一直是按 XFF 取的**。
 
    > 走接口时注意：两项一起提交，别只提交模式——`setIpTrustMode` 和
    > `setOriginVerifyKey` 在同一个 patch 里写入，不留半截配置。
+
+   > **踩过的两个坑（2026-12-04 实际配置时遇到）**：
+   > ① 在 CF 的 Transform Rules 里选错了模板——用了 **`Remove HTTP header from request`**
+   > （删头的模板），配完不生效。要选 **`Modify Request Header`**。
+   > ② 规则存了但没部署。Transform Rules 是「保存」+「部署」两步，只保存不生效。
+   > 另外规则里的 `Place at` 是必填项，不选存不下。
+   > 配完**等几分钟**让 CF 边缘节点同步，刚配完立刻测可能还是旧行为，别急着判定失败。
 
 4. **验证生效**（见下面「怎么确认它真的生效了」）。
 
@@ -304,6 +324,12 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
 3. **看登录 IP 是否真的按真实 IP 聚合**：登录几次后查审计 / 用量里的 `client_ip`，
    同一台机器的多次请求应当是**同一个 IP**（前置 CF 后它还应当是 CF 出口前的真实 IP，
    而不是 `162.158.x.x` 这类 CF 节点地址）。
+
+   > **2026-12-04 生产已验证**：按上面的步骤配完后，同一台机器连续 5 次登录，
+   > 审计里 `client_ip` 全部稳定为 `120.227.33.72`（该机器的真实出口 IP），
+   > 不再出现 CF 节点地址，IP 桶恢复按真实 IP 聚合。
+   > 验证方法：在能跑脚本的环境里连续发几次登录请求，再查
+   > `relay_audit_log` 里这几条记录的 `client_ip` 是否同一个值。
 
 4. **看自检告警**（见下一节）：集中度告警没响，是「没坏」的弱证据，不是证明。
 
