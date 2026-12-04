@@ -76,19 +76,48 @@ export async function loadPrices(force = false): Promise<Map<string, Price>> {
 }
 
 /**
+ * 找「表里的名字是模型名的前缀」的单价：完全同名，或表名后面紧跟分隔符。
+ *
+ * 禁止反向匹配（表名比模型名长）——以前允许 "name.startsWith(model)"，
+ * 结果 "gemini-4-hydrogen" 会撞上别的以同前缀开头的条目、
+ * "claude-fable-5-2" 会撞上 "claude-fable-5"，算出来的钱是错的。
+ * 同一层里多个候选时取**最长**的表名（越具体越优先）。
+ */
+function lookupExactOrPrefix(table: Map<string, Price>, model: string): Price | null {
+  const exact = table.get(model);
+  if (exact) return exact;
+
+  let best: { name: string; price: Price } | null = null;
+  for (const [name, price] of table) {
+    if (name.includes("*")) continue;
+    if (!model.startsWith(name)) continue;
+    const rest = model.slice(name.length);
+    // 分隔符**不含 "/"**：`a/b` 若用 "/" 当分隔符会先命中表里的 `a`（误配），
+    // 得留给 lookup 的第四层「前缀剥离」去试 `b`。模型名里的 "/" 是厂商前缀，
+    // 不是版本后缀分隔符。
+    if (!rest || !/^[-.:_]/.test(rest)) continue;
+    if (!best || name.length > best.name.length) best = { name, price };
+  }
+  return best?.price ?? null;
+}
+
+/**
  * 在单价表里找模型对应的价格。
  *
  * 顺序（越来越宽松）：
  *   1. 完全相同的名字；
  *   2. 单价表里写的通配行，比如 "claude-*"；
- *   3. 调用记录里的模型名比表里多一个后缀，比如表里 "gpt-4o"、实际调 "gpt-4o-2024-11-20"。
+ *   3. 调用记录里的模型名比表里多一个后缀，比如表里 "gpt-4o"、实际调 "gpt-4o-2024-11-20"；
+ *   4. 上游给模型名加了厂商前缀，比如实际调 "google-vertex/gemini-4-hydrogen"、
+ *      表里只有裸名 "gemini-4-hydrogen"：按 "/" 从左到右逐段剥掉前缀再试。
  *
- * 注意：**不允许反着匹配**（表里名字比模型名长）。以前允许 "name.startsWith(model)"，
- * 结果 "gemini-4-hydrogen" 会撞上别的以同前缀开头的条目、
- * "claude-fable-5-2" 会撞上 "claude-fable-5"，算出来的钱是错的。
+ * 第 3、4 层都只认「完全同名」和「表名是模型名前缀 + 紧跟分隔符」两种，且都不允许
+ * 反着匹配。第 4 层剥到只剩最后一段就停，不会无限剥；剥出的每一段同样取最长表名。
  * 宁可匹配不到（退回差值估算），也不能匹配错。
+ *
+ * 导出是为了让测试能直接喂纯函数表数据（不触库）；业务里请用 priceCost / estimateCostUsd。
  */
-function lookup(table: Map<string, Price>, model: string): Price | null {
+export function lookup(table: Map<string, Price>, model: string): Price | null {
   const exact = table.get(model);
   if (exact) return exact;
 
@@ -105,15 +134,22 @@ function lookup(table: Map<string, Price>, model: string): Price | null {
 
   // 模型名带后缀（日期 / 版本号）：表里的名字必须是模型名的前缀，并且后面紧跟分隔符，
   // 避免 "gpt-4" 命中 "gpt-4o"
-  let bestSuffix: { name: string; price: Price } | null = null;
-  for (const [name, price] of table) {
-    if (name.includes("*")) continue;
-    if (!model.startsWith(name)) continue;
-    const rest = model.slice(name.length);
-    if (!rest || !/^[-.:_/]/.test(rest)) continue;
-    if (!bestSuffix || name.length > bestSuffix.name.length) bestSuffix = { name, price };
+  const suffix = lookupExactOrPrefix(table, model);
+  if (suffix) return suffix;
+
+  // 前缀剥离：模型名里没有 "/" 就没有可剥的前缀，到此为止
+  if (!model.includes("/")) return null;
+
+  const segments = model.split("/");
+  // i 从 1 开始：a/b/c-model → 先试 b/c-model，再试 c-model；i 到最后一整段为止，
+  // 不会把模型名本身也剥空。空段（连续斜杠）跳过，避免拿空串去查表。
+  for (let i = 1; i < segments.length; i++) {
+    const rest = segments.slice(i).join("/");
+    if (!rest) continue;
+    const hit = lookupExactOrPrefix(table, rest);
+    if (hit) return hit;
   }
-  return bestSuffix?.price ?? null;
+  return null;
 }
 
 /** 有单价就用它算这条记录的金额；返回 null 表示这个模型没配单价 */

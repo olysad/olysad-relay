@@ -70,11 +70,20 @@ create table if not exists public.relay_pricing (
 
 alter table public.relay_pricing enable row level security;
 
+-- used_usd / allocated_usd 是一对基线，不是绝对值：
+--   used_usd      上次对齐时上游的累计花费
+--   allocated_usd 上次对齐时本地已登记金额之和
+-- 差值预算 = (used_now - used_usd) - (allocated_now - allocated_usd)，
+-- 这样上游的历史花费（本地没有对应记录的那一段）不会被分给新记录。
+-- baseline_initialized_at 为 null 表示基线还没对齐过（服务端会先对齐、本轮不分配）。
+-- 详见 migrations/20261212_usage_snapshot_baseline.sql。
 create table if not exists public.relay_usage_snapshot (
-  id         smallint primary key default 1,
-  seq        bigint   not null default 0,
-  used_usd   numeric(12,6) not null default 0,
-  sampled_at timestamptz not null default now(),
+  id                      smallint primary key default 1,
+  seq                     bigint   not null default 0,
+  used_usd                numeric(12,6) not null default 0,
+  allocated_usd           numeric(12,6) not null default 0,
+  baseline_initialized_at timestamptz,
+  sampled_at              timestamptz not null default now(),
   constraint relay_usage_snapshot_single_row check (id = 1)
 );
 

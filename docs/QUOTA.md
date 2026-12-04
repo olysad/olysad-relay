@@ -32,8 +32,10 @@
   所以卡在 $4.9 / $5 时，下一笔照常放行（可能冲到 $5.1），**再下一笔**才返回 `402` 暂停。
 - **累计口径**：不按时间窗口、不自动清零。每条记录按 `cost_usd` 优先、
   没有就按 `estimated_usd`（无 usage 时的临时估算，见 [BILLING.md](BILLING.md)），
-  两者都没有算 0。没配单价的调用在管理员刷新账单前是「待定」，这段时间
-  它还没贡献花费，限额判断会略微宽松（宁可晚拦，不乱拦）；想让它更及时就配单价。
+  两者都没有算 0。**没配单价的调用不再无限期「待定」**：调用结束后如果本轮有匹配不上
+  单价的记录，会当场尝试查一次上游（5 秒短超时）做差值结算；但如果上游计费还在延迟、
+  或者这次查询失败，记录仍可能短暂「待定」，这段时间它还没贡献花费，限额判断会略微
+  宽松（宁可晚拦，不乱拦）；想让它更及时就配单价。
   **无 token 的成功调用也会先按估算占额度**，不会白嫖。
 
 - **恢复**：把限额调高，下一笔立即放行。**没有「取消限额」这个操作了**——
@@ -125,7 +127,7 @@ HTTP 402
 | --- | --- |
 | `src/lib/quota.ts` | 判定层：`limitOfUser` / `spentByUser`（按 `user_id` 求和）/ `isOverLimit` / `totalAllocatedLimit` / `DEFAULT_LIMIT_USD`（= 0） |
 | `src/lib/budget.ts` | 剩余余额 `remainingBudget()` + 分配校核 `checkAllocation()` |
-| `src/lib/meter.ts` | 无 usage 的调用用 `estimated_usd` 临时占额，结算时换成 `cost_usd` |
+| `src/lib/meter.ts` | 无 usage 的调用用 `estimated_usd` 临时占额，结算时换成 `cost_usd`；差值按快照一对基线算增量，调用后在有未匹配单价的记录时按需降级结算 |
 | `src/lib/selfUsage.ts` | 展示层：把判定结果整理成 dashboard 要的形状（余额、百分比） |
 | `src/lib/users.ts` | `adminCreateUser`——建号时把初始额度写进去（不传 = 0） |
 | `src/app/[...path]/route.ts` | 转发前的额度闸门（`402`），记账时写 `user_id` |

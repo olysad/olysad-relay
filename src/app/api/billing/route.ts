@@ -60,8 +60,9 @@ async function summarize(
 /**
  * 当前账单（已用 / 充值额 / 估算余额 / 流水）。**仅管理员**。
  *
- * 这里同时会把「待定」金额结掉：没配单价的调用只能靠上游累计花费做差值估算，
- * 而那就必须查一次上游——所以管理员打开账单是这件事唯一的触发点（见 meter.ts 文件头）。
+ * 这里同时会把「待定」金额结掉：没配单价的调用要靠上游累计花费做差值估算，
+ * 所以这里是最完整的一次结算触发点（调用结束后也会在有「匹配不上单价」的记录时
+ * 做一次短超时降级结算，见 meter.ts 的 settleAfterCall）。
  */
 export async function GET(req: NextRequest) {
   if (!statsEnabled()) return statsDisabled();

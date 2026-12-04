@@ -52,8 +52,8 @@ src/
     ├── ratelimit.ts  # 限流：已验证密钥走数据库共享计数，攻击面路径用进程内
     ├── audit.ts      # 管理操作审计（旁路写 relay_audit_log，失败不影响业务）
     ├── billing.ts    # 账单流水（展示用最近 100 条 / 合计用全量分页）
-    ├── meter.ts      # 调用金额结算（单价优先，差值兜底；无 usage 先估算占额）
-    ├── pricing.ts    # 模型单价表 + 按 token 算金额 + 无 usage 的粗估
+    ├── meter.ts      # 调用金额结算（单价优先，差值兜底；快照记一对基线；无 usage 先估算占额）
+    ├── pricing.ts    # 模型单价表 + 四层匹配（同名→通配→后缀→前缀剥离）+ 按 token 算金额 + 无 usage 的粗估
     ├── priceSync.ts  # 单价自动刷新：抓数据源、解析、比对差异（从不写库）+ SSRF 校验
     ├── serviceFee.ts # 充值服务费：阶梯校验 + 分段累进计算（/orders 充值报价与后台计算器共用）
     ├── stream.ts     # 流式响应 usage 嗅探（兼容 OpenAI / Anthropic / Gemini）+ 字节计数
@@ -197,6 +197,21 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
   两条都是单向、无环；估算只写一列，不参与结算决策。
 - **`usage.ts` 用动态 import + catch** 调 meter，meter 挂了也不影响写库。
 - **账单和计量各自依赖 `upstream.ts`**，不互相 import：账单功能坏了不影响金额统计，反之亦然。
+- **`meter.ts` 的结算触发点（2026-12-04 改）**：管理员账单走全量 `settleOnce()`（默认
+  20 秒超时查上游）；每次调用结束走 `settleAfterCall()`，**只有本轮确实存在「匹配不上
+  单价」且能参与分配（有 token 或估算）的待结算记录时**才查一次上游
+  （`DEGRADED_FETCH_TIMEOUT_MS = 5 秒`，查不到就本轮不做差值分配）。有单价的正常调用
+  不会多发上游请求；不再需要等管理员刷新账单才能拿到钱。
+  注意这条路只在 `usage.ts` 的 `trackCall()` 里触发，**只对对话接口（`CHAT_PATH`）+
+  拿到了 token / 估算的调用**生效；`/v1/models` 之类的辅助请求不结算，
+  `/v1/messages` 等非 chat 路径有 token 时仍由管理员账单的全量结算兜底。
+- **`relay_usage_snapshot` 记的是一对基线**（2026-12-04 改）：`used_usd`（上次对齐时
+  上游累计花费）+ `allocated_usd`（上次对齐时本地已登记金额和）+ `baseline_initialized_at`
+  （`null` = 还没对齐过，只对齐、本轮不分配）。差值预算 =
+  「上游自上次对齐以来的增量」−「本地自上次对齐以来的增量」，上游历史花费不会分给新记录。
+  两条基线**必须同一时刻采样**，所以初始化只由服务端做（刚查到的上游值 + 此刻本地累计），
+  迁移 SQL 只加列、不填基线。读快照时**不**在 `allocated_usd` 缺列时兜底成 0
+  ——那样等于静默回到旧公式。
 - **单价结算完全不碰上游**：上游账单接口连不上时，配了单价的模型照样精确结算。
 - **上游密钥只从 `settings.ts` 读**（数据库 + AES-256-GCM），`upstream.ts` 是唯一的出口。
 - **`balance.ts` 是 `quota.ts` 的又一个调用方**（免登录余额查询走 `limitOfUser` /
@@ -237,7 +252,8 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 - 为什么：2026-12 踩过一次——「成功但没 token」的记录掉进分支缝里，
   永不结算、一直挂在「待定」，是把数字算歪了才发现的。这类问题从界面上很难看出。
   2026-12-02 已经改成「无 token 先写 `estimated_usd` 占限额、参与 delta 结算」，
-  但**模型没配单价时估算为 null**，这类记录仍会一直待定（有上游差额时才结）。
+  2026-12-04 又改成调用结束就按需触发一次降级结算；但**模型没配单价时估算为 null**，
+  这类记录只有在下一轮差值结算碰到上游增量时才会结，仍可能长期「待定」。
 - 做法：管理页「上游账单」旁边显示一行「最近 7 天未结算 N 条」，
   N 超过阈值（比如 50）标红。数据直接查 `relay_usage` 里 `settled_at is null` 的行。
 - 更进一步的告警：单个模型连续 N 次都没 token（说明上游这个模型不带 usage），
