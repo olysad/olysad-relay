@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, requireApiAdmin, serverError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
@@ -132,7 +132,7 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch (e) {
-    return jsonError(500, "读取账号列表失败", (e as Error).message);
+    return serverError("读取账号列表失败", e);
   }
 }
 
@@ -176,8 +176,7 @@ export async function POST(req: NextRequest) {
       allocationWarning = check.warning;
     } catch (e) {
       // 校核本身出错（读不到已分配总额）就不能稳妥地放行，直接回 500 让管理员重试
-      console.error("[admin/users] 建号前限额校核失败:", (e as Error).message);
-      return jsonError(500, "检查可用余额失败，请稍后再试", (e as Error).message);
+      return serverError("检查可用余额失败，请稍后再试", e);
     }
   }
 
@@ -200,7 +199,6 @@ export async function POST(req: NextRequest) {
     };
     return Response.json(payload, { status: 201 });
   } catch (e) {
-    console.error("[admin/users] 建号失败:", (e as Error).message);
-    return jsonError(500, "创建账号失败", (e as Error).message);
+    return serverError("创建账号失败", e);
   }
 }

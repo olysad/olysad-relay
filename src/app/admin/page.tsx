@@ -86,7 +86,10 @@ function AdminView({ username }: { username: string }) {
         <div className="head">
           <div>
             <h1>管理员设置</h1>
-            <p className="sub" id="status">
+            {/* 这里原来有个 status 的 id，和「模型单价明细」里的状态位撞了：
+                脚本里 7 处 $('status') 本该写单价明细的状态，实际全写到这个段落上，
+                把「当前账号：xxx」覆盖成「加载中…」。行内文案不需要 id，删掉。 */}
+            <p className="sub">
               当前账号：{username} · 管理员
             </p>
           </div>

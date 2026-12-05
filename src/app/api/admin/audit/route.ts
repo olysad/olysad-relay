@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, requireApiAdmin, serverError, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { adminClient } from "@/lib/supabase";
 import { isAuditAction, type AuditAction } from "@/lib/audit";
@@ -120,6 +120,6 @@ export async function GET(req: NextRequest) {
 
     return Response.json({ total: countRes.count ?? 0, rows });
   } catch (e) {
-    return jsonError(500, "读取审计日志失败", (e as Error).message);
+    return serverError("读取审计日志失败", e);
   }
 }

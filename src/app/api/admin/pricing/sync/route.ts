@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, requireApiAdmin, serverError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import { getPricingSourceUrl } from "@/lib/settings";
@@ -92,7 +92,7 @@ export async function GET(req: NextRequest) {
       diff: publicDiff(r.diff),
     });
   } catch (e) {
-    return jsonError(500, "刷新失败", (e as Error).message);
+    return serverError("刷新失败", e);
   }
 }
 
@@ -174,6 +174,6 @@ export async function POST(req: NextRequest) {
     });
     return Response.json({ ok: true, applied: r.applied, models: toWrite.map((m) => m.model) });
   } catch (e) {
-    return jsonError(500, "写入单价失败", (e as Error).message);
+    return serverError("写入单价失败", e);
   }
 }

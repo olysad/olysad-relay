@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, requireApiAdmin, serverError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
@@ -97,7 +97,7 @@ export async function GET(req: NextRequest) {
       headers: publicHeaders(await getCustomHeaders()),
     });
   } catch (e) {
-    return jsonError(500, "读取设置失败", (e as Error).message);
+    return serverError("读取设置失败", e);
   }
 }
 

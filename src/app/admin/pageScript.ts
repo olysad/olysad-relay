@@ -1099,18 +1099,22 @@ function tip(msg, type) {
 }
 
 async function loadSettings() {
-  $('status').textContent = '加载中…';
+  // 注意：这里**不再**写 $('status')（2026-12-05 修）。
+  // 那个 id 在 DOM 里是「模型单价明细」的状态位，而本函数是「网站设置」Tab 的加载器——
+  // 原来它把加载/失败状态写到另一个 Tab 的状态位上，结果是：
+  //   ①「网站设置」Tab 里看不到任何加载反馈；
+  //   ② 切到「模型单价」Tab 会看到莫名冒出来的「加载中…」。
+  // 本 Tab 的反馈本来就有更合适的地方：失败走 tip() 弹 toast + afLoadFailed() 把
+  // 爱发电块标成「未加载」，成功则直接渲染出各块状态，不需要额外的文本状态位。
   try {
     const res = await fetch('/api/admin/settings', { cache: 'no-store' });
     if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
     if (res.status === 403) {
-      $('status').textContent = '没有权限';
       tip('当前账号不是管理员，无法读取或修改设置。', 'err');
       return;
     }
     if (!res.ok) {
       const e = await res.json().catch(() => ({}));
-      $('status').textContent = '加载失败：' + (e.error || res.status);
       afLoadFailed('设置加载失败：' + (e.error || res.status));
       return;
     }
@@ -1118,9 +1122,7 @@ async function loadSettings() {
     renderStatus();
     // 请求头是列表，单独渲染（跟「上游密钥」那种单值状态块不一样）
     loadHeadersFromServer(last.headers);
-    $('status').textContent = '';
   } catch {
-    $('status').textContent = '网络错误，稍后刷新页面重试';
     afLoadFailed('网络错误，稍后刷新页面重试');
   }
 }

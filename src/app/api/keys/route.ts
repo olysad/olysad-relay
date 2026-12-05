@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { jsonError, requireApiUser, statsDisabled } from "@/lib/apiAuth";
+import { jsonError, requireApiUser, serverError, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { KEY_LIMIT, createKey, listKeys } from "@/lib/keys";
 
@@ -23,7 +23,7 @@ export async function GET(req: NextRequest) {
     const keys = await listKeys(user.id);
     return Response.json({ keys, limit: KEY_LIMIT });
   } catch (e) {
-    return jsonError(500, "读取密钥失败", (e as Error).message);
+    return serverError("读取密钥失败", e);
   }
 }
 
@@ -48,6 +48,6 @@ export async function POST(req: NextRequest) {
     }
     return Response.json({ key: result.key, plaintext: result.plaintext }, { status: 201 });
   } catch (e) {
-    return jsonError(500, "创建密钥失败", (e as Error).message);
+    return serverError("创建密钥失败", e);
   }
 }

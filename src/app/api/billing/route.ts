@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, requireApiAdmin, serverError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit } from "@/lib/audit";
 import { relayTarget, statsEnabled } from "@/lib/config";
 import {
@@ -88,7 +88,7 @@ export async function GET(req: NextRequest) {
     res.headers.set("Cache-Control", recheck ? "no-store" : "private, max-age=60");
     return res;
   } catch (e) {
-    return jsonError(500, "读取账单失败", (e as Error).message);
+    return serverError("读取账单失败", e);
   }
 }
 
@@ -149,7 +149,7 @@ export async function POST(req: NextRequest) {
     const usage = await fetchUsage();
     return Response.json(await summarize(ledger, charged, usage.used_usd, usage.error));
   } catch (e) {
-    return jsonError(500, "调整充值额失败", (e as Error).message);
+    return serverError("调整充值额失败", e);
   }
 }
 
@@ -179,6 +179,6 @@ export async function DELETE(req: NextRequest) {
     const usage = await fetchUsage();
     return Response.json(await summarize(ledger, charged, usage.used_usd, usage.error));
   } catch (e) {
-    return jsonError(500, "撤回失败", (e as Error).message);
+    return serverError("撤回失败", e);
   }
 }

@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { SESSION_COOKIE, sessionCookieOptions, serializeCookie } from "@/lib/auth";
-import { jsonError, requireApiUser } from "@/lib/apiAuth";
+import { jsonError, requireApiUser, serverError } from "@/lib/apiAuth";
 import { bumpSessionVersion } from "@/lib/users";
 import { logAudit } from "@/lib/audit";
 
@@ -42,7 +42,6 @@ export async function POST(req: NextRequest) {
     );
     return res;
   } catch (e) {
-    console.error("[auth/logout-all] 失败:", (e as Error).message);
-    return jsonError(500, "退出所有设备失败", (e as Error).message);
+    return serverError("退出所有设备失败", e);
   }
 }

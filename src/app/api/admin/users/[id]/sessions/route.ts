@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, notFound, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, notFound, requireApiAdmin, serverError, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { bumpSessionVersion, findUserById } from "@/lib/users";
 import { logAudit } from "@/lib/audit";
@@ -53,7 +53,6 @@ export async function POST(req: NextRequest, ctx: Ctx) {
 
     return Response.json({ ok: true });
   } catch (e) {
-    console.error("[admin/users/sessions] 强制下线失败:", (e as Error).message);
-    return jsonError(500, "强制下线失败", (e as Error).message);
+    return serverError("强制下线失败", e);
   }
 }

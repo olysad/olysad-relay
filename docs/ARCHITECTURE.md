@@ -62,6 +62,7 @@ src/
     ├── audit.ts      # 管理操作审计（旁路写 relay_audit_log，失败不影响业务）
     ├── billing.ts    # 账单流水（展示用最近 100 条 / 合计用全量分页）
     ├── meter.ts      # 调用金额结算（单价优先，差值兜底；快照记一对基线；无 usage 先估算占额）
+    │                 #   delta 分配算法抽成纯函数 planDeltaAllocation，有单测 tests/meter-delta.test.ts
     ├── pricing.ts    # 模型单价表 + 四层匹配（同名→通配→后缀→前缀剥离）+ 按 token 算金额 + 无 usage 的粗估
     ├── priceSync.ts  # 单价自动刷新：抓数据源、解析、比对差异（从不写库）+ SSRF 校验
     ├── serviceFee.ts # 充值服务费：阶梯校验 + 分段累进计算（/orders 充值报价与后台计算器共用）

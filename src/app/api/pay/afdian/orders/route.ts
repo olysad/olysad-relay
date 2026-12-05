@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { buildPayUrl } from "@/lib/afdian";
-import { badRequest, jsonError, requireApiUser, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, requireApiUser, serverError, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { createOrder, listOrders } from "@/lib/orderStore";
 import { logAudit } from "@/lib/audit";
@@ -84,7 +84,7 @@ export async function GET(req: NextRequest) {
       page_size: PAGE_SIZE,
     });
   } catch (e) {
-    return jsonError(500, "读取订单失败", (e as Error).message);
+    return serverError("读取订单失败", e);
   }
 }
 

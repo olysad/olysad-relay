@@ -421,6 +421,8 @@ curl https://你的域名/v1/chat/completions \
 > 跑完先在 `/admin`「收费管理」填爱发电凭据，充值入口才对用户可见。
 > **2026-12-04 的计费修复要先跑 `20261212_usage_snapshot_baseline.sql`，再部署代码**
 > （顺序不能反，见顶部那条升级须知）。
+> **`20261214_revoke_public_all_tables.sql` 是 20261213 的完整版**，把其余 9 张表也收回，
+> 同样是纯加固、不赶时间（应用全走 service_role，不受影响）。
 > **`20261213_afdian_orders_revoke_public.sql` 是纯加固、不赶时间**：
 > 收回 `anon` / `authenticated` 对订单表的表级权限，跑不跑都不影响功能（应用全走
 > `service_role`）。它的意义是给「RLS 被误关」补一层保险——生产库 2026-12-04 已手工执行。
@@ -458,6 +460,7 @@ curl https://你的域名/v1/chat/completions \
 | `20261211_afdian_usd_amount.sql` | 订单表加 `usd_amount`（目标本金）/ `fee_usd`（服务费），`amount_cny` 语义改为应付人民币；旧单按汇率快照回填 | **所有人**（不跑的话建单 500；列表 / 查单 / 报价只读旧列，不受影响。必须在 `20261210` 之后跑） |
 | `20261212_usage_snapshot_baseline.sql` | 快照加 `allocated_usd`（本地已登记金额基线）+ `baseline_initialized_at`（是否对齐过）；**只加列不初始化**，基线由服务端在首次结算时同刻对齐 | **所有人**（不跑的话差值结算报错、没配单价的调用永远「待定」，因为读快照缺列会直接报错而不是静默降级；**必须先跑本迁移再部署代码**） |
 | `20261213_afdian_orders_revoke_public.sql` | **收回 `anon` / `authenticated` 对订单表的全部表级权限**（只 revoke，不动 RLS、不动 `service_role`） | **所有人**（不跑不会坏，只是少一层防护：订单表以前只靠「RLS 开启 + 无策略」兜底，一旦 RLS 被误关，这两个角色就能直接读全表订单与支付流水。**已部署的生产库 2026-12-04 已手工执行过**） |
+| `20261214_revoke_public_all_tables.sql` | **收回 `anon` / `authenticated` 对 public schema 全部表 + 全部 SECURITY DEFINER 函数的权限**（遍历 pg_tables，将来新表也自动覆盖） | **所有人**（20261213 只救了订单表，其余 9 张是同一个洞——`relay_users` 的密码哈希、`relay_keys` 的密钥哈希、`relay_settings` 里加密的上游密钥都只靠 RLS 单层兜底。**生产库 2026-12-05 已执行并做了反证**：关掉 RLS 后 authenticated 仍是 permission denied） |
 
 > ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
 > 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。

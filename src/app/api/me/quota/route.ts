@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { jsonError, requireApiUser, statsDisabled } from "@/lib/apiAuth";
+import { jsonError, requireApiUser, serverError, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { selfQuota } from "@/lib/selfUsage";
 
@@ -30,6 +30,6 @@ export async function GET(req: NextRequest) {
     const q = await selfQuota({ id: user.id, role: user.role });
     return Response.json(q);
   } catch (e) {
-    return jsonError(500, "读取额度失败", (e as Error).message);
+    return serverError("读取额度失败", e);
   }
 }

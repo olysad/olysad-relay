@@ -167,6 +167,29 @@
 请求头值和用户密钥明文。查询接口 `GET /api/admin/audit`（仅管理员），管理页「审计」Tab 展示。
 细节见 [AUDIT.md](AUDIT.md)。
 
+### 500 错误不对外透传内部信息（2026-12-05）
+
+**规矩：接口里所有 500 一律用 `apiAuth.ts` 的 `serverError(label, e)`，不要自己拼
+`jsonError(500, ..., (e as Error).message)`。**
+
+背景：原来 28 处 500 都直接 `(e as Error).message`，而那个 message 多半是 PostgREST
+原始报错，带表名、列名、约束名（`relation "public.relay_users" does not exist`、
+`duplicate key value violates unique constraint "relay_users_username_key"`）。
+匿名可达的只有 `/api/auth/login` 一个（其余是已登录/管理员接口），但都会把 DB 结构细节
+漏给调用方。**注意**：`LoginForm` 遇到中文 `error` 会直接返回、不显示 `detail`
+（`LoginForm.tsx:179`），所以网页用户看不到——但直接 curl API 的人能拿到，
+而且已登录的普通用户调别的接口也能。
+
+`serverError` 的行为：
+
+- **生产**（`NODE_ENV=production`）：响应体只有 `{error: label}`，原始 message 只进
+  `console.error("[api] <label>: ...")`；
+- **开发**：响应体带 `detail`，方便本地排查；
+- 日志统一在这里打——调用点**不要**再自己 `console.error` 一遍（原来有 7 处重复打两行）。
+
+`label` 同时是「给用户看的文案」和「日志里的标识」，所以写「建号失败」这种既友好又能定位的短语。
+**别用它改写 503**（未配 Supabase 那种是配置提示，不是内部错误，`statsDisabled()` 是单独的）。
+
 ### 按 IP 做限流键：从「靠环境保证」改成「靠配置声明」（2026-12-04 重做）
 
 原来的口径是：`x-forwarded-for` / `x-real-ip` 都是**请求头**，在自建服务器上调用方随便填，

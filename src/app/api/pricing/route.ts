@@ -2,16 +2,7 @@ import { NextRequest } from "next/server";
 import { adminClient } from "@/lib/supabase";
 import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
-import {
-  badRequest,
-  isAdmin,
-  jsonError,
-  notFound,
-  parseKeyId,
-  requireApiAdmin,
-  requireApiUser,
-  statsDisabled,
-} from "@/lib/apiAuth";
+import { badRequest, isAdmin, jsonError, notFound, parseKeyId, requireApiAdmin, requireApiUser, serverError, statsDisabled } from "@/lib/apiAuth";
 import { loadPrices, fetchAllPrices } from "@/lib/pricing";
 import { buildScope } from "@/lib/usage";
 
@@ -98,7 +89,7 @@ export async function GET(req: NextRequest) {
       })) satisfies PricingRow[],
     });
   } catch (e) {
-    return jsonError(500, "读取单价失败", (e as Error).message);
+    return serverError("读取单价失败", e);
   }
 }
 
@@ -159,7 +150,7 @@ export async function POST(req: NextRequest) {
     });
     return Response.json({ ok: true });
   } catch (e) {
-    return jsonError(500, "保存单价失败", (e as Error).message);
+    return serverError("保存单价失败", e);
   }
 }
 
@@ -185,6 +176,6 @@ export async function DELETE(req: NextRequest) {
     });
     return Response.json({ ok: true });
   } catch (e) {
-    return jsonError(500, "删除单价失败", (e as Error).message);
+    return serverError("删除单价失败", e);
   }
 }

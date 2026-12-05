@@ -17,6 +17,36 @@ export function jsonError(status: number, error: string, detail?: string) {
   return Response.json(detail ? { error, detail } : { error }, { status });
 }
 
+/**
+ * 500 专用：**生产环境不回 detail**，只把它写进服务端日志。
+ *
+ * 为什么单独开一个（2026-12-05）：原来 28 处 500 都直接传
+ * `(e as Error).message`，而那个 message 多半是 PostgREST 的原始报错，
+ * 里面带表名、列名、约束名（例如 `relation "public.relay_users" does not exist`
+ * / `duplicate key value violates unique constraint "relay_users_username_key"`）。
+ * 这些是给排障用的内部结构信息，不该出现在接口响应里：
+ *
+ *   - 匿名可达的 `/api/auth/login` 是唯一能触发 500 的公开接口，
+ *     虽然前端 `LoginForm` 遇到中文 error 会直接返回、不显示 detail（见 :179），
+ *     但**直接 curl API 的人照样能拿到**；
+ *   - 已登录用户的接口 500 也会把表结构细节漏给普通用户。
+ *
+ * 开发环境（`NODE_ENV !== "production"`）保留 detail，方便本地排查。
+ * **不要**用它来改写 503（未配 Supabase 那种是配置提示，不是内部错误）。
+ *
+ * @param label 对外文案，必须是中文、不含内部信息（前端见到中文会直接显示）
+ * @param e     原始异常，只进日志
+ */
+export function serverError(label: string, e: unknown): Response {
+  const detail = e instanceof Error ? e.message : String(e);
+  // 日志统一在这里打：调用点不要再自己 console.error 一遍（2026-12-05 收口，
+  // 原来有 7 处调用点在 catch 里打了一条、这里又打一条，生产日志重复两行）。
+  // 想加更具体的模块前缀就改 label——它同时是「对用户的文案」和「日志里的标识」，
+  // 所以 label 要写成「建号失败」这种既对用户友好、又能定位的短语。
+  console.error(`[api] ${label}:`, detail);
+  return jsonError(500, label, process.env.NODE_ENV === "production" ? undefined : detail);
+}
+
 export function unauthorized() {
   return jsonError(401, "未登录");
 }

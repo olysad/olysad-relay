@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, serverError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit } from "@/lib/audit";
 import { SESSION_COOKIE, sessionCookieOptions, serializeCookie, signSession } from "@/lib/auth";
 import { statsEnabled } from "@/lib/config";
@@ -125,7 +125,6 @@ export async function POST(req: NextRequest) {
     );
     return res;
   } catch (e) {
-    console.error("[auth/login] 失败:", (e as Error).message);
-    return jsonError(500, "登录失败", (e as Error).message);
+    return serverError("登录失败", e);
   }
 }

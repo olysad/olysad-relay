@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, notFound, parseKeyId, requireApiUser, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, notFound, parseKeyId, requireApiUser, serverError, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { buildScope, loadCallsPage, type CallPathFilter, type CallStatusFilter } from "@/lib/usage";
 
@@ -42,6 +42,6 @@ export async function GET(req: NextRequest) {
     });
     return Response.json(res);
   } catch (e) {
-    return jsonError(500, "读取记录失败", (e as Error).message);
+    return serverError("读取记录失败", e);
   }
 }

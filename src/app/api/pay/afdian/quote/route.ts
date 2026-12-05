@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { fetchUsdCnyRate } from "@/lib/afdian";
-import { badRequest, jsonError, requireApiUser, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, requireApiUser, serverError, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { hitRateLimit } from "@/lib/ratelimit";
 import { getAfdianSettings, getServiceFeeTiersRaw } from "@/lib/settings";
@@ -55,7 +55,7 @@ export async function GET(req: NextRequest) {
       return jsonError(403, "充值暂未开启", "管理员还没配好爱发电充值");
     }
   } catch (e) {
-    return jsonError(500, "读取充值配置失败", (e as Error).message);
+    return serverError("读取充值配置失败", e);
   }
 
   try {
@@ -79,6 +79,6 @@ export async function GET(req: NextRequest) {
     });
   } catch (e) {
     // 汇率源挂了 / 超时：给一句用户能看懂的话，detail 留给排错
-    return jsonError(500, "汇率查询失败，稍后再试", (e as Error).message);
+    return serverError("汇率查询失败，稍后再试", e);
   }
 }

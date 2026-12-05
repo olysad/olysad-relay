@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, notFound, requireApiUser, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, notFound, requireApiUser, serverError, statsDisabled } from "@/lib/apiAuth";
 import { statsEnabled } from "@/lib/config";
 import { deleteKey, updateKey } from "@/lib/keys";
 
@@ -55,7 +55,7 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
     if (!key) return notFound();
     return Response.json({ key });
   } catch (e) {
-    return jsonError(500, "更新密钥失败", (e as Error).message);
+    return serverError("更新密钥失败", e);
   }
 }
 
@@ -72,6 +72,6 @@ export async function DELETE(req: NextRequest, ctx: Ctx) {
     if (!ok) return notFound();
     return Response.json({ ok: true });
   } catch (e) {
-    return jsonError(500, "删除密钥失败", (e as Error).message);
+    return serverError("删除密钥失败", e);
   }
 }

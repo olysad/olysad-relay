@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { badRequest, jsonError, notFound, requireApiAdmin, statsDisabled } from "@/lib/apiAuth";
+import { badRequest, jsonError, notFound, requireApiAdmin, serverError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit, type AuditAction } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
 import {
@@ -253,8 +253,7 @@ export async function PATCH(req: NextRequest, ctx: Ctx) {
     // allocation_warning 只在「拿不到余额、没能满额校核」时出现，前端据此弹提醒。
     return Response.json(allocationWarning ? { user: row, allocation_warning: allocationWarning } : { user: row });
   } catch (e) {
-    console.error("[admin/users] 修改失败:", (e as Error).message);
-    return jsonError(500, "修改失败", (e as Error).message);
+    return serverError("修改失败", e);
   }
 }
 
@@ -292,7 +291,6 @@ export async function DELETE(req: NextRequest, ctx: Ctx) {
     // 调用记录不删（relay_usage.key_id 置空），只是不再归属任何人
     return Response.json({ ok: true });
   } catch (e) {
-    console.error("[admin/users] 删除失败:", (e as Error).message);
-    return jsonError(500, "删除失败", (e as Error).message);
+    return serverError("删除失败", e);
   }
 }

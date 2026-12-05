@@ -352,27 +352,18 @@ export async function settleOnce(
 
     // 按 token 占比分配（2026-12-04 改）：以前是 budget / 条数 均分，
     // 短请求和长请求拿一样多；现在按 (prompt + completion) 占比，更接近真实开销。
-    const totalWeight = weighted.reduce((s, r) => s + r.weight, 0);
-    const plan: { id: number; amt: number }[] = [];
-    let rest = budget;
-    for (let i = 0; i < weighted.length; i++) {
-      const r = weighted[i]!;
-      const last = i === weighted.length - 1;
-      // 最后一条吃掉前面按比例算出来的舍入余量（rest 一直跟着减）
-      let amt = last ? rest : round6((budget * r.weight) / totalWeight);
-      if (amt > DELTA_MAX_PER_ROW_USD) {
-        console.warn(
-          `[meter] 单条 delta 分配 ${amt} 超过上限 $${DELTA_MAX_PER_ROW_USD}，本条只记上限（id=${r.id}）`,
-        );
-        amt = DELTA_MAX_PER_ROW_USD;
-      }
-      // 防御浮点误差：别让 last 的额超过还没分出去的 rest
-      if (amt > rest) amt = round6(rest);
-      if (amt <= 0) continue;
-      plan.push({ id: r.id, amt });
-      rest = round6(rest - amt);
+    //
+    // 算法本体在 planDeltaAllocation（纯函数，有单测 tests/meter-delta.test.ts）。
+    // 这里只负责「准备入参 → 打日志 → 落库」。
+    const alloc = planDeltaAllocation(budget, weighted);
+    if (alloc.truncatedCount > 0) {
+      console.warn(
+        `[meter] 本轮有 ${alloc.truncatedCount} 条 delta 分配超过单条上限 $${DELTA_MAX_PER_ROW_USD}，只记上限`,
+      );
     }
-    const plannedSum = round6(plan.reduce((s, p) => s + p.amt, 0));
+    const plan = alloc.plan;
+    const plannedSum = alloc.plannedSum;
+    const rest = alloc.rest;
 
     // 先抢快照（CAS）：抢不到说明另一路结算已经在分配这同一段上游增量，
     // 本轮直接放弃，否则两边会把同一笔钱重复登记。
@@ -552,14 +543,99 @@ async function settlePriced(pending: PendingRow[]): Promise<{
   return { pricedSettled, pricedUsd, unpriced };
 }
 
+/** tokenWeight 只看这三个字段（单独声明，便于单测构造，不用造完整 PendingRow） */
+export interface WeightInput {
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  estimated_usd: number | null;
+}
+
 /** delta 分配的权重：这条记录的可比开销大小（负数 / null 按 0 算） */
-function tokenWeight(r: PendingRow): number {
+export function tokenWeight(r: WeightInput): number {
   const tokens = Math.max(0, r.prompt_tokens ?? 0) + Math.max(0, r.completion_tokens ?? 0);
   if (tokens > 0) return tokens;
   // 没有 token、但有估算（route.ts 只给配了单价的模型估）：用「等价 token 数」当权重，
   // 让它也参与 delta 分配。否则上游为它花的钱会在「没有可分配对象」分支被直接消费掉，
   // 永久少记（复核发现的 P1：旧实现是分给它们，新实现一度把它们全过滤掉）。
   return Math.max(0, (r.estimated_usd ?? 0) * 1_000_000);
+}
+
+/** delta 分配只需要「id + 权重」（权重由 tokenWeight 预先算好，调用方已过滤 weight > 0） */
+export interface DeltaRow {
+  id: number;
+  weight: number;
+}
+
+/** 单条 delta 的资金分配结果 */
+export interface DeltaPlan {
+  /** 每条要记的金额（金额 <= 0 的不会进来） */
+  plan: { id: number; amt: number }[];
+  /** 计划分配总额 */
+  plannedSum: number;
+  /** 整轮分完还剩多少（> MIN 表示这部分被丢弃，只打 warn） */
+  rest: number;
+  /** 有多少条被单条上限截断过（用于调用方打日志） */
+  truncatedCount: number;
+}
+
+/**
+ * delta 分配算法（纯函数，不查库、不写库）。
+ *
+ * 从 settleOnce 里抽出来的原因（2026-12-05）：这段是整个计费系统里**最容易算错钱**
+ * 的十几行——按 token 占比分配、单条上限、余量顺延、浮点防御全挤在一起，
+ * 而它原来埋在 216 行的 settleOnce 中间，**没有任何单测能碰到它**。
+ * 抽成纯函数之后 tests/meter-delta.test.ts 可以把每个分支都钉死。
+ *
+ * 规则（2026-12-04 定，改动前先看 docs/BILLING.md 的「分配规则」）：
+ *   1. 按 token 占比分配，权重见 tokenWeight；
+ *   2. **`amt` 按原始 `budget` 的比例算，不是按剩下的 `rest`**——所以前面某条被
+ *      截断之后，后面几条拿到的仍是它们应有的那份，不会被前一条吃掉；
+ *   3. 单条超过 `DELTA_MAX_PER_ROW_USD` 时**这条只记上限**，省下的钱留在 rest 里
+ *      继续往后分；只有整轮分完 rest 还有剩（> MIN）才是真的丢弃；
+ *   4. **最后一条直接拿走当前 rest**（含前面按比例分配留下的舍入余量）；
+ *   5. 防御浮点：任何一条都不会超过当前 rest。
+ *
+ * @param budget 本轮可分配的美元金额（已扣掉各种不可分配的情况）
+ * @param rows   待结算记录，weight > 0，调用方保证已按 id 升序
+ */
+export function planDeltaAllocation(budget: number, rows: DeltaRow[]): DeltaPlan {
+  if (!rows.length || budget <= 0) {
+    return { plan: [], plannedSum: 0, rest: Math.max(0, budget), truncatedCount: 0 };
+  }
+
+  const totalWeight = rows.reduce((s, r) => s + r.weight, 0);
+  // 权重全 0：按条数均分，避免除零。正常路径不会走到（调用方已过滤 weight > 0），留作兜底。
+  const useWeight = totalWeight > 0;
+  const denominator = useWeight ? totalWeight : rows.length;
+
+  const plan: { id: number; amt: number }[] = [];
+  let rest = round6(budget);
+  let truncatedCount = 0;
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]!;
+    const last = i === rows.length - 1;
+    const share = useWeight ? r.weight / denominator : 1 / rows.length;
+    let amt = last ? rest : round6(budget * share);
+
+    if (amt > DELTA_MAX_PER_ROW_USD) {
+      amt = DELTA_MAX_PER_ROW_USD;
+      truncatedCount++;
+    }
+    // 防御浮点误差：别让任何一条（尤其 last）的额超过还没分出去的 rest
+    if (amt > rest) amt = round6(rest);
+    if (amt <= 0) continue;
+
+    plan.push({ id: r.id, amt });
+    rest = round6(rest - amt);
+  }
+
+  return {
+    plan,
+    plannedSum: round6(plan.reduce((s, p) => s + p.amt, 0)),
+    rest,
+    truncatedCount,
+  };
 }
 
 /**

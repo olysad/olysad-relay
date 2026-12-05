@@ -421,8 +421,10 @@ create table public.relay_afdian_orders (
   完全押在「RLS 一直开着」上。实测关掉 RLS 后 `authenticated` 能读到全部订单（当时 3 条）。
   现在即使 RLS 被误关，这两个角色也会因没有表权限被直接拒绝——双层防护。
   `service_role` 的权限不动（应用全部走它）。
-  **本次只处理订单表**；`relay_users` / `relay_keys` / `relay_settings` 等其余 9 张表
-  仍是「RLS 开启 + 无策略」的单层兜底，要收紧时照 20261213 各来一份即可。
+  **2026-12-05 已扩展到全部表**：`20261214_revoke_public_all_tables.sql` 遍历 public schema
+  把所有表（含 `relay_users` / `relay_keys` / `relay_settings`）和所有 SECURITY DEFINER 函数的
+  public 授权一并收回。生产库已执行并做了反证（关掉 RLS 后 `authenticated` 仍被
+  permission denied）。现在这 10 张表都是**双层**防护：RLS + 表权限。
 
 ## 幂等与并发
 
