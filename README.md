@@ -264,6 +264,7 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 | **看以后想做成什么样（未实施）** | [docs/future/](docs/future/)（天一支付已放弃；兑换码规划；爱发电 Webhook 设想在 [docs/AFDIAN.md](docs/AFDIAN.md) 文末） |
 | **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
 | 搞懂代码结构、模块依赖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **看已知技术债 / 打算重构** | [docs/ARCHITECTURE.md 的「2026-12-05 全局审查留下的技术债」](docs/ARCHITECTURE.md#2026-12-05-全局审查留下的技术债)（另有安全类在 [SECURITY.md](docs/SECURITY.md) 的已知局限、计费类在 [BILLING.md](docs/BILLING.md) 的已知局限） |
 | 动手前扫一眼别踩已知的坑 | [docs/PITFALLS.md](docs/PITFALLS.md) |
 
 ## 它做什么
