@@ -77,6 +77,30 @@ export interface ForwardOptions {
    * 判断「传没传」用 `opts.rateKey !== undefined` 这类 `!== undefined`，不要用真值判断。
    */
   allowedModels?: string[] | null;
+
+  /**
+   * 流式调用结束时，把嗅探到的**回答正文**交出来（2026-12-05 新增）。
+   *
+   * ## 为什么需要这个钩子
+   *
+   * 网页对话要把这一轮的回答落库。流式响应服务端是原样透传的，
+   * 如果不交出正文，落库的 assistant 消息只能是空串——历史里每条 AI 回复都是空的，
+   * 对话历史等于废掉（实测踩到：库里 10 条 assistant 全是长度 0）。
+   *
+   * ## 为什么不自己再 tee 一份流
+   *
+   * `teeForUsage` 已经在读同一条流了，正文是**顺手**从同一个解析里取的
+   * （`SSEUsage.text`，零额外 IO）。再 tee 一次会多一份缓冲和一条 reader，
+   * 而且谁先 GC 谁断流的风险也翻倍。
+   *
+   * ## 语义
+   *
+   * - **只对流式调用**有意义（非流式的正文调用方自己从响应体取）。
+   * - 在 `after()` 里、**记账之后**调用，参数是嗅探到的完整正文（可能为空串）。
+   * - **只读通知**：这个回调抛错会被吞掉（记一行日志），不影响记账、不影响响应。
+   * - 不传就什么都不做（API 入口保持老行为）。
+   */
+  onStreamText?: (text: string) => void | Promise<void>;
 }
 
 /**
@@ -655,6 +679,19 @@ export async function forward(
       // 刚花掉的钱要立刻反映到限额判断里：spentByUser 有 2 秒缓存，不清的话
       // 下一次调用可能还读着旧值，卡在限额边上的账号就能多过一笔。
       if (userId != null) invalidateSpent(userId);
+
+      // 正文钩子（见 ForwardOptions.onStreamText）：网页对话靠它把回答落库。
+      //
+      // **放在记账之后**：落库失败绝不能影响记账；反过来记账万一抛了，
+      // 也不能让对话历史跟着丢——所以两个各自 try。
+      // 钩子自己抛错只记一行日志，不往上报（after() 里抛也没人接）。
+      if (opts?.onStreamText) {
+        try {
+          await opts.onStreamText(u.text ?? "");
+        } catch (e) {
+          console.error("[relay] 流式正文回调失败（不影响记账）:", (e as Error).message);
+        }
+      }
     });
     return response;
   }

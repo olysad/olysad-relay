@@ -612,3 +612,58 @@ describe("返回形状", () => {
     await assert.rejects(() => store.createChat(ALICE, null), /没有返回 id/);
   });
 });
+
+describe("空回答不落库（2026-12-05：第一版写空串导致历史里 AI 回复全空白）", () => {
+  /** 让 getOwnedChat 认为这个会话属于当前用户 */
+  function ownedByMe() {
+    return { data: chatRow(), error: null };
+  }
+
+  it("assistant 内容是空串 → 只有「取会话」那一次查询，不写消息", async () => {
+    resetState();
+    state.results = [ownedByMe()];
+    await store.appendMessage(12, ALICE, { role: "assistant", content: "" });
+
+    assert.equal(callsTo("relay_chat_messages").length, 0, "空回答不该往消息表写任何东西");
+    // 取会话那一步照常发生（否则就没法判断归属）
+    assert.equal(callsTo("relay_chats").length, 1);
+  });
+
+  it("assistant 内容只有空白 → 同样不写", async () => {
+    resetState();
+    state.results = [ownedByMe()];
+    await store.appendMessage(12, ALICE, { role: "assistant", content: "   \n  " });
+    assert.equal(callsTo("relay_chat_messages").length, 0);
+  });
+
+  it("assistant 有真正内容 → 正常写（别把这条防护做成「一概不写」）", async () => {
+    resetState();
+    state.results = [
+      ownedByMe(),              // getOwnedChat
+      { data: null, error: null }, // 查最大 seq
+      { data: null, error: null }, // insert
+      { data: null, error: null }, // update 会话
+    ];
+    await store.appendMessage(12, ALICE, { role: "assistant", content: "海洋看起来是蓝色" });
+    const msgs = callsTo("relay_chat_messages");
+    assert.equal(msgs.length, 2, "一次查 seq、一次 insert");
+    const ins = msgs.find((c) => c.ops.includes("insert"));
+    assert.ok(ins, "应当有 insert");
+    assert.equal((ins!.payload as { content: string }).content, "海洋看起来是蓝色");
+  });
+
+  it("user 消息即使是空串也不被这条防护拦掉（那是前端的事，不是这里）", async () => {
+    resetState();
+    state.results = [
+      ownedByMe(),
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+    ];
+    await store.appendMessage(12, ALICE, { role: "user", content: "" });
+    assert.ok(
+      callsTo("relay_chat_messages").some((c) => c.ops.includes("insert")),
+      "空串 user 消息仍然要写（判断只针对 assistant）",
+    );
+  });
+});

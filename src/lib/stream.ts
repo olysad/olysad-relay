@@ -49,7 +49,30 @@ export interface SSEUsage {
    * 这里累计的就是「这次流一共发了多少」。
    */
   bytes?: number;
+  /**
+   * 从流里拼出来的**正文**（2026-12-05 新增）。
+   *
+   * 为什么要它：网页对话要把这一轮的回答落库（`relay_chat_messages`），
+   * 而流式响应在服务端是**原样透传**的，不解析正文的话只能存空串——
+   * 那样对话历史里每一条 assistant 都是空的，等于把历史废掉。
+   *
+   * 这里顺手收集是**零额外成本**的：嗅探侧本来就在逐行解析 SSE，
+   * 只是在已有的解析里多取一个字段。**不要**为此再 `tee` 一份流。
+   *
+   * 只对「有 choices[0].delta.content / delta.text」的形状收集；
+   * 拿不到就是空串。上限见 `MAX_SNIFF_TEXT_CHARS`。
+   */
+  text?: string;
 }
+
+/**
+ * 嗅探侧最多收集多少字符的正文。
+ *
+ * 这不是「消息长度上限」（那是 `chatLimits.MESSAGE_MAX_CHARS`），而是
+ * **嗅探器内存的保险丝**：正常情况下回答远短于此；真遇到异常长的流，
+ * 停在这里也不至于把 Vercel 实例内存吃满。截断与否在写入方处理。
+ */
+const MAX_SNIFF_TEXT_CHARS = 200_000;
 
 /** 只认正数：0 / 缺失 / 非数字一律当「没拿到」，不要用 0 覆盖前面已经嗅到的值 */
 function posNum(v: unknown): number | undefined {
@@ -118,6 +141,8 @@ async function sniffSSE(stream: ReadableStream<Uint8Array>): Promise<SSEUsage> {
   let bytes = 0;
   // 嗅探结果：拿不到 usage 就是空对象，不会 reject
   const found: SSEUsage = { seen: false };
+  // 正文收集器的累加器（见 SSEUsage.text）。和 usage 共用同一次解析
+  let text = "";
 
   try {
     for (;;) {
@@ -137,6 +162,10 @@ async function sniffSSE(stream: ReadableStream<Uint8Array>): Promise<SSEUsage> {
           const obj = JSON.parse(payload);
           absorb(found, obj);
           if (typeof obj?.model === "string" && !found.model) found.model = obj.model;
+          // 顺手收正文：**只取纯文本增量，只认 string**（数组形式是多模态，本阶段不支持）
+          if (text.length < MAX_SNIFF_TEXT_CHARS) {
+            text += deltaTextFrom(obj);
+          }
         } catch { /* 单个分片解析失败不影响整体 */ }
       }
     }
@@ -154,5 +183,45 @@ async function sniffSSE(stream: ReadableStream<Uint8Array>): Promise<SSEUsage> {
 
   // 客户端断开时嗅探可能提前结束，这里记的是「已经读到的字节」，仍然是有效的下限
   found.bytes = bytes;
+  // 正文按字符上限截一下，写库方不用再判断长度
+  found.text = text.length > MAX_SNIFF_TEXT_CHARS ? text.slice(0, MAX_SNIFF_TEXT_CHARS) : text;
   return found;
+}
+
+/**
+ * 从一个 SSE 分片里取**纯文本增量**。
+ *
+ * 只认三种形状（和前端 `chat/sse.ts` 的 `textFromChunk` 保持同一套认法，
+ * 但这里**不复用**它：那个在前端目录，`lib/` 不该反向依赖 `app/`）：
+ *   1. OpenAI 系：`choices[0].delta.content`
+ *   2. Anthropic 系：`delta.text`（content_block_delta）
+ *   3. 补全老形状：`choices[0].text`
+ *
+ * **只接受 string**：数组（多模态）、对象一律当没有。本阶段只做纯文本，
+ * 收到别的形状说明上游给了不该给的东西，宁可漏存也不要存错。
+ */
+function deltaTextFrom(obj: unknown): string {
+  if (typeof obj !== "object" || obj === null) return "";
+  const o = obj as Record<string, unknown>;
+
+  const choices = o.choices;
+  if (Array.isArray(choices) && choices.length > 0) {
+    const first = choices[0];
+    if (typeof first === "object" && first !== null) {
+      const c = first as Record<string, unknown>;
+      const delta = c.delta;
+      if (typeof delta === "object" && delta !== null) {
+        const t = (delta as Record<string, unknown>).content;
+        if (typeof t === "string") return t;
+      }
+      const t2 = c.text;
+      if (typeof t2 === "string") return t2;
+    }
+  }
+  const delta = o.delta;
+  if (typeof delta === "object" && delta !== null) {
+    const t = (delta as Record<string, unknown>).text;
+    if (typeof t === "string") return t;
+  }
+  return "";
 }

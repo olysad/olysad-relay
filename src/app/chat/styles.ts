@@ -115,7 +115,7 @@ export const chatCss = `
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
-  padding: 16px 14px 8px;
+  padding: 16px 14px 12px;
   display: flex; flex-direction: column;
 }
 /* 消息条：撑满滚动容器的高度（min-height: 100%），否则「内容不满一屏」时
@@ -129,6 +129,10 @@ export const chatCss = `
 
 /* 一条消息：左右分开靠 align，不靠 float */
 .ch-msg { display: flex; flex-direction: column; max-width: 100%; }
+/* 最后一条消息下面留出呼吸空间（2026-12-05 用户反馈：输入框贴着最后一个气泡太挤）。
+   用 padding 而不是 margin：margin 在 flex 容器里会和滚动到底部的高度计算打架，
+   表现成「滚到底还差一截没露出来」。滚到底时这一块正好把气泡从输入框上推开。 */
+.ch-scroll-inner > :last-child { padding-bottom: 20px; }
 .ch-msg.user { align-items: flex-end; }
 .ch-msg.assistant { align-items: flex-start; }
 
@@ -469,6 +473,9 @@ export const chatCss = `
 /* 一条会话：名字 + 时间 + 删除键。⚠️ 不要把它做成整行 <button>：
    里面还有一个删除按钮，button 套 button 是无效 HTML，键盘顺序也会乱。
    整行是容器，点击目标是里面的 <a>。 */
+/* 一条会话：**两行**——标题一行、时间一行，左对齐。
+   （2026-12-05 用户反馈「列表 item 样式不好看」：之前时间单独居中在下面，
+   和上方的标题撑得上下分离、中间空一块，看着像没对齐。） */
 .chat-item {
   display: flex; align-items: center; gap: 2px;
   border-radius: 8px;
@@ -482,10 +489,10 @@ export const chatCss = `
 
 .chat-link {
   flex: 1 1 auto; min-width: 0;
-  display: flex; flex-direction: column; gap: 1px;
-  min-height: 42px; padding: 6px 8px;
+  display: flex; flex-direction: column; justify-content: center; gap: 2px;
+  min-height: 40px; padding: 6px 10px;
   border-radius: 8px;
-  color: #1f2328; font-size: 13px; line-height: 1.4;
+  color: #1f2328; font-size: 13px; line-height: 1.35;
   text-decoration: none;
   /* ⚠️ 必须有：下面的 .chat-item.active .chat-link::before 是 position:absolute，
      需要一个定位祖先。没有它时它会相对更外层的容器定位，那条竖线就跑到
@@ -498,15 +505,25 @@ export const chatCss = `
    用 top/left 明确锚在 .chat-link 的左内边缘，不再靠负 margin 猜——
    负 margin 在字号 / 行高变化时会漂到文字中间去。 */
 .chat-item.active .chat-link::before {
-  content: ""; position: absolute; top: 50%; left: 0;
+  content: ""; position: absolute; top: 50%; left: 2px;
   transform: translateY(-50%);
-  width: 3px; height: 18px; border-radius: 2px; background: #1f2328;
+  width: 3px; height: 16px; border-radius: 2px; background: #1f2328;
 }
+/* 当前会话的正文往右让 4px，避免文字压在那条竖线上 */
+.chat-item.active .chat-link { padding-left: 12px; }
+
 .chat-title {
   display: block; width: 100%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  /* 标题是主要信息：稍粗一点，和时间拉开层次 */
+  font-weight: 500;
 }
-.chat-time { font-size: 10.5px; color: #8b949e; font-variant-numeric: tabular-nums; }
+/* 时间：和标题左对齐（不再居中），小一号、更淡 */
+.chat-time {
+  display: block;
+  font-size: 11px; color: #8b949e; font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
 
 /* 删除键：34px，鼠标悬停 / 键盘 focus / 当前会话 / 长按露出才显示。
    手机上没有悬停（那 34px 太容易误触），所以窄屏默认常显——见下面的媒体查询。 */

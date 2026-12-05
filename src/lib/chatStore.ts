@@ -229,6 +229,21 @@ export async function appendMessage(
   const chat = await getOwnedChat(chatId, userId);
   if (!chat) return; // 不是你的会话：静默不做，调用方那边表现为这一条没存上
 
+  /*
+   * **空内容不写**（2026-12-05 加）。
+   *
+   * 起因：第一版流式落库拿不到正文、一律写空串，结果历史里每条 assistant
+   * 都是长度 0——用户点开会话只看得到自己说的话，AI 的回复全是空白。
+   *
+   * 除了「别再写空串」之外，这一条还兜住另一种情况：上游中途断流、一个字都没
+   * 收到。那种时候写一条空 assistant，用户看到的就是「我说了一句，AI 没理我」，
+   * 但界面上其实是显示了错误的——库里和界面不一致比不存更糟。
+   *
+   * 所以：**没内容的 assistant 不落库**，用户重发即可。
+   * user 消息不受影响（空串的 user 本来就被 `guard.ts` 放过，是前端的事）。
+   */
+  if (msg.role !== "user" && !msg.content.trim()) return;
+
   // 当前最大 seq。用 order desc + limit 1 而不是 count：count 拿不到「最大的那个数」
   const { data: last, error: e1 } = await adminClient()
     .from(TABLE_MESSAGES)

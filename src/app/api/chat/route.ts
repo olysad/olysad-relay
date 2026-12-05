@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { after } from "next/server";
 import { jsonError, serverError } from "@/lib/apiAuth";
 import { injectDefaultSystemPrompt, trimHistory } from "@/lib/chatLimits";
-import { saveTurn } from "@/lib/chatStore";
+import { createChat, saveTurn } from "@/lib/chatStore";
 import { forward } from "@/lib/forward";
 import { getWebModelWhitelist } from "@/lib/modelWhitelist";
 import { requireUser } from "@/lib/session";
@@ -280,7 +280,25 @@ export async function POST(req: NextRequest): Promise<Response> {
   const res = await forward(
     { segs: chatSegs(), keyId: null, userId: user.id },
     forwardReq,
-    { rateKey: `relay:user:${user.id}`, allowedModels: whitelist },
+    {
+      rateKey: `relay:user:${user.id}`,
+      allowedModels: whitelist,
+      /*
+       * 流式时把回答正文交出来（`SSEUsage.text`，forward 的嗅探侧顺手收集的）。
+       * 不交出正文的话，落库的 assistant 消息只能是空串——2026-12-05 第一版
+       * 就是这么干的，结果库里每条 AI 回复长度都是 0，对话历史等于废掉。
+       *
+       * 这里在 forward 的 after() 里、记账之后被调用；`savedChatId` 是上面
+       * 同步建会话时拿到的（流式时它一定已经确定，否则上面会把它置 null 并跳过落库）。
+       */
+      onStreamText: (text) => {
+        const chatId = savedChatId;
+        if (chatId == null) return; // 这一轮没会话可写
+        // 流结束 ≠ 2xx：中途被掐断 / 上游报错时也写进去，但只写已经收到的部分。
+        // 这样用户看到的历史和当时界面上的一致。
+        return persistTurn(chatId, text);
+      },
+    },
   );
 
   // ── ⑦ 落库：这一轮写进服务端会话 ──────────────────────────────────
@@ -291,8 +309,14 @@ export async function POST(req: NextRequest): Promise<Response> {
   // 存什么：
   //   - user 消息：`content` 是用户这一轮**最后一条** user 消息的原文；
   //     `sent_payload` 是**发送时快照**（裁剪后的完整上下文 + 模型）；
-  //   - assistant 消息：非流式时从响应体取；流式时服务端不解析流（见
-  //     `assistantTextFromJson` 的注释），存空串。
+  //   - assistant 消息：**这一轮的回答正文**。流式和非流式走两条不同的路
+  //     （见下面 `streamed` 的分支），但都必须是真的正文。
+  //
+  // ⚠️ **曾经这里流式一律存空串**（2026-12-05 第一版），理由是「服务端不解析流」。
+  // 上线实测发现后果很严重：库里 user 消息都在、assistant 全是长度 0，
+  // 对话历史点开只见自己说的话、AI 的回复全没了——等于把历史废掉。
+  // 现在改成从 `forward` 的嗅探侧顺手取正文（`opts.onStreamText`），
+  // 不再需要单独 tee 一条流。
   //
   // ⚠️ 只有 **2xx** 才落库。4xx / 5xx 时这一轮没有产生回答，存进去会出现
   // 「用户说了一句、AI 一片空白」的坏数据；用户重发即可。
@@ -304,11 +328,18 @@ export async function POST(req: NextRequest): Promise<Response> {
     | { role: ChatRole; content: string }
     | undefined;
 
-  // 非流式时才能从响应体里取 assistant 文本。流式一律空串。
-  // 注意：这里**读的是 clone**，绝不能读 `res.body` 本身——那会把 SSE 流吸干，
-  // 浏览器那边就什么都收不到了（PITFALLS 里有同一条：body 只能读一次）。
-  let assistantText = "";
-  if (ok && lastUser && !isEventStream(res)) {
+  const streamed = isEventStream(res);
+
+  /*
+   * 非流式：正文在响应体里，**读 clone** 取。
+   * 绝不能读 `res.body` 本身——那会把响应吸干，浏览器那边就什么都收不到了
+   * （PITFALLS 里有同一条：body 只能读一次）。
+   *
+   * 流式：`null`，正文由下面传给 forward 的 `onStreamText` 在流结束时交出。
+   * 两条路最终都写进同一个 `assistantMessage.content`。
+   */
+  let assistantText: string | null = null;
+  if (ok && lastUser && !streamed) {
     try {
       assistantText = assistantTextFromJson(await res.clone().json());
     } catch {
@@ -316,47 +347,55 @@ export async function POST(req: NextRequest): Promise<Response> {
     }
   }
 
-  const turnToSave =
-    ok && lastUser
-      ? {
-          userIdMessage: {
-            content: lastUser.content,
-            sentPayload: snapshotOf(checked.model, trimmed.messages),
-          },
-          assistantMessage: { content: assistantText },
-        }
-      : null;
+  // 这一轮要落库的内容。`null` = 不落库（非 2xx，或者这一轮没有 user 消息）。
+  const userIdMessage = lastUser
+    ? {
+        content: lastUser.content,
+        sentPayload: snapshotOf(checked.model, trimmed.messages),
+      }
+    : null;
 
   // 这一轮实际落库的会话 id。`null` = 没存上（前端据此显示「这轮没存上」）。
   let savedChatId: number | null = checked.chatId;
 
-  if (turnToSave) {
+  /** 把这一轮（user + assistant）写进库。两条路共用，避免各写一份。 */
+  const persistTurn = async (chatId: number, answer: string) => {
+    if (!userIdMessage) return;
+    try {
+      await saveTurn(user.id, {
+        chatId,
+        turn: { userIdMessage, assistantMessage: { content: answer } },
+      });
+    } catch (e) {
+      console.error("[chat] 保存对话轮次失败:", (e as Error).message);
+    }
+  };
+
+  if (ok && userIdMessage) {
     // `after()` 的语义：响应（含流）结束后再跑，Vercel 不会提前掐。
-    // 写库本身是异步的，这里**不 await 它的结果去改响应**——
-    // 但 `x-chat-id` 想在响应发出前就带上，所以「新建会话」这一步必须先做完。
     //
-    // 取舍：为了让第一轮就能带上 `x-chat-id`，**新建会话这一步是同步等待的**
-    // （一次 insert，几十毫秒）。这比让前端多发一轮轮询简单得多，
-    // 而且只在「新会话第一轮」发生一次。
+    // **为什么「新建会话」是同步等待的**：`x-chat-id` 要在响应头里带出去，
+    // 所以建库必须发生在返回响应之前（一次 insert，几十毫秒）。
+    // 它只在「新会话第一轮」发生，而且**只建空会话**——
+    // 消息要等回答出来才写（流式时正文在流结束才拿得到）。
     if (savedChatId == null) {
       try {
-        const created = await saveTurn(user.id, { chatId: null, turn: turnToSave });
-        savedChatId = created.chatId;
+        const created = await createChat(user.id, checked.model);
+        savedChatId = created.id;
       } catch (e) {
         savedChatId = null;
         console.error("[chat] 新建会话失败（这一轮不落库）:", (e as Error).message);
       }
-    } else {
-      // 已有会话：整个落库都放到 after() 里，不占首字节时间
-      const chatId = savedChatId;
-      after(async () => {
-        try {
-          await saveTurn(user.id, { chatId, turn: turnToSave });
-        } catch (e) {
-          console.error("[chat] 保存对话轮次失败:", (e as Error).message);
-        }
-      });
     }
+
+    if (savedChatId != null && !streamed) {
+      // 非流式：正文已经在手上，整个落库放 after()，不占首字节时间
+      const chatId = savedChatId;
+      const answer = assistantText ?? "";
+      after(() => persistTurn(chatId, answer));
+    }
+    // 流式：不在这里落库。正文要等流结束才拿得到，
+    // 由传给 forward 的 `onStreamText` 在 after() 里交出并写库（见下面 forward 调用）。
   }
 
   // ── ⑥.5 加响应头（流原样不动）────────────────────────────────────
