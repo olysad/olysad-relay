@@ -348,17 +348,36 @@ export interface TypewriterHooks {
   cancel: (handle: number) => void;
 }
 
-/** 默认每帧吐 3 个字（60fps ≈ 180 字/秒） */
-export const DEFAULT_CHARS_PER_FRAME = 3;
+/**
+ * 默认每帧吐多少字。
+ *
+ * 60fps 下 1 字/帧 ≈ 60 字/秒，比中文正常阅读速度（约 8 字/秒）快，
+ * 但流式本来就要比阅读快一点，所以这个节奏看着是「连续的、能跟得上」的。
+ *
+ * 2026-12-05 用户反馈「出字太快了」：原来是 3 字/帧（≈180 字/秒），
+ * 眼睛来不及跟，看着像「一下子全出来，只是分了几批」。降到 1。
+ */
+export const DEFAULT_CHARS_PER_FRAME = 1;
 
 /**
- * 积压超过这么多字就直接一次吐完。
+ * 积压超过这么多字就加速吐（**不是**直接一次吐完）。
  *
- * 200 字 ≈ 一屏中文。到这个量级说明上游已经给了一大段，再慢慢打就变成
- * 「答完了还在打字」——那种等待比跳一段更难受。用户点停止 / 流结束时也要
- * 直接 `flush()`，不能还在假播。
+ * 为什么要有：上游一次可能给 17KB（约 5000 汉字）。如果死守 1 字/帧，
+ * 那要 80 多秒才播完——用户早读完了，界面还在慢慢敲。
+ * 所以积压越多吐得越快，但**仍然保持逐字效果**（每帧仍然只加一小段）。
+ *
+ * 200 字：正常的回答（尤其中文）会自然累积到几十字，低于阈值时匀速；
+ * 一旦上游一口气灌进来一大段就加速追上，不会让用户干等。
  */
 export const DEFAULT_CATCH_UP_THRESHOLD = 200;
+
+/**
+ * 积压超过阈值后每帧吐多少字（加速档）。
+ *
+ * 6 字/帧 ≈ 360 字/秒：追得很快，但因为仍然按帧吐、每帧只加一点，
+ * 视觉上还是连续的文字流，不是「啪一下全出来」。
+ */
+export const CATCH_UP_CHARS_PER_FRAME = 6;
 
 export class TypewriterBuffer {
   /** 还没吐出去的字 */
@@ -376,12 +395,14 @@ export class TypewriterBuffer {
     if (this.disposed || !text) return;
     this.queue += text;
 
-    // 积压太多就不演了，直接追平
-    const threshold = this.hooks.catchUpThreshold ?? DEFAULT_CATCH_UP_THRESHOLD;
-    if (this.queue.length > threshold) {
-      this.emitAll();
-      return;
-    }
+    /*
+     * 积压超过阈值 → **加速但不是一次吐完**（2026-12-05 改）。
+     *
+     * 原来这里是 `emitAll()` 直接全吐，所以上游一发 17KB 就整段蹦出来——
+     * 用户看到的「一下子全爆」有一半是这里造成的。
+     * 现在改成：仍然逐帧吐，只是每帧多吐几个字（见 `tick()`），
+     * 保持打字机观感的同时不会让用户等太久。
+     */
     this.arm();
   }
 
@@ -434,7 +455,19 @@ export class TypewriterBuffer {
   private tick(): void {
     // 见 tickGuard 的注释：不信任「取消一定生效」，队列空就当这一帧作废
     if (!this.tickGuard()) return;
-    const n = Math.min(this.hooks.charsPerFrame ?? DEFAULT_CHARS_PER_FRAME, this.queue.length);
+
+    /*
+     * 按积压量选档位：正常匀速，积压多了加速（**始终逐帧、逐字**）。
+     *
+     * 这里刻意不再「超过阈值一次吐完」：那样上游一大块回来就整段蹦出来，
+     * 正是用户反馈的「出字太快 / 一下子全出来」。
+     */
+    const threshold = this.hooks.catchUpThreshold ?? DEFAULT_CATCH_UP_THRESHOLD;
+    const perFrame =
+      this.queue.length > threshold
+        ? CATCH_UP_CHARS_PER_FRAME
+        : (this.hooks.charsPerFrame ?? DEFAULT_CHARS_PER_FRAME);
+    const n = Math.min(perFrame, this.queue.length);
     // 按**码点**切，不按 UTF-16 码元切：否则 emoji / 生僻字会被劈成半个，
     // 显示成 �。和 chatLimits 的 chatTitleFrom 用的是同一套处理。
     const chars = Array.from(this.queue);

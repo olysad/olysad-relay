@@ -24,17 +24,25 @@ import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 
+/*
+ * 这里刻意**引用内部符号**（而不是只用门面 markdownRenderer）：
+ * 测试是白盒的，要逐个验证「阈值是多少」「sanitize 有没有把类名洗掉」这些实现细节。
+ * 组件则只走门面——所以内部实现可以随便改，只要门面字段的语义不变，组件不受影响。
+ */
 import {
   HIGHLIGHT_OPTIONS,
   MAX_HIGHLIGHT_CODE_CHARS,
   buildSanitizeSchema,
   collectClassNames,
   isAllowedClassName,
+  markdownPipeline,
+  markdownRenderer,
   rehypeSkipLargeCode,
   renderHast,
   shouldSkipHighlight,
 } from "../src/app/chat/markdownPipeline";
 import {
+  CATCH_UP_CHARS_PER_FRAME,
   DEFAULT_CATCH_UP_THRESHOLD,
   DEFAULT_CHARS_PER_FRAME,
   DeltaBuffer,
@@ -970,22 +978,44 @@ describe("TypewriterBuffer：把上游的「一块」摊成「逐字」", () => 
     assert.equal(tw.pending, 4);
   });
 
-  it("默认每帧 3 个字、追平阈值 200 字（常量没被改坏）", () => {
-    assert.equal(DEFAULT_CHARS_PER_FRAME, 3);
+  it("默认每帧 1 个字、追平阈值 200、加速档 6（常量没被改坏）", () => {
+    // 2026-12-05 用户反馈「出字太快」：原来 3 字/帧（≈180 字/秒）太快，降到 1。
+    assert.equal(DEFAULT_CHARS_PER_FRAME, 1);
     assert.equal(DEFAULT_CATCH_UP_THRESHOLD, 200);
+    assert.equal(CATCH_UP_CHARS_PER_FRAME, 6);
   });
 
-  it("积压超过阈值 → 直接一次吐完（不能让用户等一个已答完的回答）", () => {
+  it("积压超过阈值 → **加速但仍逐帧**，不是一次吐完", () => {
+    // 这一条 2026-12-05 改过：原来的行为是「超过阈值直接 emitAll 全吐」，
+    // 结果上游一发 17KB 就整段蹦出来——那正是用户说的「一下子全爆」的一半原因。
+    // 现在超过阈值只提高每帧吐字量，仍然一帧一帧地出。
     const frames = manualFrames();
     const out: string[] = [];
     const tw = new TypewriterBuffer({
       ...frames,
       onTick: (p) => out.push(p),
       catchUpThreshold: 10,
+      charsPerFrame: 1,
     });
-    tw.push("x".repeat(11));
-    assert.equal(out.join(""), "x".repeat(11), "超过阈值应当立刻追平");
-    assert.equal(tw.pending, 0);
+    tw.push("x".repeat(30));
+    assert.equal(out.length, 0, "push 之后一个字都还不该吐");
+
+    frames.tick();
+    assert.equal(out.join("").length, CATCH_UP_CHARS_PER_FRAME, "超过阈值时按加速档吐");
+    assert.ok(tw.pending > 0, "还有积压，不能一次吐完");
+
+    // 一路跑完，总字数必须一个不少
+    for (let i = 0; i < 100 && tw.pending > 0; i++) frames.tick();
+    assert.equal(out.join(""), "x".repeat(30));
+  });
+
+  it("没超过阈值时按正常档（1 字/帧）吐", () => {
+    const frames = manualFrames();
+    const out: string[] = [];
+    const tw = new TypewriterBuffer({ ...frames, onTick: (p) => out.push(p) });
+    tw.push("abcdef");
+    frames.tick();
+    assert.equal(out.join(""), "a", "默认每帧只吐 1 个字");
   });
 
   it("flush：立刻吐完剩余，且之后不再排帧", () => {
@@ -1026,5 +1056,80 @@ describe("TypewriterBuffer：把上游的「一块」摊成「逐字」", () => 
     const tw = new TypewriterBuffer({ ...frames, onTick: () => {}, charsPerFrame: 3 });
     tw.push("");
     assert.equal(frames.pendingFrames(), 0);
+  });
+});
+
+/* ================================================================== */
+/* KaTeX：数学公式（2026-12-05 用户报 bug）                             */
+/* ================================================================== */
+
+describe("TeXD 数学公式：$...$ 和 $$...$$ 必须上，不能留成纯文本", () => {
+  it("行内公式 → 产出 katex 类名", () => {
+    const tree = renderHast("$E = mc^2$");
+    const classes = collectClassNames(tree);
+    assert.ok(classes.includes("katex"), `应当有 katex 类名，实际：${JSON.stringify(classes)}`);
+  });
+
+  it("块级公式 → 产出 katex-display（公式独占一行、居中）", () => {
+    // ⚠️ 块级公式的 $$ 必须**各自独占一行**（`$$` 换行 → 内容 → 换行 `$$`），
+    // 否则 remark-math 按行内公式处理。这是 Markdown 的规矩，不是 bug。
+    const tree = renderHast("\n$$\n\\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}\n$$\n");
+    const classes = collectClassNames(tree);
+    assert.ok(classes.includes("katex-display"), `块级公式应当有 katex-display，实际：${JSON.stringify(classes.slice(0, 20))}`);
+  });
+
+  it("公式不会被 sanitize 洗掉：KaTeX 的输出在 sanitize **之后**跑", () => {
+    // 这条是防「装了但没效果」的关键：如果把 rehypeKatex 挪到 sanitize 之前，
+    // 它的 katex-* 类名会被白名单全部删掉，公式变成一堆无样式的字。
+    const tree = renderHast("$a^2 + b^2 = c^2$");
+    const classes = collectClassNames(tree);
+    assert.ok(
+      classes.some((c) => c.startsWith("katex")),
+      "sanitize 之后必须还能看到 katex-* 类名，否则公式是坏",
+    );
+  });
+
+  it("普通文本里的 $ 不被误判成公式（没有闭合的 $ 保持原样）", () => {
+    const tree = renderHast("这个价格是 100$，不是公式");
+    const classes = collectClassNames(tree);
+    assert.ok(!classes.includes("katex"), "没有配对的 $ 不该被当成公式");
+  });
+
+  it("公式里的尖括号被转义成文本，不会变成真标签", () => {
+    // KaTeX 会把公式里的 < > 渲染成自己的符号（\lt / \gt 或字符实体），
+    // 这里确认 HAST 里没有生成 script 元素——有的话就是 XSS 入口。
+    const tree = renderHast("$a < b$");
+    const json = JSON.stringify(tree);
+    assert.ok(!json.includes('"script"'), "公式里不该出现 script 元素");
+    // 而且它仍然被当成公式渲染了（不是被静默丢弃）
+    assert.ok(json.includes("katex"), "带尖括号的合法公式仍要渲染");
+  });
+});
+
+describe("配置单一来源：组件用的插件列表 和 测试管线 必须等价", () => {
+  // 这一条防的是「两份配置走偏」：组件走 markdownRenderer 的门面，
+  // renderHast 走 markdownPipeline()。两边是分别写的，语义必须一致。
+  const SAMPLES = [
+    "**粗体** 和 `行内代码`",
+    "| a | b |\n| - | - |\n| 1 | 2 |",
+    "```js\nconst x = 1;\n```",
+    "$E = mc^2$",
+    "\n$$\nx^2\n$$\n",
+    "> 引用\n\n- 列表",
+  ];
+
+  for (const src of SAMPLES) {
+    it(`样例「${src.replace(/\n/g, "\\n").slice(0, 20)}」两边产出的类名一致`, () => {
+      const a = collectClassNames(renderHast(src)).sort();
+      const b = collectClassNames(
+        markdownPipeline().runSync(markdownPipeline().parse(markdownRenderer.normalize(src))),
+      ).sort();
+      assert.deepEqual(b, a, "门面配置和渲染管线算出来的结构应当一致");
+    });
+  }
+
+  it("门面上的插件数组是冻结的（调用方改不坏）", () => {
+    assert.ok(Object.isFrozen(markdownRenderer.remarkPlugins));
+    assert.ok(Object.isFrozen(markdownRenderer.rehypePlugins));
   });
 });

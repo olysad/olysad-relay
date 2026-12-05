@@ -11,9 +11,9 @@
 >
 > - **对话存在服务端**，按账号归属，换设备能接着聊（[TECH-DEBT A3](TECH-DEBT.md#a3)）；
 > - **多会话**：会话列表、新建、切换都在站点抽屉里；删除是**硬删**（[E3](TECH-DEBT.md#e3)）；
-> - **Markdown 渲染 + 代码高亮**，只渲 assistant 消息（[E1](TECH-DEBT.md#e1)）；
+> - **Markdown 渲染 + 代码高亮 + 数学公式（KaTeX）**，只渲 assistant 消息（[E1](TECH-DEBT.md#e1)）；
 > - **模型选择会被记住**，刷新不再静默打回第一个（[A6](TECH-DEBT.md#a6)）；
-> - **流式不再卡**：增量用 `requestAnimationFrame` 合并，一帧最多刷一次（[A4](TECH-DEBT.md#a4)）；
+> - **流式不卡、也有逐字效果**：增量按帧合并（[A4](TECH-DEBT.md#a4)），再按帧匀速吐出（打字机）；
 > - **上下文有上限**：最多 40 条 / 4 万字符，裁了会告诉用户（[E2](TECH-DEBT.md#e2)，部分修）；
 > - **默认 system prompt 由服务端注入**，前端不拼（见「上下文与默认 system prompt」）。
 >
@@ -713,6 +713,14 @@ select distinct model from relay_usage
     现在走 `DeltaBuffer`：`requestAnimationFrame` 攒增量、一帧最多一次 `onCommit`；
     气泡是 `memo` 的，滚动也在 rAF 里合并。
     **`STALL_MS = 2000` 的兜底不能删**——后台标签页 rAF 不跑，没有它切回前台会看到回答卡住不动。
+
+    **上游不是逐 token 推的**（2026-12-05 用 Playwright 在线上实测原始 SSE）：
+    `deepseek-v4-flash` 整段一个 chunk、`deepseek-v4.1-flash` 单块 17KB、
+    `glm-5.3` 单块 35KB。所以光合并 setState 只会变成「隔一会儿蹦一大段」。
+    因此外面再套一层 `TypewriterBuffer`：把已收到的字**按帧匀速吐**，
+    默认 1 字/帧（≈60 字/秒）；积压超过 200 字时加速到 6 字/帧（≈360 字/秒），
+    **但始终逐帧、不会一次吐完**。视觉上才是连续的打字机效果。
+    停止 / 流结束一律 `flush()`，不能还在假播。
 16. **Markdown 只渲 assistant 消息，且必须走 AST 渲染。** 用 `react-markdown` + `skipHtml`，
     **零 `dangerouslySetInnerHTML`**——模型输出是不可信输入，能输出 `<img onerror=...>`。
     用户自己的输入保持纯文本。以后要加数学公式之类扩展，也**不许**换成「转 HTML 字符串」那条路。

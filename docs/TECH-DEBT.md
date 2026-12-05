@@ -431,9 +431,24 @@
   - **不猜语言**：`detect: false`，没标语言的块完全不高亮——
     `highlightAuto` 在中文注释 / 短片段上会猜错，而且长块会掉帧。
   - 顺带加了 `remark-gfm@4.0.1`（**没它表格不解析**）。
+  - **数学公式（KaTeX，同日晚补）**：`remark-math@6.0.0` + `rehype-katex@7.0.1` +
+    `katex@0.19.1`，样式走 npm 包自带 CSS（不引 CDN）。
+    - **顺序硬约束**：`remarkMath` 必须在 `remarkRehype` 之前；
+      `rehypeKatex` 必须在 `sanitize` **之后**——它的输出带一堆 `katex-*` 类名，
+      放前面会被白名单洗掉，表现是「装了但公式成了乱码」。
+    - **单行 `$$...$$` 兼容**：标准 Markdown 要求 `$$` 各自独占一行，但模型和人常写成
+      一行。`normalizeDisplayMath()` 在解析前把这种写法规整成块级——
+      只处理「整行就是一个公式」的情况，`文字 $$x$$ 文字` 仍按行内处理；
+      **代码块和行内代码里的 `$$` 一律不动**（那是字面量）。
 - **依赖精确版本**：生产 `react-markdown@10.1.0`、`rehype-sanitize@6.0.0`、
-  `rehype-highlight@7.0.2`、`remark-gfm@4.0.1`；
+  `rehype-highlight@7.0.2`、`remark-gfm@4.0.1`、`remark-math@6.0.0`、
+  `rehype-katex@7.0.1`、`katex@0.19.1`；
   dev `unified@11.0.5`、`remark-parse@11.0.0`、`remark-rehype@11.1.2`。
+- **模块边界**：`markdownPipeline.ts` 对外只暴露 `markdownRenderer` 一个门面对象
+  （`maxSourceChars` / `normalize` / `remarkPlugins` / `rehypePlugins`），
+  组件**不引用任何内部符号**；测试是白盒的，直接引内部函数。
+  改内部实现（换库、调阈值、改插件顺序）**不需要动组件**。
+  另有一条守卫测试比对「门面配置」和「渲染管线」算出的类名，防止两处走偏。
 - **四个坑（当初就在这条里写下的，现在逐条兑现了）**：
   1. **别用「markdown 库转 HTML 字符串 + `dangerouslySetInnerHTML`」**——
      模型输出是不可信输入，能输出 `<img onerror=...>`。用 AST 渲染天然安全。

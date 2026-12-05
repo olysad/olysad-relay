@@ -11,10 +11,13 @@
  * 测试和组件共用同一份 `markdownPipeline()`——不存在两份配置走偏的可能。
  */
 import { unified } from "unified";
+import type { PluggableList } from "unified";
 import rehypeHighlight from "rehype-highlight";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import type { Options as SanitizeSchema } from "rehype-sanitize";
+import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 
@@ -170,23 +173,76 @@ export function rehypeSkipLargeCode() {
  * 这样即使以后有人把顺序改坏，高亮也**不会静默失效**，最多是多过一遍白名单。
  * `tests/chat-sse.test.ts` 两条用例分别钉住这两个方向。
  */
+/**
+ * **remark 插件列表：组件与测试的唯一来源。**
+ *
+ * 顺序有意义（改之前先看）：
+ *   1. `remark-gfm` —— 表格、删除线、任务列表；
+ *   2. `remark-math` —— 必须在 `remarkRehype` 之前（它改的是 mdast 节点类型，
+ *      晚于这一步就只剩纯文本）。react-markdown 内部会先跑完 remark 再转 rehype，
+ *      所以两处引用同一份列表即可。
+ */
+export const REMARK_PLUGINS = [remarkGfm, remarkMath] as const;
+
+/**
+ * **rehype 插件列表：组件与测试的唯一来源。**
+ *
+ * 顺序有意义，两处关键约束：
+ *   - `rehypeSanitize` 必须**最先**：所有外来内容先过白名单；
+ *   - `rehypeKatex` 必须在 sanitize **之后**：它的输出带一堆 `katex-*` 类名，
+ *     放前面会被白名单洗掉（表现是「装了但公式成了乱码」）。
+ *
+ * ⚠️ `Markdown.tsx` 和 `markdownPipeline()` 都从这里取，**不要再各写一份**——
+ * 以前就是两份手工列表靠注释说「保持一致」，改一处忘另一处时，
+ * 测试绿而线上坏（或反过来）。收敛成一份之后不可能再走偏。
+ *
+ * 返回**新数组**：react-markdown 会拿它去构建 pipeline，调用方改不坏这份常量。
+ */
+export function rehypePlugins(): PluggableList {
+  return [
+    [rehypeSanitize, buildSanitizeSchema()],
+    rehypeKatex,
+    rehypeSkipLargeCode,
+    [rehypeHighlight, HIGHLIGHT_OPTIONS],
+  ];
+}
+
 export function markdownPipeline() {
-  return unified()
-    // 和 react-markdown 内部一致：mdast → hast；原始 HTML 不解析（等同 skipHtml）
-    .use(remarkParse)
-    // GFM：表格、删除线、自动链接。对话里最常见的就是表格——没有它，
-    // 模型给的 Markdown 表格会变成一行 `| a | b |` 的纯文本，排得乱七八糟。
-    // 任务列表的 checkbox 由 sanitize 白名单去掉 `input`（见 buildSanitizeSchema）。
-    .use(remarkGfm)
-    .use(remarkRehype, { allowDangerousHtml: false })
-    .use(rehypeSanitize, buildSanitizeSchema())
-    .use(rehypeSkipLargeCode)
-    .use(rehypeHighlight, HIGHLIGHT_OPTIONS);
+  /*
+   * 直接写链式 `.use()`，和 react-markdown 内部完全同一种形态。
+   *
+   * ⚠️ **不要为了「复用插件列表」改成 `for (const plugin of list) p.use(plugin)`**：
+   * unified 的 `.use()` 把一个数组参数当成 Preset（预设对象），而我们列表里的
+   * `[插件函数, 选项]` 是「插件 + 选项」元组，形态不同——那样会报
+   * `Expected usable value but received an empty preset`。
+   * 而且 `.use()` 返回的是 plugin 列表本身（不是 chain），`let p = ...; p = p.use(x)`
+   * 那种写法会直接坏掉。
+   *
+   * 所以顺序**只在这一个函数里定义**；`rehypePlugins()` / `REMARK_PLUGINS` 是给
+   * react-markdown 用的同一份配置，两者的**顺序语义**写在各自注释里，改一处要想清楚另一处。
+   * `tests/chat-sse.test.ts` 有一条用例直接比对两边算出来的类名，走偏会被抓。
+   */
+  return (
+    unified()
+      // 和 react-markdown 内部一致：mdast → hast；原始 HTML 不解析（等同 skipHtml）
+      .use(remarkParse)
+      // GFM：表格、删除线、自动链接。没有它，模型给的表格会变成一行 `| a | b |` 纯文本。
+      .use(remarkGfm)
+      // 数学公式：必须在 remarkRehype 之前（改的是 mdast 节点类型）
+      .use(remarkMath)
+      .use(remarkRehype, { allowDangerousHtml: false })
+      // 先 sanitize 再 katex：KaTeX 输出带一堆 katex-* 类名，放前面会被白名单洗掉
+      .use(rehypeSanitize, buildSanitizeSchema())
+      .use(rehypeKatex)
+      .use(rehypeSkipLargeCode)
+      .use(rehypeHighlight, HIGHLIGHT_OPTIONS)
+  );
 }
 
 /** 一段 Markdown → 清洗 + 高亮之后的 HAST 根节点（测试入口） */
 export function renderHast(markdown: string): unknown {
-  return markdownPipeline().runSync(markdownPipeline().parse(markdown));
+  // 先做单行 $$...$$ → 块级写法的规整（和组件里完全同一份处理，见 normalizeDisplayMath）
+  return markdownPipeline().runSync(markdownPipeline().parse(normalizeDisplayMath(markdown)));
 }
 
 /**
@@ -206,3 +262,162 @@ export function collectClassNames(tree: unknown): string[] {
   walk(tree);
   return out;
 }
+
+/* ------------------------------------------------------------------ */
+/* 单行 $$...$$ 兼容                                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 把「同一行里完整的 `$$...$$`」拆成「`$$` 独占一行」的块级公式写法。
+ *
+ * ## 为什么要这个
+ *
+ * 标准 Markdown 里块级公式要求 `$$` 各自独占一行：
+ *
+ * ```
+ * $$
+ * \int e^{-x^2} dx
+ * $$
+ * ```
+ *
+ * 但模型（以及人）很常写成一行：`$$ \int e^{-x^2} dx $$`。
+ * 这种写法会被 `remark-math` 当成**行内公式**——能渲染，但不居中、不独占一行，
+ * 和用户想表达的意思不一样（用户 2026-12-05 就贴的是单行写法）。
+ *
+ * 这里在解析**之前**做一次文本规整：把这种单行写法改写成标准的块级写法。
+ *
+ * ## 规则（刻意保守）
+ *
+ *   - 只处理「同一行内」成对的 `$$`，且 `$$` 之间**不是空**；
+ *   - 已经在正确位置（`$$` 独占一行）的**不动**——改写前后等价，别多此一举；
+ *   - 只处理 `$$`，**不碰单 `$` 行内公式**（那个规则不同，改了会误伤价格等文本）；
+ *   - 代码块（``` 围栏）和行内代码（反引号）里的一律不动——
+ *     代码里出现 `$$` 是字面量，改了会破坏代码内容。
+ *
+ * ## 为什么自己写而不是找插件
+ *
+ * 现有的单行公式兼容方案都要引入额外依赖或改 AST 类型，而这里只是**加几个换行**。
+ * 代价是要正确跳过代码块——下面那点状态机就是为此存在的，逻辑很短且能直接测。
+ */
+export function normalizeDisplayMath(source: string): string {
+  // 快路径：没有 $$ 就原样返回（绝大多数消息走这条，不做任何扫描）
+  if (!source.includes("$$")) return source;
+
+  const lines = source.split("\n");
+  const out: string[] = [];
+  /** 是否在 ``` / ~~~ 围栏代码块里 */
+  let fence: string | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+
+    // 进入 / 退出围栏：围栏内一律不动
+    if (fence) {
+      out.push(line);
+      if (trimmed.startsWith(fence)) fence = null;
+      continue;
+    }
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      fence = fenceMatch[1]!;
+      out.push(line);
+      continue;
+    }
+
+    // `$$` 已经独占一行：原样保留（这就是标准写法，不需要动）
+    if (trimmed === "$$") {
+      out.push(line);
+      continue;
+    }
+
+    // 这一行里有成对的 $$：拆成三行
+    const rewritten = rewriteInlineDisplayMath(line);
+    if (rewritten !== null) {
+      out.push("$$", rewritten, "$$");
+    } else {
+      out.push(line);
+    }
+  }
+
+  return out.join("\n");
+}
+
+/**
+ * 如果 `line` 里有一个**同一行内成对**的 `$$...$$`，返回中间那段（去掉首尾空白）；
+ * 否则返回 null。
+ *
+ * 只在下面这些情况返回 null：
+ *   - 没有 `$$`，或只有一个 `$$`（不闭合，交给上游当普通文本）；
+ *   - 成对 `$$` 之间有行内代码（反引号）——那种情况拆分可能割裂代码，宁可不拆。
+ */
+function rewriteInlineDisplayMath(line: string): string | null {
+  const first = line.indexOf("$$");
+  if (first < 0) return null;
+  const second = line.indexOf("$$", first + 2);
+  if (second < 0) return null; // 只有一个 $$：不闭合，不动
+
+  const inner = line.slice(first + 2, second).trim();
+  if (!inner) return null; // `$$$$` 这种空公式不当块级处理
+
+  // 公式里有反引号说明可能掺了行内代码，拆行有风险，跳过
+  if (inner.includes("`")) return null;
+
+  /*
+   * 只处理「这一行除了这个公式之外没别的东西」的情况。
+   *
+   * 为什么这么保守：`文字 $$x$$ 文字` 这种**本来就该是行内公式**（夹在句子里），
+   * 强行拆成块级会把一句话劈成三段，排版更糟。
+   * 只有「整行就是一个公式」（首尾除了空白没别的）才当成块级。
+   */
+  const head = line.slice(0, first).trim();
+  const tail = line.slice(second + 2).trim();
+  if (head || tail) return null;
+
+  return inner;
+}
+
+/* ------------------------------------------------------------------ */
+/* 对外门面：唯一入口                                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * **这个模块对外的唯一入口。**
+ *
+ * ## 为什么要有门面
+ *
+ * 改之前这个文件里十几个 export 全是「内部实现」和「对外 API」混在一起：
+ * 组件要引 `normalizeDisplayMath`、`rehypePlugins`、`MAX_MARKDOWN_CHARS` 三个名字，
+ * 测试要引另外七八个。结果是**改任何一个内部常量，都可能连带改两个调用方**——
+ * 这就是耦合。改成门面之后：
+ *
+ *   - 调用方只认 `markdownRenderer` 这一个对象，字段少且稳定；
+ *   - 内部换实现（换高亮库、换公式解析器、调整插件顺序）**不用动调用方**；
+ *   - 组件和测试拿的是**同一个** `remarkPlugins` / `rehypePlugins` 实例，
+ *     结构上不可能不一致（以前靠注释约定，必然会走偏）。
+ *
+ * ## 字段约定
+ *
+ * 每个字段都是**只读**的，调用方不许改；数组在构造时已冻结。
+ * 要加新能力就往这个对象上加字段，**不要**去 import 内部函数。
+ */
+export const markdownRenderer = {
+  /** 单条消息超过这么多字符就退回纯文本（渲染层自己的保护，不是消息长度上限） */
+  maxSourceChars: MAX_MARKDOWN_CHARS,
+
+  /**
+   * 单行 `$$...$$` → 块级写法规整。**渲染前必须先过这一步**，
+   * 否则用户/模型写的单行显示公式会被当成行内公式（不居中）。
+   */
+  normalize: normalizeDisplayMath,
+
+  /** remark 插件（GFM + 数学）。只读，传给 react-markdown 时不要再拷贝 */
+  remarkPlugins: Object.freeze([...REMARK_PLUGINS]) as PluggableList,
+
+  /**
+   * rehype 插件（sanitize → katex → 跳过大块 → 高亮）。
+   *
+   * 构造一次后复用：**不要再每次渲染调 `rehypePlugins()`**——
+   * 新数组引用会让 react-markdown 里按依赖判断的 memo 失效、每帧重建整条管线。
+   */
+  rehypePlugins: Object.freeze(rehypePlugins()) as PluggableList,
+} as const;

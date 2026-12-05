@@ -2,16 +2,12 @@
 
 import { memo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeHighlight from "rehype-highlight";
-import rehypeSanitize from "rehype-sanitize";
-import type { PluggableList } from "unified";
-import {
-  HIGHLIGHT_OPTIONS,
-  MAX_MARKDOWN_CHARS,
-  buildSanitizeSchema,
-  rehypeSkipLargeCode,
-} from "./markdownPipeline";
+// KaTeX 的样式（公式排版 + 数学字体）。**必须引**：只跑 rehype-katex 不引样式，
+// 得到的是结构正确但完全没字体、上下标错位的「公式骨架」。
+// 走 npm 包自带的 CSS 而不是 CDN：站内部署、离线可用、也不给外部多一个依赖点。
+import "katex/dist/katex.min.css";
+// 只从门面取，不碰 markdownPipeline 的内部实现（见那边的 markdownRenderer 注释）
+import { markdownRenderer } from "./markdownPipeline";
 
 /**
  * 对话气泡里的 **Markdown 渲染 + 代码高亮**（TECH-DEBT E1）。
@@ -54,7 +50,7 @@ import {
  *
  * 这两种顺序都有各自的坑，所以我们**两条都做**：
  *   ① 顺序是 sanitize → highlight；
- *   ② 即使顺序被以后的人改坏，白名单（`markdownConfig.buildSanitizeSchema`）
+ *   ② 即使顺序被以后的人改坏，白名单（`markdownRenderer.rehypePlugins` 里的 sanitize 那一步）
  *      也已经放行 `hljs` / `hljs-*` / `language-*`，不会静默吃掉。
  * `tests/chat-sse.test.ts` 里有两条用例分别钉住「sanitize 后 highlight 生效」
  * 和「highlight 后 sanitize 也不洗掉」。
@@ -73,25 +69,17 @@ import {
  *
  * 每来一段增量都要**全量重解析**一次 Markdown + 重新高亮。A4 之前每个 token 解析一次
  * = 卡死；A4 之后每帧最多一次、而且只有最后一条气泡在变（外面 `MessageBubble` 是 `memo`），
- * 代价可控。再加上 `MAX_MARKDOWN_CHARS` / `MAX_HIGHLIGHT_CODE_CHARS` 两道上限兜底。
+ * 代价可控。再加上 `markdownRenderer.maxSourceChars` / 内部的大代码块阈值两道上限兜底。
  */
-
-/** sanitize 白名单只构造一次（每次渲染重建 schema 是纯浪费） */
-const sanitizeSchema = buildSanitizeSchema();
 
 /**
- * 组件与测试管线**共用**的 rehype 插件列表。
+ * 插件列表**直接引用门面上的冻结实例**，不在这里再算一遍。
  *
- * 顺序是有意义的（见文件头）：先 sanitize 白名单 → 再跳过超大代码块 → 最后上色。
- * 单独抽成常量，是因为 `renderHast()` 无法复用组件的 JSX，只能复用这份配置；
- * 两处各写一份迟早会走偏。
+ * 以前这里是一份手工维护的列表，靠注释约定「和测试管线保持一致」——
+ * 那种约定一定会走偏：改了组件忘改测试，测试绿而线上坏（反过来更糟）。
+ * 现在两边引用同一个对象，结构上不可能不一致。
  */
-const SANITIZE_HIGHLIGHT_PLUGINS: PluggableList = [
-  // 顺序：白名单 → 跳过超大块 → 上色。理由见 markdownPipeline.ts 的 markdownPipeline()
-  [rehypeSanitize, sanitizeSchema],
-  rehypeSkipLargeCode,
-  [rehypeHighlight, HIGHLIGHT_OPTIONS],
-];
+const REHYDE_PLUGINS = markdownRenderer.rehypePlugins;
 
 /** 细调标签：只给需要附加属性的标签做映射，其余用默认渲染 */
 const components: Components = {
@@ -221,7 +209,8 @@ const componentsWithCode: Components = { ...components, pre: preWithLang };
  *
  * 常量之后引用稳定，前面的历史气泡和未变化的片段不会被反复重建。
  */
-const REMARK_PLUGINS: PluggableList = [remarkGfm];
+// 也来自门面（单一来源），见上面 REHYDE_PLUGINS 的注释。
+const REMARK_PLUGIN_LIST = markdownRenderer.remarkPlugins;
 
 /**
  * Markdown 气泡内容。
@@ -232,7 +221,7 @@ const REMARK_PLUGINS: PluggableList = [remarkGfm];
  */
 function MarkdownImpl({ source, streaming = false }: { source: string; streaming?: boolean }) {
   // 超长：退回纯文本。用 `pre-wrap` 的 div，保住换行和空白
-  if (source.length > MAX_MARKDOWN_CHARS) {
+  if (source.length > markdownRenderer.maxSourceChars) {
     return <div className="ch-plaintext">{source}</div>;
   }
 
@@ -282,14 +271,19 @@ const Settled = memo(function SettledImpl({ source, final }: { source: string; f
     <ReactMarkdown
       // 顺序：先 sanitize（白名单），再跳过超大块，最后 highlight（上色）。
       // 见文件头「管线顺序」；`buildHastPipeline()` 用的是同一组插件。
-      rehypePlugins={SANITIZE_HIGHLIGHT_PLUGINS}
+      rehypePlugins={REHYDE_PLUGINS}
       // 和测试管线一致：GFM 表格 / 删除线 / 自动链接
-      remarkPlugins={REMARK_PLUGINS}
+      remarkPlugins={REMARK_PLUGIN_LIST}
       components={componentsWithCode}
       // 源文里的原始 HTML 直接丢弃，不解析、不显示
       skipHtml
     >
-      {source}
+      {/*
+        单行 `$$...$$` 先规整成块级写法（`$$` 各自独占一行），
+        否则会被当成行内公式、不居中。见 `markdownRenderer.normalize`。
+        这层处理是纯字符串操作，不涉及 HTML，不增加任何 XSS 面。
+      */}
+      {markdownRenderer.normalize(source)}
     </ReactMarkdown>
   );
 });
