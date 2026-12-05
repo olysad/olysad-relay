@@ -515,6 +515,72 @@ function AdminView({ username }: { username: string }) {
           <p className="err" id="ip-trust-err"></p>
         </section>
 
+        {/*
+          ===== 网页对话模型白名单（2026-12-05 加界面）=====
+          背景见 src/lib/modelWhitelist.ts：网页入口只放行管理员配过的一批模型
+          （查不到单价的模型在限额上等于免费，这是成本闸门）。
+          这个键**原先只有接口、没有界面**，管理员只能手打 curl POST，2026-12-05 补上。
+
+          数据在 GET /api/admin/settings 的**顶层** `web_models`（不在 settings 里）：
+            models      当前生效的名单（configured=false 时就是代码内置的试点默认名单）
+            configured  库里配过没有——**不能**用它判断「开没开」，没配过时对话是开着的
+            defaults    代码里的试点默认名单（只读）
+
+          ⚠️ 刻意**没有**「清空」按钮：`web_models: []` 会被后端 400 拒
+          （清空 = 删配置 = 回退默认名单 = 对话重新打开，跟「关掉」正好相反）。
+          「恢复默认」也不是删配置，而是把 defaults 填进文本框再保存——语义等价、不用手打接口。
+        */}
+        <section>
+          <div className="billhead">
+            <h2>网页对话模型白名单</h2>
+          </div>
+          <p className="hint" style={{ margin: "0 0 12px" }}>
+            网页对话是<b>成本闸门</b>：只有名单里的模型能在网页里用，其余一律拒绝。
+            没在单价表里配过价的模型在限额上等于免费，放进来就是白嫖通道——
+            所以<b>只加已经确认有报价的模型</b>。
+          </p>
+
+          <div className="staterow">
+            <span className="slbl">当前状态</span>
+            <span id="web-models-state">
+              <span className="dim">加载中…</span>
+            </span>
+          </div>
+
+          <div className="staterow">
+            <span className="slbl">生效名单</span>
+            <span id="web-models-chips">
+              <span className="dim">加载中…</span>
+            </span>
+          </div>
+
+          {/* 由脚本渲染：正在吃默认名单时列出 defaults，否则给保存规则的说明 */}
+          <p className="hint" id="web-models-note"></p>
+
+          <textarea
+            id="web-models-input"
+            className="field"
+            rows={8}
+            spellCheck={false}
+            placeholder={"一行一个模型名，例如：\ndeepseek-v4-flash\nglm-5.3"}
+            style={{ width: "100%", maxWidth: 480, fontFamily: "ui-monospace, Menlo, monospace", fontSize: 12.5 }}
+          />
+
+          <div className="adjust" style={{ marginTop: 10 }}>
+            <button id="save-web-models" className="primary" type="button">保存名单</button>
+            <button id="reset-web-models" className="ghost" type="button">填入默认名单</button>
+          </div>
+
+          <p className="hint">
+            一行一个，<b>空白行会被忽略、重复的自动去掉</b>，大小写原样保留（精确匹配，不支持通配符）。
+            保存是<b>整份覆盖</b>，最多 50 个。文本框留空<b>不能</b>保存——
+            「清空」在接口那边等于「恢复默认」，不是「关掉」；
+            真要停掉网页对话，请在名单里留一个不可能命中的名字（比如 <code>__disabled__</code>）。
+            「填入默认名单」只会填进文本框，还要点「保存」才生效。
+          </p>
+          <p className="err" id="web-models-err"></p>
+        </section>
+
         <section>
           <div className="billhead">
             <h2>请求头</h2>

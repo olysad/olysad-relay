@@ -204,6 +204,16 @@ export function SiteMenu({ user }: { user: SessionUser | null }) {
             <HomeIcon />
             <span className="txt">首页</span>
           </a>
+          {/*
+            「对话」放在「用量信息」前面：这是登录后最常打开的页面，
+            而侧边栏是抽屉，越靠上越够得着。第一阶段它只有纯文本框，
+            没有任何联网 / 图片相关的入口（见 src/app/chat/page.tsx 文件头）。
+          */}
+          <a href="/chat" aria-current={isActive("/chat") ? "page" : undefined}>
+            <ChatIcon />
+            <span className="txt">对话</span>
+            <span className="meta">网页</span>
+          </a>
           <a href="/dashboard" aria-current={isActive("/dashboard") ? "page" : undefined}>
             <ChartIcon />
             <span className="txt">用量信息</span>
@@ -330,6 +340,19 @@ function ChartIcon() {
   return (
     <svg {...box}>
       <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
+    </svg>
+  );
+}
+
+/**
+ * 「对话」：一个带小尾巴的对话气泡。
+ * 和「用量信息」的柱状图、「控制台」的钥匙一眼能分开，不靠颜色区分。
+ */
+function ChatIcon() {
+  return (
+    <svg {...box}>
+      <path d="M21 12a8 8 0 01-8 8H8l-4 3v-4.5A8 8 0 0113 4a8 8 0 018 8z" />
+      <path d="M9 11h8M9 15h5" />
     </svg>
   );
 }

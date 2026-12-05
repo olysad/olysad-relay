@@ -9,7 +9,8 @@
 | --- | --- | --- |
 | `/login` | 公开 | 登录。**没有自助注册**，账号由管理员开通 |
 | `/console` 控制台 | 所有登录用户 | 创建 / 停用 / 删除自己的 API 密钥（最多 5 把）；「退出所有设备」 |
-| `/dashboard` 用量信息 | 所有登录用户 | 看**自己的**用量统计、额度；按密钥筛选 |
+| `/chat` 网页对话 | 所有登录用户 | **纯文本**聊天框：选模型、发消息、流式看回答。**不需要、也不会创建任何密钥**；不联网、不支持图片 |
+| `/dashboard` 用量信息 | 所有登录用户 | 看**自己的**用量统计、额度；按密钥 / 网页版筛 |
 | `/dashboard/calls` 记录页 | 所有登录用户 | 调用明细，分页 + 筛选 |
 | `/orders` 我的订单 | 所有登录用户 | 爱发电充值：建单、跳付款页、点「我已支付」查单入账、取消 / 删除订单 |
 | `/admin` 管理面板 | **仅管理员** | 六个 Tab：上游账单 / 模型单价 / 收费管理 / 网站设置 / 用户管理 / 审计 |
@@ -93,7 +94,9 @@
 
 - 选「全部密钥」= 自己所有密钥合计
 - 选某一把 = 只看这把
-- 选中后地址栏变成 `?key_id=N`，**可以直接分享 / 收藏 / 刷新保持**
+- 选「**网页版（无密钥）**」= 只看在 `/chat` 网页上聊的那部分（2026-12-05 加）
+- 选中后地址栏变成 `?key_id=N` 或 `?source=web`，**可以直接分享 / 收藏 / 刷新保持**
+- 三种状态互斥：地址栏里 `key_id` 和 `source` 不会同时出现（同时手写进地址栏，后端回 **400**）
 
 下面的统计全部跟着筛选走：
 
@@ -106,7 +109,8 @@
     「+N 待定」，指的就是这个周期里的。
 - 每日调用量柱状图（1 天 / 7 天 / 30 天）、按模型聚合
 - 最近 **10 条**调用明细（含来源 IP、状态码、耗时、金额、**哪把密钥**）。
-  底下「⋯ 查看全部记录」进记录页 `/dashboard/calls`。
+  `key_id` 为 null 的记录（网页对话，以及全局令牌时代的老记录）没有密钥，密钥列显示成「**网页版**」标签而不是留白——
+  空白让人以为是数据缺了。底下「⋯ 查看全部记录」进记录页 `/dashboard/calls`。
 
 **顶部「刷新」按钮**会重新拉统计和最近调用，刷新时按钮显示「刷新中…」并禁用，
 你选中的统计周期（1/7/30 天）会保持。
@@ -122,7 +126,7 @@
 - 默认列出**所有路径**的调用（包括 `/v1/models`），每页 30 条，翻页不整页刷新。
 - 分页控件是「‹ 当前页/总页数 ›」：中间点一下变成输入框，输页码回车直接跳；
   两侧箭头翻页，到首页/末页自动置灰。
-- 筛选：路径「全部 / 对话 / 辅助」、状态「全部 / 只看失败」、**密钥**。
+- 筛选：路径「全部 / 对话 / 辅助」、状态「全部 / 只看失败」、**密钥**（含「网页版（无密钥）」）。
 - 每行带金额和密钥；右上角「刷新」停在当前页重新拉数据，切回来也会自动刷新。
 
 > **账单为什么必须在服务端查**：`api.aihubmix.com` 在部分网络（含国内手机直连）完全连不上，
@@ -303,19 +307,21 @@
 | `POST` | `/api/auth/register` | 公开 | **恒 403** `{error:"注册已关闭，请联系管理员开通账号"}`：注册已关闭，连 body 都不解析 |
 | `GET` | `/api/me` | 登录 | 当前用户 `{user}`；未登录 401 |
 | `GET` | `/api/me/quota` | 登录 | 我的额度 `{limit, spent, remaining, percent, over}`；id 只从会话取，不接受任何参数 |
+| `GET` | `/api/me/models` | 登录 | 网页对话可用的模型清单 → `200 {models: string[], open}`，`open = models.length > 0`；`open = models.length > 0`（**名单为空也是 200**，不是 503——这是「读配置」，不是「开服务」）；顺序即白名单顺序，第一个就是前端默认选中项 |
+| `POST` | `/api/chat` | 登录（Cookie 会话） | 网页对话正文。body 只有 `{model, messages:[{role,content}], stream?}`，**`content` 必须是字符串、`role` 只能是 `user`/`assistant`/`system`**；响应**原样透传**上游（流式是 SSE）。见下节「`/api/chat` 的拒绝清单与状态码」；只收 POST，其它方法 405 |
 | `GET` | `/api/keys` | 登录 | 我的密钥 `{keys, limit:5}`（不含明文） |
 | `POST` | `/api/keys` | 登录 | `{name?}`（最长 60 字，可省略）→ **201** `{key, plaintext}`，**明文只此一次**；已满 5 把 → **429** |
 | `PATCH` | `/api/keys/<id>` | 登录 | `{name?, status?}` 改名（`name` 可为 `null`/字符串）/ 停用启用（`status` 只能是 `active` / `disabled`）→ `{key}`；id 非法 / body 非法 / 没有要改的字段 → 400；不是自己的 → 404 |
 | `DELETE` | `/api/keys/<id>` | 登录 | 删除 → `{ok:true}`；不是自己的 → 404 |
-| `GET` | `/api/stats?days=7&key_id=N` | 登录 | 用量聚合（只统计 `/v1/chat/completions`，含最近 10 条）；`days` 默认 7、夹在 1–90；`key_id` 非法 → 400、不是自己的 → 404 |
-| `GET` | `/api/calls?page=1&limit=30&path=all\|chat\|aux&status=all\|failed&key_id=N` | 登录 | 记录页分页 → `{rows, total, page, pages, limit}`；`limit` 默认 30、夹在 1–100；页码越界自动落到最后一页；未知的 `path` / `status` 静默按 `all` |
+| `GET` | `/api/stats?days=7&key_id=N` | 登录 | 用量聚合（只统计 `/v1/chat/completions`，含最近 10 条）；`days` 默认 7、夹在 1–90；`key_id` 非法 → 400、不是自己的 → 404；**`&source=web`** 只看网页版，与 `key_id` 并存 → 400、认不出的 `source` → 400 |
+| `GET` | `/api/calls?page=1&limit=30&path=all\|chat\|aux&status=all\|failed&key_id=N` | 登录 | 记录页分页 → `{rows, total, page, pages, limit}`；`limit` 默认 30、夹在 1–100；页码越界自动落到最后一页；未知的 `path` / `status` 静默按 `all`；**`&source=web`** 只看网页版（同 stats 的互斥 / 400 规则） |
 | `GET` | `/api/billing?recheck=1` | **admin** | 账单 + 流水；先 `settleOnce()` 结算待定金额，再查上游 → `{used_usd, charged_usd, remaining_usd, ledger(最近 100 条), fallback_initial, usage_source, usage_error?, upstream, billing_enabled}`。`recheck=1` 时不缓存，否则 `private, max-age=60` |
 | `POST` | `/api/billing` | **admin** | `{"amount":20,"note"?}` 记一笔；`{"set":30,"note"?}` 直接调成（差值 < $0.0001 时回 `{ok:true, changed:false}`，不写流水）；两者都不是有效数字 → 400 |
 | `DELETE` | `/api/billing?id=12` | **admin** | 撤回第 12 条流水；`id` 非法 → 400 |
 | `GET` | `/api/pricing?key_id=N` | 登录 | 单价表全量 `{rows, missing}`。`missing`（最近 30 天有调用但没配单价的模型）**只有管理员拿得到**，普通用户恒为空数组 |
 | `POST` | `/api/pricing` | **admin** | `{model, prompt_per_mtok, completion_per_mtok, note?}` 新增 / 修改单价 → `{ok:true}`；模型名为空或超 120 字 / 单价不是非负数字 → 400 |
 | `DELETE` | `/api/pricing?model=...` | **admin** | 删一条单价 → `{ok:true}`；缺 `model` → 400 |
-| `GET/POST` | `/api/admin/settings` | **admin** | 站点设置。`GET` → `{settings, headers}`（密钥只有打码预览）。`POST` 字段：`aihubmix_api_key`（空串 = 清除）、`headers`（**整份覆盖**）、`pricing_source_url`（空串 = 恢复默认，过 SSRF 校验）、`service_fee_tiers`（整份覆盖，`[]`/`null` = 恢复默认）、`afdian_user_id` / `afdian_token` / `afdian_enabled`、`ip_trust_mode`（只收 `cloudflare`/`vercel`/`direct`/`none`，其它值 400）、`origin_verify_key`。不传 = 不动。什么都没传 → 400 |
+| `GET/POST` | `/api/admin/settings` | **admin** | 站点设置。`GET` → `{settings, headers}`（密钥只有打码预览）。`POST` 字段：`aihubmix_api_key`（空串 = 清除）、`headers`（**整份覆盖**）、`pricing_source_url`（空串 = 恢复默认，过 SSRF 校验）、`service_fee_tiers`（整份覆盖，`[]`/`null` = 恢复默认）、`afdian_user_id` / `afdian_token` / `afdian_enabled`、`ip_trust_mode`（只收 `cloudflare`/`vercel`/`direct`/`none`，其它值 400）、`origin_verify_key`、`web_models`（网页对话模型白名单，字符串数组，**整份覆盖**；`[]` → 400，最多 50 个）。不传 = 不动。什么都没传 → 400。`GET` 另带 `web_models: {models, configured, defaults}`：`models` 是**当前生效**名单，`configured=false` 表示在吃代码里的试点默认名单（**这时 `models` 非空是正常的**），`defaults` 是那份只读默认名单 |
 | `GET` | `/api/pay/afdian/quote?usd=10` | 登录 | 充值报价：`{usd_amount, fee_usd, fee_percent, total_usd, cny, rate}`（限流 60 次/分钟 → 429）；`usd` ≤ 0 或超上限 → 400；充值未开启 / 没配凭据 → **403**；汇率查询失败 → 500 |
 | `GET/POST` | `/api/pay/afdian/orders` | 登录 | 爱发电充值：`POST {usd_amount}`（**目标本金，美元**，范围 1–1 000 000）建单 → `{order, pay_url}`（限流 10 次/分钟）；充值未启用 → 403；金额越界 → 400。`GET ?page=1`（正整数，否则 400）我的订单 → `{orders, total, page, page_size:20}`，每笔订单都带 `pay_url`（非 pending 或未配置时为 `null`） |
 | `POST` | `/api/pay/afdian/orders/<id>/check` | 登录 | 「我已支付」：查单并尝试入账（`pending` / `expired` / `cancelled` 都可查，入账走单事务 RPC）→ `{order, result}`，`result` ∈ `credited`/`pending`/`cancelled`/`expired`/`ignored`（限流 20 次/分钟 → 429）；订单不存在 / 不是自己的 → 404 |
@@ -337,7 +343,7 @@
 | --- | --- | --- |
 | `relay_users` | 网站账号（scrypt 哈希、角色、`credit_limit_usd` 限额、`session_version`） | 登录、用户管理、限额 |
 | `relay_keys` | 每个用户的 `sk-oly-*` 密钥（sha256 哈希、前缀后缀、状态） | 转发鉴权、用量筛选 |
-| `relay_usage` | 每次调用的记录（模型、token、耗时、状态码、金额、`key_id`） | 用量统计、记录页、限额 |
+| `relay_usage` | 每次调用的记录（模型、token、耗时、状态码、金额、`key_id`、`user_id`）。**网页对话的记录 `key_id` 为 null** | 用量统计、记录页、限额 |
 | `relay_usage_snapshot` | 上游累计花费的采样点（单行，带 `seq` 乐观锁） | 差值结算（meter.ts） |
 | `relay_pricing` | 模型单价（美元 / 百万 tokens） | 单次金额结算 |
 | `relay_charge_ledger` | 充值 / 扣减流水；**充值额 = 流水求和** | 账单页、剩余余额校核 |
@@ -352,6 +358,33 @@
 **`key_id` 语义**（stats / calls / pricing 一致）：不传或 `all` = 我的全部；
 不是自己的密钥 → 404（不告诉你「存在但不是你的」）；非法 → 400。
 普通用户即使把别人的 `key_id` 塞进来也只会看到自己的数据，因为范围判断只有 `buildScope` 一处。
+
+### `/api/chat` 的拒绝清单与状态码
+
+`/api/chat` 是**网页对话专用的适配层**：认人 → 查白名单 → 校验 body → 交给转发核心。
+它不解析响应，也不接受前端指定要打哪个上游接口（路径写死 `v1/chat/completions`），
+所以**没有**「传一个 path 就能打到别的接口」这种玩法。
+
+| 检查 | 不通过时 | 说明 |
+| --- | --- | --- |
+| 方法 | **405** `{error:"method not allowed", detail:"只支持 POST"}` | GET / PUT / PATCH / DELETE / HEAD / OPTIONS 全 405；这个口子不提供任何读取能力 |
+| 请求来源（CSRF） | **403** `{error:"请求来源不被接受"}` | Origin / Referer / Sec-Fetch-Site 必须是本站。见 [SECURITY.md](SECURITY.md) 的「`/api/chat` 的 CSRF 防线」 |
+| 登录 | **401** `{error:"未登录"}` | Cookie 会话 |
+| 模型白名单为空 | **503** `{error:"网页对话暂未开放"}` | 连 body 都不读。**文案刻意不写「请联系管理员」** |
+| body 不是 JSON 对象 | **400** `invalid body` | 必须是一个 JSON 对象 |
+| 出现联网 / 工具字段 | **400** `unsupported feature` | `tools` / `search` / `web_search` / `enable_search` / `extra_body` **出现即拒**——`null`、`[]`、`false` 也不行（「在场 = 前端以为有这个功能」） |
+| `model` | **400** `invalid model` | 必须是非空字符串 |
+| `messages` | **400** `invalid messages` | 必须是非空数组，每项是对象 |
+| `role` | **400** `unsupported role` | 只允许 `user` / `assistant` / `system`（没有 `tool` / `function`） |
+| `content` | **400** `unsupported content`（`detail: "当前只支持纯文本输入"`） | **必须是字符串**。数组（`image_url` / `input_image` / `image` / `text` 块）和对象一律拒；空串放行 |
+| 模型不在白名单 | **400** `{error:"model not allowed", detail:"该模型不在试点范围内"}` | 由转发核心判（`allowedModels`），**不转发、不记账、不查额度**，精确匹配、区分大小写 |
+| 额度用完 | **402** | 文案与 `/v1/*` 转发完全一致（转发核心同一个分支） |
+| 限流 | **429** + `Retry-After` | 桶名 `relay:user:<id>`，**按账号**不按密钥 |
+| 上游不可达 | **502** | 同一套通用文案，不含上游地址 |
+
+`temperature` / `stream` / `max_tokens` 这些字段**原样放行**，不校验、不删改。
+「拒绝」而不是「透传给上游让它自己报错」是刻意的：上游报错之前转发核心已经记了一笔调用，
+而多模态 / 联网本来就是本阶段不支持，不该在记账里留痕迹。
 
 ### 免登录查余额与用量：`GET /api/balance`
 
@@ -416,3 +449,81 @@ curl "https://你的域名/api/balance?days=7" \
 
 > 登录状态下进 `/dashboard` 看用量是「给网站账号看的」；这个接口是「给密钥自己看的」，
 > 两条路互相独立，凭证不同。
+
+## `/chat` 网页对话 —— 登录就能聊，不用密钥
+
+左边菜单（手机上是抽屉）里的「**对话**」，排在「用量信息」前面。**所有登录用户**都能进，
+`/admin` 里不用做任何开通操作。（设计取舍、被否掉的方案、埋的坑都在
+[CHAT-UI.md](CHAT-UI.md)，这里只讲用户看到什么。）
+
+### 页面上有什么
+
+就三样东西，**没有第四样**：
+
+1. **模型下拉**：内容由 `GET /api/me/models` 给，**默认选第一个**（顺序 = 管理员排的顺序，
+   想换默认模型就把想用的挪到第一行）。
+2. **消息列表**：用户和助手的对话气泡，回答**逐字流式出现**（不是等完再一次性落地）。
+   生成中可以点「停止」，已经收到的部分会留着。
+3. **输入框 + 发送**：`Enter` 发送、`Shift+Enter` 换行。输入法正在组字（中文拼音没选完）
+   时按 `Enter` 是**选词，不会误发**。输入框跟着内容长高，最多约 6 行。
+
+顶部常驻一条 **「已用 $x / 限额 $y」**（数据来自 `GET /api/me/quota`，和 `/dashboard` 同一个口径）。
+额度读不到时这一条**整块不显示**，不显示假数据，也绝不挡住你聊天。
+
+**第一阶段明确不做的东西**：联网搜索、图片上传 / 拖拽 / 粘贴、文件附件、语音、
+多会话侧边栏。页面上**没有**这些按钮，也没有「功能开发中」占位。只有一个对话线，
+「清空」就是重开。
+
+### 不产生任何密钥
+
+这是它和「控制台建 key 再调 API」最大的区别：
+
+- **`/chat` 一次都不会创建、也不需要使用密钥**。身份就是登录 Cookie（`relay_session`）。
+- 所以**用完之后不要去控制台找密钥**——那里不会有新的，你的密钥数不会变。
+- 想用程序调用、想拿到能填进客户端的 `sk-oly-*`，仍然走 `/console` 那条路，两条互不影响。
+
+### 模型白名单：不在名单里的模型聊不了
+
+网页对话**只放行管理员配过的一批模型**（`/admin` →「网站设置」→ 模型白名单，接口字段 `web_models`）。
+
+- 下拉框里只会出现这批模型，**你选不到名单外的**。
+- 名单**空着 = 整个网页对话不可用**（fail-closed，页面显示「网页对话暂未开放」，
+  输入框整块不出现，给「重新检查 / 去控制台 / 看用量」三个出路），不会「没配就不限制」。
+- 没在后台配过时用的是**代码里的试点默认名单**（18 个模型），所以**默认是开着的**；
+  管理员配过之后以库里那份为准。
+- 为什么这么严：查不到单价的模型在限额上等于免费，这是**成本闸门**不是体验取舍。
+  细节见 [CHAT-UI.md](CHAT-UI.md)。
+
+> 默认白名单里的模型都已在单价表里配过单价；**新增模型前必须确认它在 `relay_pricing` 中存在且价格非零**，
+> 否则该模型在限额上等于免费。
+
+> 管理员改名单的地方和坑（**清空 ≠ 关闭**，见 [PITFALLS.md](PITFALLS.md)）在
+> `/admin` →「网站设置」；接口形状见下面「接口一览」的 `web_models` 一行。
+
+### 出错了看到什么
+
+错误一律显示在**回答气泡的位置**，不会白屏、不会静默失败：
+
+| 情况 | 用户看到 | 能做什么 |
+| --- | --- | --- |
+| 额度用完（**402**） | 后端那句话（带「已用 $x / 限额 $y」的具体金额）+ 一个「**去充值**」链接指向 **`/orders`**；额度条同时变红、顶部多一条「额度已经用完，发送会失败」横幅 | 点「去充值」去 `/orders` 自助充值 |
+| 模型不在试点范围（**400** `model not allowed`） | 「该模型不在试点范围内」 | 换一个下拉里的模型 |
+| 不小心发成了多模态 / 联网（**400**） | 「当前只支持纯文本输入」/「当前不支持联网搜索等功能」 | —— 本阶段就是不支持 |
+| 网页对话被关掉（**503**） | 整页换成「网页对话暂未开放」的说明页 | 「重新检查」不刷新页面再试一次 |
+| 被限流（**429**） | 「N 秒后再试」 | 等一会儿 |
+| 会话过期（**401**） | 直接跳 `/login`，登录完回到 `/chat` | 重新登录 |
+| 请求来源异常（**403**） | 「请求来源异常，请刷新页面重试」 | 刷新页面 |
+| 读到一半网络断了 | 已经收到的部分**保留**，错误提示挂在气泡下面，不清空回答 | 重发 |
+
+> **402 一定给 `/orders` 入口**，不只给一句文案——额度是花钱的闸门，用户到这一步最需要的是
+> 下一步该点哪儿。文案本身照抄转发接口 402 的 `detail`，两条路的说辞不会分叉。
+
+### 对话存在哪
+
+- **存在你这台浏览器里**（`localStorage`，键 `relay-chat-history-v1`），只存消息内容，
+  **不存任何凭据**（本来也没有凭据可存）。
+- 所以：换设备 / 换浏览器 / 清浏览器数据 → 对话没了；用同一台设备同一浏览器刷新 → 还在。
+- 上限 200 条消息 / 20 万字符，超了从最老的开始丢。
+- 它**不写数据库**，也就**不会**出现在 `/dashboard` 的用量统计之外——用量本身照常记账
+  （见 [QUOTA.md](QUOTA.md) 的「网页版用量归属」），但**对话内容**服务器不存。
+

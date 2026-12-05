@@ -50,9 +50,61 @@
 - **限额 0 的判定**：`spent >= limit` → `0 >= 0` 成立，所以**一笔没花也会被拦**。
   这就是「额度 0 = 不给用」的实现方式，不是 bug。
 
+### 网页版用量归属（2026-12-05 起）
+
+`/chat` 网页对话的钱**照样算在这个账号头上**，只是记录长得很特别：
+
+| 列 | 网页对话写入什么 | 为什么 |
+| --- | --- | --- |
+| `user_id` | **正常写**（会话里的账号 id） | 限额按 `user_id` 求和，网页版必须计入，否则网页聊天等于免费额度 |
+| `key_id` | **恒为 `null`** | 网页版不属于任何一把密钥——它**根本没有密钥**（见 [WEB.md](WEB.md) 的「不产生任何密钥」） |
+| `path` | `/v1/chat/completions` | 内部走的就是标准对话路径（上下文路径写死），所以统计口径、单价匹配、`estimated_usd` 估算全都和 API 调用一致 |
+| `client_ip` | 照常写 | 和 API 调用一样取可信客户端 IP |
+
+判定扣钱的代码**一行没改**：网页入口和 `/v1/*` 共用 `forward()` 这一份实现，
+额度闸门、限流、记账、`invalidateSpent` 都在里面。所以「允许最后一笔超额」
+「`spent >= limit` 连等于也拦」「读不到已花金额就 402」这些规则对网页版**同样成立**。
+超过限额时用户看到 402 + 一句话 + 去 `/orders` 充值的链接，见 [WEB.md](WEB.md) 的「出错了看到什么」。
+
+> **一个必须知道的前提**：`relay_usage.key_id` 是 `on delete set null`，所以「`key_id` 为 null」
+> 同时包含**两种**记录——网页对话的，以及**全局令牌时代的老记录**（那一批 `user_id` 也是 null）。
+> 这就是下一个坑的来源。
+
+### 怎么在控制台筛「网页版」
+
+`/dashboard` 和 `/dashboard/calls` 的密钥筛选器里多了一档「**网页版（无密钥）**」，
+选中后地址栏是 **`?source=web`**（不是假 key_id：0 / -1 那种写法会把筛选语义搞脏，还可能撞上真 key）。
+
+链路：筛选器 → `?source=web` → `/api/stats`、`/api/calls` 读 `source` →
+`buildScope(user, keyId, source)` → `scopeFilterIds()` 翻译成查询条件 → `applyUsageScope()` 落到 SQL。
+
+| 角色 | 翻译成的条件 | 能看到什么 |
+| --- | --- | --- |
+| **管理员** | `key_id is null` | 全部无密钥记录，**包括分不清归属的老记录**——他本来就该看全 |
+| **普通用户** | `key_id is null` **AND** `user_id = 我` | 只有自己在网页上聊的那部分 |
+
+**普通用户为什么要带 `user_id` 复合过滤（线上实测踩过）**：2026-12-05 上线时线上 `relay_usage`
+共 112 行，其中 `key_id is null` 有 **76 行**，而里面 **64 行**是全局令牌时代的老记录
+（`key_id` 和 `user_id` 都是 null）。一开始只按 `key_id is null` 筛，普通用户会看到这 64 条
+**别人的**记录——**属于新引入的越权**。所以现在普通用户的「网页版」是
+「主条件 `is null` + AND `user_id`」的复合条件。
+
+> **为什么不能干脆改成按 `user_id` 筛**：那样「网页版」就等于「全部」——
+> 这个账号所有记录都有 `user_id`，筛选器形同虚设。复合是唯一的解。
+
+**两个接口都有同样的互斥规则**：`source=web` 和 `key_id` 同时出现 → **400**（一把具体的 key
+不可能是「网页版」）；认不出来的 `source`（比如 `source=api`）→ **也 400**，不静默忽略
+（静默忽略会让前端以为筛上了，实际看到的是全部）。
+
+**记录页的「网页版」标签**：`key_prefix` 为空的行，密钥列显示成「网页版」标签而不是留白——
+空单元格看起来像「数据缺了」，用户分不清是网页版还是接口出了错。
+
+> **账要能对上**：普通用户「网页版」+ 各把密钥 = 默认视图（全部）。这三者之和应当等于账号总额，
+> `tests/usage-scope.test.ts` 钉住了这条。
+
 ### 超额后调用方看到什么
 
-限额 $0 和限额非 $0 是两句话（`src/app/[...path]/route.ts`）：
+限额 $0 和限额非 $0 是两句话（在 `src/lib/forward.ts` 的额度闸门；`/v1/*` API 与 `/chat` 网页对话**共用这一处**）：
 
 ```
 HTTP 402
@@ -147,7 +199,8 @@ HTTP 402
 | `src/lib/meter.ts` | 无 usage 的调用用 `estimated_usd` 临时占额，结算时换成 `cost_usd`；差值按快照一对基线算增量，调用后在有未匹配单价的记录时按需降级结算 |
 | `src/lib/selfUsage.ts` | 展示层：把判定结果整理成 dashboard 要的形状（余额、百分比） |
 | `src/lib/users.ts` | `adminCreateUser`——建号时把初始额度写进去（不传 = 0） |
-| `src/app/[...path]/route.ts` | 转发前的额度闸门（`402`），记账时写 `user_id` |
+| `src/lib/forward.ts` | **唯一的记账 / 额度闸门**：`/v1/*`（`[...path]/route.ts`）和 `/api/chat` 两个入口都调这里的 `forward()`，记账时写 `user_id`（网页版 `key_id` 为 null）。额度判定在 `forward.ts` 的 `if (userId != null && limit !== null)` 一段 |
+| `src/lib/usage.ts` | 展示侧：`buildScope` / `scopeFilterIds` / `applyUsageScope`（`?source=web` 的互斥与复合过滤）、`fetchStatsRows`（统计翻页） |
 | `src/app/api/admin/users/route.ts` | 建号（带 `limit_usd`）+ 列表 |
 | `src/app/api/admin/users/[id]/route.ts` | 改限额 + 总额校核 |
 | `supabase/migrations/20261204_limit_no_unlimited.sql` | 回填 null → 0，列改 `not null default 0` |

@@ -100,6 +100,132 @@
 | 金额记在 `relay_usage.user_id` 上 | 防止「删密钥 → 已花归零 → 再建密钥」循环绕过限额 |
 | 502 响应体只回通用文案 | 以前带 `upstream: <地址>`，把上游域名告诉了调用方 |
 
+### `/api/chat` 的 CSRF 防线（2026-12-05）
+
+`/api/chat` 是**全站第一个「Cookie 鉴权 + 能花钱」的写接口**。以前所有花钱的入口
+（`/v1/*`）都要求 `sk-oly-*` 密钥，跨站页面根本拿不到；而 Cookie 是浏览器**自动带**的，
+所以从「别的站上的一个表单 / `fetch`」就能诱导受害者用**他自己的账号**烧他自己的额度。
+这一节记的就是这道新墙，改动 `src/app/api/chat/guard.ts` 前必须读完。
+
+#### 四道，按顺序，任一条能判定就按它判
+
+实现在 `src/app/api/chat/guard.ts` 的 `checkOrigin()`，在 `route.ts` 里是**第一步**，
+**排在鉴权之前**（跨站请求不该走到「验签 + 回库查用户」那一步）。
+
+| 顺序 | 看什么 | 判定 | 过不了时 |
+| --- | --- | --- | --- |
+| ① | `Origin` | 取出的 host 与本站 host **完全相同** | 403 |
+| ② | `Referer` | 同上（`Origin` 判定不了时才会走到这里） | 403 |
+| ③ | `Sec-Fetch-Site` | 只认 `same-origin` / `none`（`none` = 地址栏直接打开，也是用户主动） | 403 |
+| ④ | 三个头**全都没有** | 直接拒（fail-closed） | **403** |
+
+「判定不了」包括：头缺失、空串、`Origin: null`（沙箱 iframe 发出来就是这个）、
+URL 解析不出 host。`Origin: null` **不是放行**，而是**继续看下一道**。
+
+第 ④ 道的理由：正常浏览器发任何 POST 都会带 `Origin`（跨源）或 `Referer`；
+三者全无说明它**根本不是浏览器**。而 `/api/chat` 只服务站内页面——
+非浏览器客户端应该走 `/v1/*` + `sk-oly-*` 密钥那条正式 API 通道（那条通道有可以吊销的密钥，
+这个口子没有）。
+
+**拒绝原因是「来源不对」还是「没登录」必须分开**：这里回 **403「请求来源不被接受」**，
+不是 401。401 会让调用方以为自己是没登录，跑去刷新会话；而且鉴权排在 CSRF **之后**，
+本来也还没查过会话。具体差哪个头**只进服务端日志**（`console.warn("[chat] CSRF 拒绝: …")`），
+不回给调用方——不告诉探测者「你差哪一个头」。
+
+#### 只比 host，不比协议
+
+`Origin: https://example.com` 只取 `example.com`，**不比 http / https**。原因：
+
+- 本地调试、前置代理改写协议的情况很常见，比协议会误伤；
+- **协议对不对对 CSRF 没有意义**——攻击者控不了 `Host`，也控不了受害者浏览器的协议。
+
+「本站 host」取 `x-forwarded-host` → `host`（取第一个逗号之前那段，多级代理会拼成一串）。
+**不用绝对 URL 里的 host 兜底**：Route Handler 里 `req.url` 的 host 未必等于浏览器访问的 host
+（反向代理常见），拿它比会误判。
+
+#### 不新增任何环境变量
+
+比对用的是**请求自己的 Host**，不是 `SITE_URL` 之类的配置。好处：
+
+- 天然适配自定义域名、预览域名、本地调试，换域名不用改配置；
+- 不多一个「忘配就全站不能聊天」的坑（这个项目上已经因为配置漏配静默降级吃过好几次）。
+
+⚠️ **已知边界**：同时伪造 `Host` / `x-forwarded-host` 的请求能过这一道。但能伪造 Host 的只有
+前置代理，浏览器页面伪造不了（`Host` 是受保护头）。这一道要挡的是「浏览器被别的站诱导发请求」，
+不是「攻击者自己写脚本」——后者得先拿到会话 Cookie，而它是 **HttpOnly**，脚本读不到。
+
+#### 为什么站内入口不需要 key（会话即身份）
+
+- 网页对话的身份就是登录会话（`relay_session`），**不生成、也不接受任何 `sk-oly-*`**。
+  记账里 `key_id = null` 正是「网页版」的标记。
+- 站内不需要「可吊销的密钥」：会话本身就是可吊销的（`session_version`，
+  见上面「会话可撤销」），管理员「下线」/ 改密/ 封禁都会让它失效。
+- 反过来，**这个口子绝不能给密钥**：一个能在浏览器里读到的密钥，等于多一条泄露面；
+  真要调 API，用户去 `/console` 自己建，两条路互不影响。
+
+#### 为什么上游路径写死
+
+`/api/chat` 把 `segs` 写死成 `["v1","chat","completions"]`（`guard.ts` 的 `CHAT_SEGS`），
+**不接受前端传路径**。理由：
+
+1. **`/v1/*` 是 catch-all**，能打到的上游接口很宽（`/v1/messages`、`/v1beta/*` 等）。
+   如果路径由 body 或 query 决定，免密钥的 Web 入口就成了「用会话打任意上游接口」的通用代理；
+2. 白名单只约束**对话模型名**，约束不了别的接口的形状；
+3. 写死之后，`include_usage` 注入（计费正确性的一部分）也只在这条路径上生效——
+   路径可控就等于计费可控。
+
+> ⚠️ 一个如实记录的现状：如果前端在 body 里偷传 `path` / `segs` / `url`，
+> 它们会**原样跟着 body 转发给上游**（代码里没有任何一处「从 body 取路径」），
+> 所以**打哪个接口不受影响**，上游多半直接忽略。不删字段是有意的：
+> 这一版的原则是「只校验、不改造」。
+
+#### 限流桶为什么按 userId
+
+限流的桶名由 `forward()` 的 `opts.rateKey` 决定（`forward.ts` 里的 `rateBucket`）。
+API 路径不传，沿用老规则 `keyId != null ? relay:key:<id> : relay:global`。
+
+网页入口**必须**传 `relay:user:<id>`：它 `keyId` 恒为 `null`，不传的话
+**所有网页用户会挤进同一个 `relay:global` 桶**（300 次/分钟全站共享）——
+一个人刷就能把全站网页对话限住，互相拖累。按 userId 分桶之后，
+每个人独立 300 次/分钟，和「每个账号一个额度池」的计费口径也对得上。
+
+不传 `rateKey` 时行为与改动前**一字不差**（用 `??` 不是 `||`，传空串就是传空串）。
+
+#### 已知事实：会话 Cookie 是 `SameSite=Lax`，但还是必须校验 Origin
+
+会话 Cookie 的属性：`httpOnly: true`、`sameSite: "lax"`、`path: "/"`（`src/lib/auth.ts:201-206`），
+手写响应头时序列化成 `Path=…; Max-Age=…; HttpOnly; SameSite=Lax`（**`src/lib/auth.ts:213`**）。
+
+**`SameSite=Lax` 挡不住的东西**：
+
+- **同站子域**：`evil.example.com` 和你「同站」（same-site，只看注册域），
+  Lax 对 same-site 请求**不设防**——而 host 不同，Origin 校验会拦。`Sec-Fetch-Site: same-site`
+  也在这个语义里，所以那一档**明确拒绝**；
+- **浏览器插件**、被注入的页面、部分旧浏览器的 `SameSite` 默认行为差异；
+- Lax 只安全地覆盖了「跨站 POST 不带 Cookie」这一种情况。把整条防线押在一个
+  Cookie 属性上，等于把安全性交给浏览器版本。
+
+所以：**`SameSite=Lax` 是纵深里的一层，不是 Origin 校验的替代品。** 两层都要在。
+
+#### 第一阶段的「拒绝」也是安全边界
+
+`/api/chat` 在**入口**就拒绝多模态 / 联网字段（`tools` / `search` / `web_search` /
+`enable_search` / `extra_body`，见 `guard.ts` 的 `FORBIDDEN_TOP_LEVEL_FIELDS`）。
+除了成本可控，安全上还有一层：这些字段是**调用方控制上游行为**的旋钮，
+在「免密钥」的口子上放开它们，等于让普通用户决定上游去抓什么。
+
+#### 自检清单（改 `/api/chat` 相关代码后跑）
+
+- 用 `curl` 带**有效会话 Cookie**、**不带** Origin / Referer / Sec-Fetch-Site 发 POST → **403**
+- 带 `Origin: https://evil.example.com` → **403**；带本站 Origin（**http 与 https 都算过**）→ 正常
+- 带 `Sec-Fetch-Site: same-site`（无 Origin / Referer）→ **403**
+- `Origin: null` + 没有 Referer / Sec-Fetch-Site → **403**
+- 未登录 + 本站 Origin → **401**；未登录 + 异站 Origin → **403**（CSRF 先判）
+- `content` 传 `[{type:"image_url",…}]` → **400 `unsupported content`**
+- body 里有 `tools`（哪怕值是 `[]` / `null`）→ **400 `unsupported feature`**
+- body 里塞 `path: "/v1/models"` → 请求**照常打到 `/v1/chat/completions`**（路径不受 body 影响）
+- 模型不在白名单 → **400 `model not allowed`**，且库里**没有**新增 `relay_usage` 行
+
 ### 公开接口的限流
 
 两个不需要登录的入口是最容易被拿去打的，各有一道闸：
@@ -109,6 +235,7 @@
 | `/v1/*` 转发（已验证密钥） | **300 次/分钟** | 密钥 id（全局令牌用固定桶名 `relay:global`） | 每次转发要查库 + 扫金额 + 调上游，一把密钥被脚本刷会把 Supabase 和上游一起拖垮 |
 | `/v1/*` 转发（无效密钥） | **100 次/分钟**（全局一个桶 `relay:invalid-key`） | 固定桶名 | 假密钥长得像也要查一次库，不挡的话随机串能把查询配额烧掉 |
 | `/api/balance` | **60 次/分钟** | 密钥 id | 免登录查余额 |
+| `/api/chat`（网页对话） | **300 次/分钟** | **账号 id**（`relay:user:<id>`） | Cookie 鉴权、不收密钥；不按账号分桶的话所有网页用户会挤进同一个 `relay:global` 桶互相限流，见上节 |
 | `/api/auth/login` | **20 次/5 分钟，按用户名 + 按 IP 双桶**（任一超限即拒） | 用户名（小写归一化）**和** 客户端 IP | 暴力破解 + scrypt 是 CPU 重活，打满就把整个实例拖慢；只按用户名挡不住「换着名字扫」 |
 
 阈值出处：`[...path]/route.ts:271-272`（300 / 100）、`api/balance/route.ts:46`（60）、
@@ -215,9 +342,12 @@
 **改动部署架构（加 CDN、加自己的反代、迁出 Vercel）时必须重新确认 `ip_trust_mode`**——
 配错的表现是**静默降级**，不是报错。
 
-客户端 IP 只有四个落点（`grep -rn "clientIp(" src/` 的结果，2026-12-04 核对）：
-`api/auth/login/route.ts`（IP 桶 + 采样）、`[...path]/route.ts`（写 `relay_usage.client_ip`）、
-`lib/audit.ts`（写 `relay_audit_log.client_ip`）、`api/ping`（只回模式名，不取 IP）。
+客户端 IP 只有四个落点（`grep -rn "clientIp(" src/` 的结果，2026-12-04 核对；
+**2026-12-05 更新**：`relay_usage.client_ip` 的写入点随转发逻辑搬进了 `lib/forward.ts`，
+`[...path]/route.ts` 里已经没有了）：
+`api/auth/login/route.ts`（IP 桶 + 采样）、**`lib/forward.ts`**（写 `relay_usage.client_ip`，
+`/v1/*` 与 `/api/chat` 两个入口共用）、`lib/audit.ts`（写 `relay_audit_log.client_ip`）、
+`api/ping`（只回模式名，不取 IP）。
 **用量页 / 记录页里的 `client_ip` 是 `relay_usage` 那一列，不是审计**。
 
 ### 可信客户端 IP（2026-12-04）
@@ -415,7 +545,7 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
    而不是 `162.158.x.x` 这类 CF 节点地址）。
    **注意两个 `client_ip` 是两种调用来的**：`relay_audit_log.client_ip` 由 `logAudit()`
    每写一条审计取一次（`lib/audit.ts:141-148`），`relay_usage.client_ip` 才是转发请求那次取的
-   （`[...path]/route.ts:481`）。看「登录 IP 是否稳定」应当看**审计**里 `auth.login` 那几条
+   （2026-12-05 起在 `lib/forward.ts:501`，以前在 `[...path]/route.ts`）。看「登录 IP 是否稳定」应当看**审计**里 `auth.login` 那几条
    （登录路由自己虽然也算了一次 IP，但只用于限流和采样，**不写进审计**）。
 
    > **2026-12-04 生产已验证**：按上面的步骤配完后，同一台机器连续 5 次登录，
@@ -587,6 +717,9 @@ curl -s -H "Cookie: <管理员会话>" https://<你的域名>/api/admin/settings
 - [ ] **数据库限流生效**：连调多次后 `relay_rate_limits` 里对应 bucket 的 count 在涨；
       `RATE_LIMIT_BACKEND=memory` 时不写这张表
       （**本地没配 Supabase 时它也会自动走内存**，见 `ratelimit.ts:237`——那种环境下这条验不了）
+- [ ] **`/api/chat` 的 CSRF 四道**（2026-12-05 加）：无三个来源头 → 403、异站 Origin → 403、
+      `Sec-Fetch-Site: same-site` → 403、本站 Origin（http/https 都算）→ 过。详见上文
+      「`/api/chat` 的 CSRF 防线」的清单
 - [ ] **删密钥不清零额度**：到限的账号删掉自己一把 key，再请求仍回 **402**
   （`relay_usage.user_id` 还在，金额继续算在这个账号头上）
 - [ ] **客户端关不掉 usage**：传 `stream_options: {}` / `{"include_usage": false}`

@@ -62,6 +62,11 @@ function renderStatus() {
 
   // 可信客户端 IP（网站设置 Tab，2026-12-04 加）
   renderIpTrust(s.ip_trust);
+
+  // 网页对话模型白名单（网站设置 Tab，2026-12-05 加）。
+  // 注意它在 last 顶层，不在 last.settings 里（见 lib/modelWhitelist.ts 的依赖方向说明）。
+  // syncInput=true：只在加载时把名单写进文本框，之后的保存 / 刷新不覆盖管理员的编辑。
+  renderWebModels(last && last.web_models, true);
 }
 
 /**
@@ -201,6 +206,253 @@ async function postIpTrust(payload, okMsg) {
   } finally {
     btnIds.forEach(id => { const b = $(id); if (b) b.disabled = false; });
   }
+}
+
+/* ================= 网页对话模型白名单（网站设置 Tab） ================= */
+/*
+ * 2026-12-05 加：网页对话的**成本闸门**（见 lib/modelWhitelist.ts）。
+ * 只有名单里的模型能在网页里用——查不到单价的模型在限额上等于免费。
+ *
+ * 数据来自 GET /api/admin/settings 顶层的 last.web_models：
+ *   { models: string[], configured: boolean, defaults: string[] }
+ * 注意它**不在 settings 里面**（跟 ip_trust 不同层级），别写到 s.web_models 上去。
+ *
+ * 三条容易搞错的语义：
+ *   1. **configured=false 时 models 非空是正常的**——那是回退到了代码里的试点默认名单。
+ *      「没配过」≠「关着」，所以这里绝不能按 configured 显示成空 / 禁用。
+ *   2. 要判断「现在是不是关着」，看 models 是不是空（理论上不该出现，API 不让存空）。
+ *   3. **web_models 传 [] 会被后端 400 拒掉**，这是有意的坑位防护：清空 = 删配置 =
+ *      回退默认名单 = 对话重新打开，正好跟「清空 = 关闭」的直觉相反。
+ *      所以**故意不做「清空」按钮**；「恢复默认」改走「把 defaults 原样填进文本框」，
+ *      走的是普通的保存链路（不传空数组），接口那边本来就认这种用法。
+ */
+
+/** 白名单上限，跟后端 WEB_MODEL_WHITELIST_MAX 一致。只用来做前端粗检和「N / 50」的显示 */
+const WEB_MODELS_MAX = 50;
+
+/** 状态是否已经从服务端加载成功。没加载成功就不让保存（空文本框提交会被 400，或覆盖成别的名单） */
+let wmLoaded = false;
+
+/** 把 models 数组渲染成标签。只负责拼 HTML，esc 已经在外面做过 */
+function webModelsChips(list) {
+  if (!list.length) return '<span class="dim">（空）</span>';
+  return list.map(m => '<span class="chipmodel">' + esc(m) + '</span>').join('');
+}
+
+/**
+ * 渲染白名单块：状态行 + 文本框 + 两个提示位。
+ * @param info GET/POST 返回的 last.web_models
+ * @param syncInput 是否把名单写回文本框。保存成功后**不写**——管理员可能刚改完还没保存，
+ *        一保存就被服务端回显的旧值覆盖掉会很怪；只有首次加载才填。
+ */
+function renderWebModels(info, syncInput) {
+  const it = info || {};
+  const models = Array.isArray(it.models) ? it.models : [];
+  const configured = it.configured === true;
+  const defaults = Array.isArray(it.defaults) ? it.defaults : [];
+  /*
+   * 读库失败（2026-12-05 后加的字段）。**这是三件不同的事，判定顺序不能乱**：
+   *   1. read_failed      读不到 → models 为空是「读不出来」，不是「没配 / 配空了」
+   *   2. models.length    名单空 = 网页对话关着
+   *   3. configured       false = 在吃代码里的试点默认名单
+   * read_failed 时后端回的 configured 不可信（它固定给 false），所以**先判它，
+   * 判到就整块按「不可用」渲染，千万别混进 configured 分支说成「没配过」——
+   * 管理员会以为是自己关的，跑去查错的地方。
+   */
+  const readFailed = it.read_failed === true;
+
+  const el = $('web-models-state');
+  if (el) {
+    let html;
+    if (readFailed) {
+      // 红色、且不报条数：models 此时为空只是因为没读到。
+      // adminCss 里没有 err-badge，红字走 inline（外框仍是 .badge，和其他徽章同尺寸、不新增样式类）
+      html = '<span class="badge" style="color:#cf222e;border:1px solid #f5c2c0;background:#fff5f5;font-weight:600">' +
+        '读取配置失败（名单不可用）</span>' +
+        '<span class="dim">（读数据库失败，不是「没配过」，也不是「配成了空」）</span>';
+    } else {
+      html = '<span class="badge ' + (models.length ? 'ok-badge' : 'off-badge') + '">' +
+        (models.length ? '生效中 ' + models.length + ' 个 / 上限 ' + WEB_MODELS_MAX : '名单为空（网页对话已关闭）') +
+        '</span>';
+      // 「在吃默认名单」是这块最重要的信息：管理员会以为自己配过，其实没有
+      if (!configured) {
+        html += '<span class="badge off-badge">正在使用内置试点默认名单</span>' +
+          '<span class="dim">（库里没配过，见下方说明）</span>';
+      } else {
+        html += '<span class="dim">（以库里的配置为准）</span>';
+      }
+    }
+    el.innerHTML = html;
+  }
+
+  // 读失败时 chips / 文本框都不反映真实配置：留一句提示，不要把「读不到」渲染成「空名单」
+  const chips = $('web-models-chips');
+  if (chips) chips.innerHTML = readFailed
+    ? '<span class="dim">未知（配置读取失败）</span>'
+    : webModelsChips(models);
+
+  const note = $('web-models-note');
+  if (note) {
+    if (readFailed) {
+      note.innerHTML = '<b style="color:#b42318">数据库暂时读不到模型名单配置，网页对话当前是关闭的</b>' +
+        '（读不到配置时按「宁可不放行」处理，见 lib/modelWhitelist.ts）。' +
+        '请<b>稍后刷新页面重试</b>，<b>不要在这时保存</b>——读不到当前状态时保存有覆盖风险，' +
+        '所以「保存名单」按钮现在不可用。';
+    } else if (!configured) {
+      // 明确点名「这期用的是代码里的试点名单」，并把 defaults 也列出来（只读）
+      note.innerHTML = '<b>当前使用代码内置的试点默认名单（' + defaults.length + ' 个）</b>：' +
+        (defaults.length
+          ? defaults.map(m => '<span class="chipmodel">' + esc(m) + '</span>').join('')
+          : '<span class="dim">（接口没返回 defaults）</span>') +
+        '<br>这份名单不落库、不可直接改。想要一份自己的名单，把模型名填进下面的文本框、' +
+        '一行一个，再点「保存」——保存之后就以后台配的为准，不再吃默认值。';
+    } else {
+      note.innerHTML = '新名单<b>整份覆盖</b>旧名单，保存后立即生效，不用重启。' +
+        '只做<b>精确匹配</b>（区分大小写，不支持 deepseek-* 这种通配），' +
+        '名字写错的表现是用户那边「模型不可用」，不会报错。' +
+        '只放<b>单价表里配过价</b>的模型——查不到单价的模型在限额上等于免费，放进来就是白嫖通道。';
+    }
+  }
+
+  const err = $('web-models-err');
+  if (err) err.textContent = '';
+
+  const ta = $('web-models-input');
+  if (ta && syncInput) ta.value = models.join('\n');
+
+  wmLoaded = true;
+  // 读库失败时禁掉「保存名单」：现在 textarea 里是空串，后端读不到当前状态，
+  // 这时保存要么覆盖成一份来路不明的名单，要么被 400 挡回来，两头都不如让他先刷新。
+  wmSetBusy(false);
+  wmSetReadFailed(readFailed);
+}
+
+/**
+ * 读库失败时把「保存名单」按钮禁掉（另外置灰 + 给 title 说明原因）。
+ *
+ * 为什么单独一个函数而不是塞进 wmSetBusy：wmSetBusy 是「请求进行中」的瞬时状态，
+ * 它的 finally 会把按钮**重新放开**——如果读失败的状态也挂在它身上，
+ * 一次保存的 finally 就会把「读失败」的禁令冲掉。所以禁令单独记在 wmReadFailed 上，
+ * 由 wmSetBusy 每次重算：disabled = 忙碌 || 没加载 || 读失败。
+ * 「填入默认名单」读失败时也一起禁：它拿 defaults 覆盖文本框，同样带覆盖风险。
+ */
+let wmReadFailed = false;
+
+function wmSetReadFailed(failed) {
+  wmReadFailed = Boolean(failed);
+  wmSetBusy(false);
+}
+
+/** 按钮置灰：保存中 / 配置没加载成功 / 读库失败时都不能点 */
+function wmSetBusy(b) {
+  ['save-web-models', 'reset-web-models'].forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.disabled = Boolean(b) || !wmLoaded || wmReadFailed;
+    el.title = wmReadFailed ? '配置读取失败，请刷新页面后重试' : '';
+  });
+}
+
+/**
+ * 把文本框按「一行一个」拆成模型名数组。
+ * 空白行跳过、重复的去掉（保持首次出现的顺序），其余**原样保留**——
+ * 大小写和后端 modelWhitelist.ts 一样不做归一化，模型名是上游标识，改了就可能是另一个模型。
+ */
+function collectWebModels() {
+  const ta = $('web-models-input');
+  const raw = ta ? ta.value : '';
+  const out = [];
+  for (const line of String(raw).split('\n')) {
+    const v = line.trim();
+    if (!v) continue;
+    if (out.indexOf(v) === -1) out.push(v);
+  }
+  return out;
+}
+
+/**
+ * 保存名单：POST { web_models: [...] }，后端整份覆盖。
+ *
+ * 前端只做两条粗检（空、超过 50 个），**空数组不发请求**：
+ * 后端一定 400，发了只会得到一个更绕的报错；这里直接告诉管理员「空不等于关闭」。
+ * 单个模型名的合法性（空串 / 超 128 位）不重复判，交给后端，400 的中文原因原样显示。
+ */
+async function saveWebModels() {
+  const errEl = $('web-models-err');
+  if (errEl) errEl.textContent = '';
+  if (!wmLoaded) {
+    tip('配置未加载，请刷新页面后重试（避免把已有名单覆盖成空白）。', 'err');
+    return;
+  }
+  const list = collectWebModels();
+  if (!list.length) {
+    // 不要静默发一个空数组（后端 400）；更不要顺手替他「恢复默认」
+    if (errEl) errEl.textContent = '文本框是空的：清空名单不等于关闭对话，请填写要放行的模型名。';
+    tip('文本框是空的，没有可保存的名单。', 'err');
+    return;
+  }
+  if (list.length > WEB_MODELS_MAX) {
+    if (errEl) errEl.textContent = '最多 ' + WEB_MODELS_MAX + ' 个模型，现在有 ' + list.length + ' 个。';
+    tip('最多 ' + WEB_MODELS_MAX + ' 个模型，现在有 ' + list.length + ' 个。', 'err');
+    return;
+  }
+
+  wmSetBusy(true);
+  tip('保存中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ web_models: list }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent('/admin'); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      // 后端的中文 error 原样给管理员看：它写清楚了是第几个、为什么拒（见 route.ts 的 web_models 分支）
+      if (errEl) errEl.textContent = '保存失败：' + (e.error || res.status);
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    // 不覆盖文本框：管理员可能刚手动整理过它，只刷新上面的状态
+    renderWebModels(last.web_models, false);
+    tip('网页对话白名单已保存（' + list.length + ' 个模型），立即生效。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    wmSetBusy(false);
+  }
+}
+
+/**
+ * 「填入默认名单」：**不是清空**，而是把接口返回的 defaults 原样填进文本框，
+ * 由管理员自己点保存（填之前二次确认）。按钮文案也叫「填入默认名单」而不是「恢复默认」，
+ * 因为它确实没恢复任何东西——只改文本框，没点保存就不会生效。
+ *
+ * 为什么不直接发一个删配置的请求：接口没有「删除这个字段」的入口——
+ * 不传 web_models 等于「不动」，传 [] 会被 400 拒。而把 defaults 原样存进去，
+ * 生效名单跟默认名单**完全一样**（就是那 18 个名字），区别只是库里多了这条配置。
+ * 语义上够用，也不用手打 curl。真要连配置行一起删，得去库 / 调接口，属于运维操作，不做进界面。
+ */
+async function resetWebModels() {
+  if (!wmLoaded) {
+    tip('配置未加载，请刷新页面后重试。', 'err');
+    return;
+  }
+  const it = (last && last.web_models) || {};
+  const defaults = Array.isArray(it.defaults) ? it.defaults : [];
+  if (!defaults.length) {
+    tip('接口没有返回默认名单，无法恢复。', 'err');
+    return;
+  }
+  if (!confirm('把文本框换成代码内置的试点默认名单（' + defaults.length + ' 个）？\n\n' +
+    '填好之后还要点「保存」才会生效；当前自定义的名单会被整份替换。')) return;
+  const ta = $('web-models-input');
+  if (ta) ta.value = defaults.join('\n');
+  const errEl = $('web-models-err');
+  if (errEl) errEl.textContent = '已填入默认名单，还没保存——确认无误后点「保存」。';
+  tip('已填入默认名单，点「保存」后生效。', 'info');
 }
 
 /* ================= 模型单价明细 ================= */
@@ -2436,7 +2688,7 @@ function init() {
 
   });
 
-  /* ---- 网站设置：上游密钥 + 可信 IP + 请求头 ---- */
+  /* ---- 上游密钥 + 可信 IP + 请求头 + 网页对话白名单 ---- */
   safeInit('网站设置', () => {
   $('save-key').addEventListener('click', save);
   $('clear-key').addEventListener('click', () => clearField('aihubmix_api_key', '上游密钥'));
@@ -2449,6 +2701,12 @@ function init() {
   $('f-origin-key').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); saveOriginKey(); }
   });
+
+  /* ---- 网页对话模型白名单（2026-12-05 加）----
+   * 加载成功前禁止保存（见 wmLoaded 的注释）；文本框是 textarea，
+   * 回车要留给换行（一行一个模型），所以**不绑回车保存**，只认按钮。 */
+  $('save-web-models').addEventListener('click', saveWebModels);
+  $('reset-web-models').addEventListener('click', resetWebModels);
 
   /* ---- 请求头 ---- */
   $('hdr-add').addEventListener('click', () => {

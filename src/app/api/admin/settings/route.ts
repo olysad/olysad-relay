@@ -16,6 +16,12 @@ import {
 import { getCustomHeaders, normalizeHeaders, publicHeaders, setCustomHeaders } from "@/lib/headers";
 import { checkSourceUrl } from "@/lib/priceSync";
 import { parseTiers, serializeTiers } from "@/lib/serviceFee";
+import {
+  getWebModelWhitelistState,
+  setWebModelWhitelist,
+  WEB_MODEL_WHITELIST_DEFAULT,
+  WEB_MODEL_WHITELIST_MAX,
+} from "@/lib/modelWhitelist";
 
 export const dynamic = "force-dynamic";
 
@@ -84,6 +90,33 @@ export const dynamic = "force-dynamic";
  *    用 `IP_TRUST_MODES` 校验，直接给 400 + 可选值清单。
  *    setIpTrustMode 抛错那条路仍然保留 catch 兜底（例如别处约束变严），
  *    绝不能让它变成 500。
+ *
+ * ## 网页对话的模型白名单（2026-12-05 新增，`web_models`）
+ *
+ * 背景见 lib/modelWhitelist.ts：网页入口只放行**管理员配过的一批模型**，
+ * 查不到单价的模型在限额上等于免费，这是成本闸门。
+ *
+ *   GET  settings.web_models = {
+ *          models: string[],   // **当前生效**的名单（已清洗 / 去重 / 截断）
+ *          configured: boolean // 库里配过没有
+ *          defaults: string[]  // 代码里的试点默认名单（只读，给界面做「恢复默认」用）
+ *        }
+ *   POST { web_models: string[] } → 整份覆盖
+ *
+ * **`configured: false` 时 `models` 非空是正常的**：那是回退到了
+ * `WEB_MODEL_WHITELIST_DEFAULT`（试点默认名单）。也就是说「没配过」≠「关闭」，
+ * 界面**不能**写成「configured 为 false 就禁用 / 显示为空」。
+ * 要判断「现在是不是在关着」，看 `models` 是不是空。
+ *
+ * ⚠️ **`web_models: []` 会被 400 拒掉**，这是有意的坑位防护：
+ * `setWebModelWhitelist([])` 的行为是「删除这条配置」→ 下次读会回退到试点默认名单，
+ * 结果上是**把对话重新打开**，正好和管理员「清空 = 关闭」的直觉相反。
+ * 想恢复默认名单：别传这个字段就行（或者传 `defaults` 原样回来）。
+ * 想真的关闭：配一个不可能命中的模型名（例如 `__disabled__`），
+ * `isModelAllowed` 只做精确匹配，任何真实请求都过不了。
+ *
+ * 写入走 `setWebModelWhitelist()`（它内部做清洗 / 去重 / 截断），**不直接调 setSetting**：
+ * 校验只留一份，避免库里出现 `["", null, 123]` 这种脏值。
  */
 
 export async function GET(req: NextRequest) {
@@ -95,10 +128,38 @@ export async function GET(req: NextRequest) {
     return Response.json({
       settings: await settingsSummary(),
       headers: publicHeaders(await getCustomHeaders()),
+      // 网页对话模型白名单。注意它**不在 settingsSummary 里**：
+      // 那个对象是 settings.ts 的职责（站点密钥 / 单价 / 服务费 / 爱发电 / 可信 IP），
+      // 白名单属于 modelWhitelist.ts，硬塞进去会把依赖方向搞反（settings → modelWhitelist）。
+      web_models: await webModelsView(),
     });
   } catch (e) {
     return serverError("读取设置失败", e);
   }
+}
+
+/**
+ * `web_models` 的响应视图。
+ *
+ * 把 `getWebModelWhitelistState()` 的两个字段摊平，再补一个只读的 `defaults`：
+ * 界面上「恢复默认名单」按钮要显示到底会恢复成哪几个，得知道这份名单是什么。
+ * `defaults` 从 `modelWhitelist.ts` 的常量来，**不落库、不可改**。
+ *
+ * GET / POST 两处都调它，保证「保存完的响应」和「刷新后的响应」形状完全一致。
+ */
+async function webModelsView() {
+  const state = await getWebModelWhitelistState();
+  return {
+    // 当前生效的名单（configured=false 时这就是试点默认名单，非空）
+    models: state.models,
+    // 库里配过没有。**不要**用它判断「开没开」——没配过时对话是开着的
+    configured: state.configured,
+    // 代码里的试点默认名单（原样，不做清洗：它就是常量本身）
+    defaults: [...WEB_MODEL_WHITELIST_DEFAULT],
+    // 读库失败（2026-12-05 加）：此时 models 为空是「读不到」而不是「没配 / 配空」。
+    // 界面必须区分，否则管理员会以为是自己关的，去查错的地方。
+    read_failed: state.readFailed,
+  };
 }
 
 export async function POST(req: NextRequest) {
@@ -116,6 +177,7 @@ export async function POST(req: NextRequest) {
     afdian_enabled?: unknown;
     ip_trust_mode?: unknown;
     origin_verify_key?: unknown;
+    web_models?: unknown;
   };
   try {
     body = await req.json();
@@ -279,6 +341,64 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // 网页对话的模型白名单：**整份覆盖**。
+  //
+  // 三条规则：
+  //   1. 只收真数组。字符串 / 对象 / null 一律 400 —— null 在别处是「清除」，
+  //      但这里「清除」= 回退默认名单 = 全开，太危险，不给这条捷径。
+  //   2. **空数组 400**（坑位防护）：`setWebModelWhitelist([])` 会删配置 →
+  //      读的时候回退到试点默认名单 → 对话重新打开。管理员点「清空」本意是「关掉」，
+  //      结果反而全开，必须当场拦住并告诉他怎么才能真正关闭。见上方文件头。
+  //   3. 清洗后为空（例如全是空串 / 数字 / 超长名）同样 400：
+  //      情况跟 2 一样，落库会变成「删配置」。
+  //
+  // 校验放在**写库之前**、每条字段的规则都自己判一遍，不依赖 setWebModelWhitelist
+  // 的清洗结果反推——它的语义是「清洗」，不是「校验」。
+  if (body.web_models !== undefined) {
+    if (!Array.isArray(body.web_models)) {
+      return badRequest("web_models 必须是字符串数组");
+    }
+    if (body.web_models.length === 0) {
+      return badRequest(
+        "不能清空成空数组：清空会回退到试点默认名单（等于全开）。" +
+          "要关闭网页对话，请在名单里保留一个不会命中的模型名（例如 __disabled__）；" +
+          "要恢复默认名单，请不传 web_models 这个字段。",
+      );
+    }
+    // 清洗之前先粗判一遍，好给出「第几个不对」这种能照着改的文案。
+    // 具体长度 / 去重 / 截断仍交给 setWebModelWhitelist（校验只留一份）。
+    for (let i = 0; i < body.web_models.length; i++) {
+      const m: unknown = body.web_models[i];
+      if (typeof m !== "string" || !m.trim()) {
+        return badRequest(`web_models[${i}] 必须是非空字符串（模型名）`);
+      }
+    }
+    if (body.web_models.length > WEB_MODEL_WHITELIST_MAX) {
+      return badRequest(`web_models 最多 ${WEB_MODEL_WHITELIST_MAX} 个模型`);
+    }
+    tasks.push(
+      (async () => {
+        // 用 setWebModelWhitelist 而不是 setSetting：清洗 / 去重 / 截断的规则只在那边一份。
+        const saved = await setWebModelWhitelist(body.web_models);
+        /*
+         * 兜底断言：清洗后为空时，上面那行已经**把库里的配置删掉了**
+         * （setWebModelWhitelist 拿到空数组就写 null）。那等于「回退默认名单 → 对话全开」，
+         * 正是我们要防的那个后果。上面两道粗判理论上已经拦住这种情况，这里再判一次，
+         * 是为了「setWebModelWhitelist 以后变严」时不会静默漏成全开——
+         * 真到了这一步，让管理员看到一个明确的失败，好过让一批模型悄悄放开。
+         *
+         * 为什么抛错而不是回一个 400：此刻写库已经发生了，语义上不再是「输入不合法」，
+         * 而是「服务端状态不对」。抛出去落到下面统一的 catch（500 + 日志），
+         * 运维能顺着日志找到这条，管理员也知道这次保存没成功。
+         */
+        if (saved.length === 0) {
+          throw new Error("模型名单清洗后为空，已拒绝保存（这会删除配置并回退到默认名单）");
+        }
+      })(),
+    );
+    changedFields.push("web_models");
+  }
+
   if (!tasks.length) return badRequest("没有要改的设置");
   try {
     await Promise.all(tasks);
@@ -297,6 +417,9 @@ export async function POST(req: NextRequest) {
     return Response.json({
       settings: await settingsSummary(),
       headers: publicHeaders(await getCustomHeaders()),
+      // 跟 GET 同形：保存完立刻回显「现在生效的是什么」，
+      // 管理员不用再点一次刷新才知道自己改对了没有。
+      web_models: await webModelsView(),
     });
   } catch (e) {
     /*

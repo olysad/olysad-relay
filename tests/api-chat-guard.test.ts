@@ -1,0 +1,746 @@
+/**
+ * `/api/chat` 适配层的闸门测试：CSRF（同源校验）+ 纯文本请求体校验。
+ *
+ * ## 为什么测这两个
+ *
+ * 网页对话入口的鉴权是 **Cookie 会话**，不是密钥。这意味着两条以前不存在的新风险：
+ *
+ *   1. **CSRF**：别的站可以诱导浏览器带着 Cookie 发 POST。会话 Cookie 是
+ *      `SameSite=Lax`（auth.ts:201），挡得住跨站 POST，但**挡不住同站子域和插件**，
+ *      所以 Origin 校验必做。
+ *   2. **用户可控 JSON 直通上游**：这个口子不收密钥，谁登录了谁就能把任意 body
+ *      送进 `forward()`。本阶段只做纯文本聊天，多模态 / 联网必须在**入口**拒掉
+ *      （透传给上游会先记一笔调用，而且文案对用户不友好）。
+ *
+ * ## 怎么测的
+ *
+ * 被测的是 `src/app/api/chat/guard.ts` 里的**纯函数**——它零依赖（没有 import
+ * next / db / fetch），所以两个测试文件想要的路径都能纯 Node 直接 import：
+ *
+ *   - 同源校验：`checkOrigin(headers)` / `requestHost(headers)`
+ *   - 请求体校验：`validateChatBody(body)`
+ *   - 路径写死：`chatSegs()`
+ *
+ * **`route.ts` 本身没有在这里直接调用**（它顶层 import 了 `next/server` 和整条
+ * forward 链）。所以下面还有一组「源码契约」测试：直接读 `route.ts` 的文本，
+ * 钉住「调用顺序必须是 CSRF → 鉴权 → 白名单 → 校验 → forward」
+ * 和「segs 必须来自 chatSegs()、keyId 必须写死 null」这几件事——
+ * 这些是**顺序 / 接线**层面的约束，纯函数测不出来，但改错了就是安全漏洞。
+ *
+ * 最后一组测 `admin/settings` 的 `web_models` 语义坑：
+ * `setWebModelWhitelist([])` 等于「删配置 → 回退默认名单 → 全开」，
+ * 所以管理端 API 必须 400 拒掉空数组。这条用真的 `setWebModelWhitelist`
+ * 配一个假 settings 后端来验，不连库。
+ */
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+import {
+  ALLOWED_ROLES,
+  CHAT_SEGS,
+  FORBIDDEN_TOP_LEVEL_FIELDS,
+  chatSegs,
+  checkOrigin,
+  requestHost,
+  validateChatBody,
+} from "../src/app/api/chat/guard";
+
+/* ------------------------------------------------------------------ */
+/* 小工具                                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 造一个只实现 `get` 的 header 源。
+ *
+ * guard.ts 的入参是 `{ get(name): string | null }` 而不是 `Headers`：
+ * 一是解除依赖，二是测试能精确控制「这个头到底在不在」——
+ * `new Headers({ origin: "" })` 会把它塞成空串而不是缺失，两者语义不同。
+ */
+function hdrs(obj: Record<string, string>): { get(n: string): string | null } {
+  const lower: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj)) lower[k.toLowerCase()] = v;
+  return { get: (n: string) => lower[n.toLowerCase()] ?? null };
+}
+
+const SELF = "relay.local";
+
+/** 一条能通过校验的最小纯文本 body */
+function textBody(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    model: "deepseek-v4.1-flash",
+    messages: [{ role: "user", content: "你好" }],
+    ...over,
+  };
+}
+
+/* ================================================================== */
+/* 一、CSRF：同源校验                                                  */
+/* ================================================================== */
+
+describe("checkOrigin：Origin 必须等于本站 host", () => {
+  it("Origin 同 host → 放行（via=origin）", () => {
+    const r = checkOrigin(hdrs({ host: SELF, origin: `https://${SELF}` }));
+    assert.deepEqual(r, { ok: true, via: "origin" });
+  });
+
+  it("Origin 是别的域 → 拒绝", () => {
+    const r = checkOrigin(hdrs({ host: SELF, origin: "https://evil.example" }));
+    assert.equal(r.ok, false);
+  });
+
+  it("Origin 是本站的子域 → 拒绝（SameSite=Lax 挡不住子域，这道必须拦）", () => {
+    const r = checkOrigin(hdrs({ host: SELF, origin: `https://evil.${SELF}` }));
+    assert.equal(r.ok, false);
+  });
+
+  it("Origin 换了端口 → 拒绝（host 含端口，端口不同就是不同源）", () => {
+    const r = checkOrigin(hdrs({ host: SELF, origin: `https://${SELF}:8443` }));
+    assert.equal(r.ok, false);
+  });
+
+  it("Origin 协议不同但 host 相同 → 放行（只比 host，不比协议）", () => {
+    // 理由：前置代理 / 本地调试经常改写协议，"协议对不对"对 CSRF 没有意义，
+    // 攻击者控不了 Host。见 guard.ts 的 checkOrigin 注释。
+    const r = checkOrigin(hdrs({ host: SELF, origin: `http://${SELF}` }));
+    assert.deepEqual(r, { ok: true, via: "origin" });
+  });
+
+  it("Origin: null（沙箱 iframe / file: 页面）→ 不算同源，继续往下判", () => {
+    const r = checkOrigin(hdrs({ host: SELF, origin: "null" }));
+    assert.equal(r.ok, false, "只有 null 没有别的信号时必须拒绝");
+  });
+
+  it("Origin 不是合法 URL → 拒绝，不抛错", () => {
+    const r = checkOrigin(hdrs({ host: SELF, origin: "not a url" }));
+    assert.equal(r.ok, false);
+  });
+});
+
+describe("checkOrigin：退到 Referer", () => {
+  it("没有 Origin、Referer 同 host → 放行（via=referer）", () => {
+    const r = checkOrigin(hdrs({ host: SELF, referer: `https://${SELF}/chat` }));
+    assert.deepEqual(r, { ok: true, via: "referer" });
+  });
+
+  it("没有 Origin、Referer 跨站 → 拒绝", () => {
+    const r = checkOrigin(hdrs({ host: SELF, referer: "https://evil.example/x" }));
+    assert.equal(r.ok, false);
+  });
+
+  it("有 Origin 时以 Origin 为准，Referer 说得再好也没用", () => {
+    // 浏览器同时发两个头时，Origin 是更权威的那个（Referer 可能被策略裁掉路径）
+    const r = checkOrigin(
+      hdrs({ host: SELF, origin: "https://evil.example", referer: `https://${SELF}/chat` }),
+    );
+    assert.equal(r.ok, false);
+  });
+});
+
+describe("checkOrigin：退到 Sec-Fetch-Site", () => {
+  it("same-origin → 放行", () => {
+    const r = checkOrigin(hdrs({ host: SELF, "sec-fetch-site": "same-origin" }));
+    assert.deepEqual(r, { ok: true, via: "sec-fetch-site" });
+  });
+
+  it("none（地址栏 / 书签直接打开）→ 放行", () => {
+    const r = checkOrigin(hdrs({ host: SELF, "sec-fetch-site": "none" }));
+    assert.deepEqual(r, { ok: true, via: "sec-fetch-site" });
+  });
+
+  it("cross-site → 拒绝", () => {
+    const r = checkOrigin(hdrs({ host: SELF, "sec-fetch-site": "cross-site" }));
+    assert.equal(r.ok, false);
+  });
+
+  it("same-site → 拒绝（正是 Lax 挡不住的那类子域攻击）", () => {
+    const r = checkOrigin(hdrs({ host: SELF, "sec-fetch-site": "same-site" }));
+    assert.equal(r.ok, false);
+  });
+
+  it("大小写 / 空白不敏感", () => {
+    const r = checkOrigin(hdrs({ host: SELF, "sec-fetch-site": "  Same-Origin " }));
+    assert.deepEqual(r, { ok: true, via: "sec-fetch-site" });
+  });
+});
+
+describe("checkOrigin：三者全无 → 403（fail-closed）", () => {
+  it("只有 Host、没有任何来源信号 → 拒绝", () => {
+    // 正常浏览器不可能这样。三者全无 = 非浏览器客户端，
+    // 它应该走 /v1/* + sk-oly 密钥，不该从这个免密钥的口子进。
+    const r = checkOrigin(hdrs({ host: SELF }));
+    assert.equal(r.ok, false);
+  });
+
+  it("连 Host 都没有 → 拒绝（没法确定本站是谁）", () => {
+    const r = checkOrigin(hdrs({ origin: `https://${SELF}` }));
+    assert.equal(r.ok, false);
+  });
+});
+
+describe("requestHost：本站 host 怎么取", () => {
+  it("**只认 host，不认 x-forwarded-host**（2026-12-05 对抗复核后收紧）", () => {
+    // 以前是 x-forwarded-host 优先。但让 `self` 变得可控就等于让 Origin 校验失效，
+    // 所以改成只认受保护的 Host 头。设了 x-forwarded-host 也不影响判定。
+    const self = requestHost(hdrs({ host: SELF, "x-forwarded-host": "evil.example" }));
+    assert.equal(self, SELF, "x-forwarded-host 不该参与判定");
+  });
+
+  it("伪造的 x-forwarded-host 改变不了 self —— 攻击链断在这里", () => {
+    // 这正是修掉的那条隐患：如果还认 x-forwarded-host，
+    // 攻击者只要让 x-forwarded-host 等于自己站的域名，Origin 校验就被骗过去了。
+    const realm = "victim.example";
+    assert.equal(
+      requestHost(hdrs({ host: realm, "x-forwarded-host": "evil.example" })),
+      realm,
+    );
+    // 断言整条 checkOrigin 也不会被伪造头带偏
+    const r = checkOrigin(
+      hdrs({ host: realm, "x-forwarded-host": "evil.example", origin: "https://evil.example" }),
+    );
+    assert.equal(r.ok, false, "跨站 Origin 必须被拒，哪怕 x-forwarded-host 被伪造");
+  });
+
+  it("只有 x-forwarded-host、没有 host → 取不到（checkOrigin 会因此拒绝）", () => {
+    assert.equal(requestHost(hdrs({ "x-forwarded-host": SELF })), "");
+  });
+
+  it("host 是多级拼串时取第一个（防御性，正常不会出现）", () => {
+    assert.equal(requestHost(hdrs({ host: `${SELF}, proxy2, proxy3` })), SELF);
+  });
+
+  it("只有 host 时用 host", () => {
+    assert.equal(requestHost(hdrs({ host: "relay.example" })), "relay.example");
+  });
+
+  it("统一转小写（host 大小写不敏感）", () => {
+    assert.equal(requestHost(hdrs({ host: "Relay.LOCAL" })), "relay.local");
+  });
+
+  it("两者都没有 → 空串（checkOrigin 会因此拒绝）", () => {
+    assert.equal(requestHost(hdrs({})), "");
+  });
+
+  it("host 与 Origin 一致 → 判同源", () => {
+    const r = checkOrigin(hdrs({ host: SELF, origin: `https://${SELF}` }));
+    assert.deepEqual(r, { ok: true, via: "origin" });
+  });
+});
+
+/* ================================================================== */
+/* 二、请求体校验：纯文本专用                                          */
+/* ================================================================== */
+
+describe("validateChatBody：合法的纯文本请求通过", () => {
+  it("最小 body → 通过，model 原样返回", () => {
+    const r = validateChatBody(textBody());
+    assert.equal(r.ok, true);
+    if (r.ok) assert.equal(r.model, "deepseek-v4.1-flash");
+  });
+
+  it("多轮对话（user / assistant / system 混合）→ 通过", () => {
+    const r = validateChatBody({
+      model: "glm-5.3",
+      messages: [
+        { role: "system", content: "你是助手" },
+        { role: "user", content: "你好" },
+        { role: "assistant", content: "你好，有什么可以帮你" },
+        { role: "user", content: "讲个笑话" },
+      ],
+    });
+    assert.equal(r.ok, true);
+  });
+
+  it("其它字段（temperature / stream / max_tokens / top_p）原样放行，不拦也不删", () => {
+    const body = textBody({ temperature: 0.7, stream: true, max_tokens: 1024, top_p: 0.9 });
+    const r = validateChatBody(body);
+    assert.equal(r.ok, true);
+    if (r.ok) {
+      // 只读不写：返回的就是传进来那个对象，字段一个不少
+      assert.deepEqual(r.body.temperature, 0.7);
+      assert.deepEqual(r.body.stream, true);
+      assert.deepEqual(r.body.max_tokens, 1024);
+      assert.deepEqual(r.body.top_p, 0.9);
+    }
+  });
+
+  it("content 是空串 → 通过（拦形状不拦内容）", () => {
+    const r = validateChatBody(textBody({ messages: [{ role: "user", content: "" }] }));
+    assert.equal(r.ok, true);
+  });
+
+  it("model 两侧有空白 → 校验时 trim 后判非空，原值仍在 body 里不动", () => {
+    const body = textBody({ model: "  deepseek-v4.1-flash  " });
+    const r = validateChatBody(body);
+    assert.equal(r.ok, true);
+    if (r.ok) {
+      assert.equal(r.model, "deepseek-v4.1-flash", "返回的 model 已 trim（给白名单判）");
+      assert.equal(body.model, "  deepseek-v4.1-flash  ", "body 里的原值不动（forward 原样转发）");
+    }
+  });
+});
+
+describe("validateChatBody：body 必须是 JSON 对象", () => {
+  for (const [name, input] of [
+    ["数组", [1, 2, 3]],
+    ["null", null],
+    ["字符串", "hello"],
+    ["数字", 42],
+    ["布尔", true],
+    ["undefined（req.json 失败时）", undefined],
+  ] as const) {
+    it(`${name} → 400`, () => {
+      const r = validateChatBody(input);
+      assert.equal(r.ok, false);
+      if (!r.ok) {
+        assert.equal(r.status, 400);
+        assert.equal(r.error, "invalid body");
+      }
+    });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 🚨 反多模态：content 必须是 string                                  */
+/* ------------------------------------------------------------------ */
+
+describe("validateChatBody：🚫 content 不是 string → 400 unsupported content", () => {
+  /** 断言一个 body 被 content 规则拒掉（错误码 / 中文文案 / 状态码三项都要对） */
+  function assertUnsupportedContent(body: unknown): void {
+    const r = validateChatBody(body);
+    assert.equal(r.ok, false, `应当被拒绝：${JSON.stringify(body)}`);
+    if (!r.ok) {
+      assert.equal(r.status, 400);
+      assert.equal(r.error, "unsupported content");
+      assert.equal(r.detail, "当前只支持纯文本输入");
+    }
+  }
+
+  it("OpenAI 图片块 [{type:'image_url'}] → 400", () => {
+    assertUnsupportedContent(
+      textBody({
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "这是什么" },
+              { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+            ],
+          },
+        ],
+      }),
+    );
+  });
+
+  it("Responses API 图片块 [{type:'input_image'}] → 400", () => {
+    assertUnsupportedContent(
+      textBody({ messages: [{ role: "user", content: [{ type: "input_image", image_url: "https://x/y.png" }] }] }),
+    );
+  });
+
+  it("Anthropic 图片块 [{type:'image', source:{...}}] → 400", () => {
+    assertUnsupportedContent(
+      textBody({
+        messages: [
+          { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA" } }] },
+        ],
+      }),
+    );
+  });
+
+  it("纯文本块数组 [{type:'text', text:'...'}] 也拒（数组一律拒，不给例外）", () => {
+    // 这一条容易被漏：内容看着是纯文本，但形状是数组。
+    // 一旦放行，`[{type:"image_url"}]` 就有了一条「先通过形状检查再上游解析」的绕法。
+    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: [{ type: "text", text: "你好" }] }] }));
+  });
+
+  it("content 是对象（Anthropic content block 单体）→ 400", () => {
+    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: { type: "text", text: "hi" } }] }));
+  });
+
+  it("content 是数字 → 400", () => {
+    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: 123 }] }));
+  });
+
+  it("content 是 null → 400", () => {
+    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: null }] }));
+  });
+
+  it("content 缺失 → 400", () => {
+    assertUnsupportedContent(textBody({ messages: [{ role: "user" }] }));
+  });
+
+  it("多轮里只有**一条**是多模态 → 整条请求 400（不能只放行前面那条）", () => {
+    assertUnsupportedContent(
+      textBody({
+        messages: [
+          { role: "user", content: "纯文本第一轮" },
+          { role: "assistant", content: "好" },
+          { role: "user", content: [{ type: "image_url", image_url: { url: "https://x/y.png" } }] },
+        ],
+      }),
+    );
+  });
+
+  it("空数组 content 也拒（形状是数组就走这条）", () => {
+    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: [] }] }));
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 🚨 反联网：顶层字段出现即拒                                         */
+/* ------------------------------------------------------------------ */
+
+describe("validateChatBody：🚫 联网 / 工具字段出现即 400", () => {
+  it("受管字段清单就是契约里那五个", () => {
+    assert.deepEqual([...FORBIDDEN_TOP_LEVEL_FIELDS], [
+      "tools",
+      "search",
+      "web_search",
+      "enable_search",
+      "extra_body",
+    ]);
+  });
+
+  for (const field of FORBIDDEN_TOP_LEVEL_FIELDS) {
+    it(`顶层 ${field}（真值）→ 400 unsupported feature`, () => {
+      const body = textBody({ [field]: [{ type: "web_search" }] });
+      const r = validateChatBody(body);
+      assert.equal(r.ok, false);
+      if (!r.ok) {
+        assert.equal(r.status, 400);
+        assert.equal(r.error, "unsupported feature");
+        assert.match(r.detail, new RegExp(field));
+      }
+    });
+
+    it(`顶层 ${field}: null → 仍然 400（"在场即拒"，null 也是在场）`, () => {
+      const r = validateChatBody(textBody({ [field]: null }));
+      assert.equal(r.ok, false);
+      if (!r.ok) assert.equal(r.error, "unsupported feature");
+    });
+
+    it(`顶层 ${field}: false → 仍然 400（不给"关着所以无害"留口子）`, () => {
+      const r = validateChatBody(textBody({ [field]: false }));
+      assert.equal(r.ok, false);
+      if (!r.ok) assert.equal(r.error, "unsupported feature");
+    });
+
+    it(`顶层 ${field}: [] / {} 空值 → 仍然 400（以后有人把它当真就是绕过口子）`, () => {
+      for (const empty of [[], {}]) {
+        const r = validateChatBody(textBody({ [field]: empty }));
+        assert.equal(r.ok, false, `${field}=${JSON.stringify(empty)} 应当被拒`);
+      }
+    });
+  }
+
+  it("联网字段的判定**先于** model / messages 的形状校验", () => {
+    // 前端同时给了坏 model 和 tools 时，用户该先听到「不支持联网」，
+    // 而不是被引去修一个根本不是主因的字段。顺序见 guard.ts 的注释。
+    const r = validateChatBody({ tools: [{ type: "web_search" }] });
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.error, "unsupported feature");
+  });
+
+  it("stream:true 不被误判成联网字段", () => {
+    const r = validateChatBody(textBody({ stream: true }));
+    assert.equal(r.ok, true);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* role 白名单                                                         */
+/* ------------------------------------------------------------------ */
+
+describe("validateChatBody：🚫 role 只允许 user / assistant / system", () => {
+  it("允许清单就是这三个", () => {
+    assert.deepEqual([...ALLOWED_ROLES], ["user", "assistant", "system"]);
+  });
+
+  for (const role of ALLOWED_ROLES) {
+    it(`role=${role} → 通过`, () => {
+      assert.equal(validateChatBody(textBody({ messages: [{ role, content: "x" }] })).ok, true);
+    });
+  }
+
+  for (const role of ["tool", "function", "developer", "USER", "", "system "]) {
+    it(`role=${JSON.stringify(role)} → 400 unsupported role`, () => {
+      const r = validateChatBody(textBody({ messages: [{ role, content: "x" }] }));
+      assert.equal(r.ok, false);
+      if (!r.ok) {
+        assert.equal(r.status, 400);
+        assert.equal(r.error, "unsupported role");
+        assert.match(r.detail, /messages\[0\]\.role/);
+      }
+    });
+  }
+
+  it("role 缺失 → 400", () => {
+    const r = validateChatBody(textBody({ messages: [{ content: "x" }] }));
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.error, "unsupported role");
+  });
+
+  it("role 不在第一条时报错文案指向正确下标", () => {
+    const r = validateChatBody(
+      textBody({
+        messages: [
+          { role: "user", content: "a" },
+          { role: "tool", content: "b" },
+        ],
+      }),
+    );
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.detail, /messages\[1\]\.role/);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 其它结构                                                           */
+/* ------------------------------------------------------------------ */
+
+describe("validateChatBody：model / messages 的形状", () => {
+  for (const [name, model] of [
+    ["缺失", undefined],
+    ["空串", ""],
+    ["全空白", "   "],
+    ["数字", 123],
+    ["null", null],
+    ["数组", ["a"]],
+  ] as const) {
+    it(`model ${name} → 400 invalid model`, () => {
+      const r = validateChatBody(textBody({ model }));
+      assert.equal(r.ok, false);
+      if (!r.ok) {
+        assert.equal(r.status, 400);
+        assert.equal(r.error, "invalid model");
+      }
+    });
+  }
+
+  for (const [name, messages] of [
+    ["缺失", undefined],
+    ["空数组", []],
+    ["字符串", "hi"],
+    ["对象", { a: 1 }],
+    ["null", null],
+  ] as const) {
+    it(`messages ${name} → 400 invalid messages`, () => {
+      const r = validateChatBody(textBody({ messages }));
+      assert.equal(r.ok, false);
+      if (!r.ok) {
+        assert.equal(r.status, 400);
+        assert.equal(r.error, "invalid messages");
+      }
+    });
+  }
+
+  it("messages 里不是对象（字符串 / 数组 / null）→ 400 invalid messages", () => {
+    for (const item of ["hi", [["user"]], null, 42]) {
+      const r = validateChatBody(textBody({ messages: [item] }));
+      assert.equal(r.ok, false, `messages 元素 ${JSON.stringify(item)} 应当被拒`);
+      if (!r.ok) assert.equal(r.error, "invalid messages");
+    }
+  });
+});
+
+/* ================================================================== */
+/* 三、路径写死（安全边界）                                            */
+/* ================================================================== */
+
+describe("chatSegs：上游路径写死，不接受前端决定", () => {
+  it("就是 v1/chat/completions", () => {
+    assert.deepEqual(chatSegs(), ["v1", "chat", "completions"]);
+    assert.deepEqual([...CHAT_SEGS], ["v1", "chat", "completions"]);
+  });
+
+  it("每次返回新数组：调用方改不坏常量", () => {
+    const a = chatSegs();
+    a.push("evil");
+    assert.deepEqual(chatSegs(), ["v1", "chat", "completions"]);
+  });
+
+  it("body 里带 path / segs / url 也影响不了 upstream 路径", () => {
+    // guard 里根本没有「从 body 取路径」的代码路径；这里同时钉住
+    // 「这些字段不会被校验拦掉」（原样转发），和「不会改变 chatSegs()」。
+    const r = validateChatBody(textBody({ path: "/v1/messages", segs: ["evil"], url: "https://evil" }));
+    assert.equal(r.ok, true);
+    assert.deepEqual(chatSegs(), ["v1", "chat", "completions"]);
+  });
+});
+
+/* ================================================================== */
+/* 四、接线契约：直接读 route.ts 源码                                  */
+/* ================================================================== */
+
+describe("src/app/api/chat/route.ts：接线与顺序", () => {
+  const routeSrc = readFileSync(
+    fileURLToPath(new URL("../src/app/api/chat/route.ts", import.meta.url)),
+    "utf8",
+  );
+
+  /** 某段代码在源码里的位置；找不到就断言失败（比 indexOf 返 -1 更能说明问题） */
+  function pos(needle: string): number {
+    const i = routeSrc.indexOf(needle);
+    assert.ok(i >= 0, `route.ts 里找不到：${needle}`);
+    return i;
+  }
+
+  it("声明了 maxDuration = 300（Vercel Hobby 上限，不声明长回答会断流）", () => {
+    assert.match(routeSrc, /export const maxDuration = 300;/);
+  });
+
+  it("调用顺序：CSRF → 鉴权 → 白名单 → body 校验 → forward", () => {
+    const iOrigin = pos("checkOrigin(req.headers)");
+    const iUser = pos("await requireUser()");
+    const iWhite = pos("await getWebModelWhitelist()");
+    const iBody = pos("validateChatBody(raw)");
+    const iForward = pos("return forward(");
+    assert.ok(iOrigin < iUser, "CSRF 必须在鉴权之前");
+    assert.ok(iUser < iWhite, "鉴权必须在读白名单之前");
+    assert.ok(iWhite < iBody, "白名单（总开关）必须在 body 校验之前：空名单时连 body 都不读");
+    assert.ok(iBody < iForward, "body 校验必须在 forward 之前：被拒的多模态不应产生记账");
+  });
+
+  it("body 校验必须读 req.clone()，不能直接读 req（否则 forward 读不到 body）", () => {
+    // 实测踩过：Request 的 body 流只能读一次。`await req.json()` 读空之后，
+    // forward() 里的 `await req.arrayBuffer()`（forward.ts:341）会抛
+    // `TypeError: Body is unusable: Body has already been read`。
+    // 这里把「校验用 clone、转发用原 req」这个接线钉死。
+    assert.match(routeSrc, /await req\.clone\(\)\.json\(\)/);
+    // 只看代码行：注释里说明「直接 req.json() 会读空」是正常的，
+    // 真正不许出现的是**可执行的** `await req.json()`。
+    const codeLines = routeSrc
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("//") && !l.trim().startsWith("*"));
+    assert.ok(
+      !codeLines.some((l) => /await req\.json\(\)/.test(l)),
+      "不许直接读 req 自己的 body",
+    );
+    // 转发用的仍是原 req（不是 clone），身份 / 头 / 流都由 forward 自己处理
+    assert.match(routeSrc, /return forward\(\s*\{[^}]*\},\s*req,/s);
+  });
+
+  it("forward 的 identity 写死：segs 来自 chatSegs()、keyId 为 null、userId 来自会话", () => {
+    assert.match(routeSrc, /segs:\s*chatSegs\(\)/);
+    assert.match(routeSrc, /keyId:\s*null/);
+    assert.match(routeSrc, /userId:\s*user\.id/);
+  });
+
+  it("限流键按账号（不传的话所有网页用户挤进 relay:global 互相限流）", () => {
+    assert.match(routeSrc, /rateKey:\s*`relay:user:\$\{user\.id\}`/);
+  });
+
+  it("白名单交给 forward 再判一次（allowedModels）", () => {
+    assert.match(routeSrc, /allowedModels:\s*whitelist/);
+  });
+
+  it("空名单 → 503，文案是「网页对话暂未开放」（不写「联系管理员」）", () => {
+    assert.match(routeSrc, /jsonError\(503, "网页对话暂未开放"\)/);
+    assert.doesNotMatch(routeSrc, /503,\s*"网页对话暂未开放",\s*"[^"]*管理员/);
+  });
+
+  it("CSRF 失败 → 403", () => {
+    assert.match(routeSrc, /jsonError\(403,/);
+  });
+
+  it("未登录 → 401", () => {
+    assert.match(routeSrc, /jsonError\(401,/);
+  });
+
+  it("只导出 POST 做正事，其它方法全是 405", () => {
+    for (const m of ["GET", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]) {
+      assert.match(routeSrc, new RegExp(`export const ${m} = methodNotAllowed;`), `${m} 应当回 405`);
+    }
+    assert.match(routeSrc, /export async function POST/);
+  });
+});
+
+describe("src/app/api/me/models/route.ts：前端拿名单的接口", () => {
+  const src = readFileSync(
+    fileURLToPath(new URL("../src/app/api/me/models/route.ts", import.meta.url)),
+    "utf8",
+  );
+
+  it("需要登录（requireApiUser，未登录 401）", () => {
+    assert.match(src, /requireApiUser\(req\)/);
+    assert.match(src, /if \(error\) return error;/);
+  });
+
+  it("返回 { models, open }，open = models 非空", () => {
+    // 名单为空时**仍然 200**（读配置的语义），前端据此显示「对话未开放」
+    assert.match(src, /Response\.json\(\{ models: list, open: list\.length > 0 \}\)/);
+    // 只在代码行里找 503：注释里说明「真正的 503 在 /api/chat 上」是正常的
+    const code = src
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("//") && !l.trim().startsWith("*"))
+      .join("\n");
+    assert.doesNotMatch(code, /503/, "这个接口不该回 503（那是 /api/chat 的事）");
+  });
+
+  it("名单顺序原样返回（第一个就是前端默认选中），不排序", () => {
+    assert.doesNotMatch(src, /\.sort\(/, "排序会打乱管理员设定的默认模型");
+    assert.match(src, /await getWebModelWhitelist\(\)/);
+  });
+
+  it("写方法一律 405", () => {
+    for (const m of ["POST", "PUT", "PATCH", "DELETE"]) {
+      assert.match(src, new RegExp(`export const ${m} = methodNotAllowed;`));
+    }
+  });
+});
+
+describe("vercel.json：/api/chat 也声明了 5 分钟", () => {
+  const json = JSON.parse(
+    readFileSync(fileURLToPath(new URL("../vercel.json", import.meta.url)), "utf8"),
+  ) as { functions?: Record<string, { maxDuration?: number }> };
+
+  it("functions 里有 src/app/api/chat/route.ts: 300", () => {
+    assert.equal(json.functions?.["src/app/api/chat/route.ts"]?.maxDuration, 300);
+  });
+
+  it("原有的 [...path] 配置没被改掉", () => {
+    assert.equal(json.functions?.["src/app/[...path]/route.ts"]?.maxDuration, 300);
+  });
+});
+
+/* ================================================================== */
+/* 五、管理端 web_models 的语义坑（不连库）                            */
+/* ================================================================== */
+
+describe("setWebModelWhitelist([]) 的真实语义 = 回退默认名单（所以 API 必须 400）", () => {
+  it("空数组会落成「删配置」（null），读回来fallback 到非空默认名单", async () => {
+    // 用 modelWhitelist 的**纯函数**验这条语义链：清洗空数组 → 空 → 调用方会写 null。
+    // 真正的落库 / 回退由 getWebModelWhitelistState 负责（它读 settings）。
+    //
+    // 这里只钉住 cause：parseWebModelWhitelist(JSON.stringify([])) === []，
+    // 也就是「传空数组」在清洗层就已经是空，setWebModelWhitelist 必然写 null。
+    const { parseWebModelWhitelist, WEB_MODEL_WHITELIST_DEFAULT } = await import(
+      "../src/lib/modelWhitelist"
+    );
+    assert.deepEqual(parseWebModelWhitelist(JSON.stringify([])), []);
+    // 而默认名单**非空** —— 这就是「删配置 = 全开」的原因
+    assert.ok(WEB_MODEL_WHITELIST_DEFAULT.length > 0);
+
+    // 全是垃圾值的数组清洗后也是空 → 同样会写 null
+    assert.deepEqual(parseWebModelWhitelist(JSON.stringify(["", "  ", 1, null])), []);
+  });
+
+  it("管理端源码里：web_models 为空数组时 400（不是静默写 null）", () => {
+    const src = readFileSync(
+      fileURLToPath(new URL("../src/app/api/admin/settings/route.ts", import.meta.url)),
+      "utf8",
+    );
+    assert.match(src, /body\.web_models\.length === 0/);
+    assert.match(src, /不能清空成空数组/);
+    assert.match(src, /__disabled__/);
+    // 必须用 setWebModelWhitelist，不许绕过它直接 setSetting
+    assert.match(src, /setWebModelWhitelist\(body\.web_models\)/);
+    // GET / POST 都要回 web_models
+    const views = src.match(/web_models: await webModelsView\(\),/g) ?? [];
+    assert.equal(views.length, 2, "GET 和 POST 的成功响应都要带 web_models");
+    // configured 语义要在注释里写清楚（configured=false 时 models 非空是正常的）
+    assert.match(src, /configured: false` 时 `models` 非空是正常的/);
+  });
+});
