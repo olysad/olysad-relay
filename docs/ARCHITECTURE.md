@@ -144,7 +144,7 @@ grep -rin "aihubmix" src/app --include=*.tsx --include=*.ts
 | --- | --- | --- |
 | 配置键名（数据契约） | `src/app/admin/pageScript.ts` 的 `payload.aihubmix_api_key`、`clearField('aihubmix_api_key', …)` | ✅ 允许 |
 | 服务端注释 / 类型 / 报错文案 | `src/app/api/admin/settings/route.ts`（注释 + `badRequest("aihubmix_api_key 必须是字符串")`） | ⚠️ 报错文案理论上会给管理员看到，但它是字段名不是厂商名，可接受 |
-| **界面可见文案** | `src/app/admin/page.tsx:171`：「AIHubMix 的 `/v1/models` 不返回价格……」 | ❌ **当前违规，待修（不归本文档管，见下）** |
+| **界面可见文案** | `src/app/admin/page.tsx:171`：「AIHubMix 的 `/v1/models` 不返回价格……」 | ❌ **当前违规，待修**（已登记为 [TECH-DEBT.md 的 D2](TECH-DEBT.md#d2)） |
 
 > `page.tsx:171` 这段是 JSX 里的普通段落，**会直接渲染给管理员看**，违反上面这条规则。
 > 而且它同时泄露了「上游不返回价格」这个事实 + 上游名字。
@@ -302,39 +302,17 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 
 > 现有例外：`/api/pricing` 还直接在路由里写 SQL（早期遗留）。新代码不要再这么写。
 
-### 已知技术债
+### 技术债
 
-> 这里记的是「知道不合规、但还没改」的地方，以及**想做但还没做**的改进。
-> 新代码按上面的规矩来；有空时按下面写的方案逐个清掉。
+> **技术债已集中汇总，本文件不再展开。**
+> 全项目技术债（含本节原「未结算记录自检指标」、`/api/pricing` 路由层写 SQL 等）
+> 见 **[TECH-DEBT.md](TECH-DEBT.md)**：
+> - 管理页「未结算记录」自检指标 → [TECH-DEBT.md 的 A2](TECH-DEBT.md#a2) 相关段落
+> - `/api/pricing` 在路由层写 SQL → [TECH-DEBT.md 的 D1](TECH-DEBT.md#d1)
+>
+> 新代码按上面的规矩来；有空时按 TECH-DEBT.md 写的方案逐个清掉。
+> **「修没修」只以 TECH-DEBT.md 为准。**
 
-**想做：管理页加个「未结算记录」自检指标**
-
-- 为什么：2026-12 踩过一次——「成功但没 token」的记录掉进分支缝里，
-  永不结算、一直挂在「待定」，是把数字算歪了才发现的。这类问题从界面上很难看出。
-  2026-12-02 已经改成「无 token 先写 `estimated_usd` 占限额、参与 delta 结算」，
-  2026-12-04 又改成调用结束就按需触发一次降级结算；但**模型没配单价时估算为 null**，
-  这类记录只有在下一轮差值结算碰到上游增量时才会结，仍可能长期「待定」。
-- 做法：管理页「上游账单」旁边显示一行「最近 7 天未结算 N 条」，
-  N 超过阈值（比如 50）标红。数据直接查 `relay_usage` 里 `settled_at is null` 的行。
-- 更进一步的告警：单个模型连续 N 次都没 token（说明上游这个模型不带 usage），
-  也该提一句——不然每次调用都只能靠粗估占额。
-
-**`/api/pricing` 在路由层写 SQL**（唯一一处，2026-12 记录）
-
-- 位置：`src/app/api/pricing/route.ts`。`GET` 里直接 `adminClient().from("relay_usage")`
-  查「最近 30 天用过但没配单价的模型」，`POST` / `DELETE` 里直接写 `relay_pricing`。
-- 违反的规矩：「API 路由层一律很薄，不写 SQL、不做业务判断」。
-- 为什么当时这么写：一期一个文件怼出来最快，后来也没被触发修改，就一直留着。
-- **怎么修**（照着做就行，风险很低）：
-  1. `GET` 里那段「缺单价的模型」逻辑搬进 `src/lib/pricing.ts`，导出一个
-     `missingPricedModels(scope, days = 30)`；路由里只剩
-     `const missing = await missingPricedModels(scoped.scope)`。
-     里面要用 `usage.ts` 的 `applyUsageScope` / `scopeFilterIds`——
-     **注意这会引入 pricing → usage 的依赖，要先确认不成环**
-     （现在 usage 只依赖 keys/config/supabase，不会成环，但加之前扫一眼）。
-  2. `POST` / `DELETE` 的插入、更新、删除搬进 `pricing.ts`（`upsertPrice` / `deletePrice`）。
-  3. 改完把这条记录删掉。
-- 不影响功能：这是代码组织问题，不是 bug。绕开它的调用方读到的数据是对的。
 
 **鉴权结果用判别联合**，从类型上堵死「判断错字段就放行」：
 
@@ -358,152 +336,18 @@ if (error) return error;   // ← 判 error，绝不能写 if (!user)
 
 > 这一天做了一次五维度全局审查（可读性 / hack / 架构 / 耦合 / 安全）。
 > 审查结论：整体「好」偏上——类型纪律干净（无 `any`、无 `@ts-ignore`、无 `TODO` 欠账）、
-> 无循环依赖、注释质量是强项。下面是**确认存在、但这次没改**的问题，
-> 按「要不要现在动」排了序。**已修的四条**见提交 `22024ce`。
-
-### A. 会静默算错数字的（优先，但影响面已收敛）
-
-**A1. `usage.ts` 的 `loadStats` 用 `.limit(5000)` 拉记录，会被 Supabase 截断**
-
-- 位置：`src/lib/usage.ts:280`。
-- 问题：Supabase / PostgREST 默认 `max-rows = 1000`，`.limit(5000)` **实际最多拿回 1000 行**，
-  超出部分静默丢弃。调用量大（7 天内 > 1000 次）的账号，控制台的调用次数、token 数、
-  金额都会**偏小且不报错**。
-- 讽刺的是：项目自己在 `quota.ts:36-49` 详细写了「不翻页会静默截断」的坑，
-  还点名批评过 `pricing.ts` 踩过——`usage.ts` 这里用的正是它批评的写法。
-- **影响范围可控**：`loadStats` 只给 `/api/stats`（控制台图表）用，
-  **不参与计费判断**，所以是「显示数字偏小」而不是「算错钱」。
-- 修法：照 `quota.ts` 的 `sumCostPages` / `pullAllPages` 改成翻页到底；
-  或者接受截断但**在响应里带一个 `truncated: true`**，让前端显示「数据量过大，仅统计最近 N 条」。
-  前者更彻底，后者更省事——但这个项目一贯的规矩是「钱相关的数字绝不静默截断」，
-  建议按前者做。
-
-**A2. 差额分配里「分不出去的钱」只打 `console.warn`**
-
-- 位置：`src/lib/meter.ts` 的 `settleOnce`——两处：
-  ① `budget > MIN` 但没有可分配对象时，`advanceBaseline` 直接把这笔上游增量「消费掉」；
-  ② `rest` 整轮分完还有剩（超过 `MIN = 0.000001`）时直接丢弃。
-- 问题：上游真实花费 > 全站已登记金额，账面长期偏低，**而记录只进 `console.warn`**——
-  多实例部署下 warn 会被淹，事后无法审计「到底少记了多少、什么时候、为什么」。
-- 这是本次审查里**唯一「会悄悄少记账」**的地方。
-- 修法：新建一张 `relay_unallocated`（`amount, reason, snapshot_seq, created_at`），
-  两处丢弃都写进去；管理页「上游账单」旁边显示一个「未分配差额」合计。
-  注意要跟着 `advanceBaseline` 的 `seq` 一起写，方便和 `relay_usage_snapshot` 对账。
-- 具体规则见 `docs/BILLING.md` 的「分配规则」。
-
-### B. 前端脚本层（评分最低的一块，但改动面大，要谨慎）
-
-背景：管理页的交互逻辑是 `src/app/admin/pageScript.ts`——2545 行**原生 JS 字符串**，
-包在 `String.raw` 里由 `AdminBoot` 注入。**这不是技术选择，是历史**：
-它和 `admin/page.tsx` 在同一个 commit（`0b60ba3`）里诞生，一开始就是原生 JS，
-之后功能一直往上加、从没改成 React。`AdminBoot.tsx` 文件头记录的两次注入失败
-（React #418 / next/script 不执行）只解释了「为什么要哑标签」，没解释「为什么不用 React」。
-
-**代价**：99 个 `id` 对 98 个 `$()` 调用，TS 完全检查不到；拼错一个 id = 线上静默失效
-（2026-12-01「搜索点了没反应」就是这个症状）。文件头还硬性约束
-**正文不能出现反引号和 `${`**，模板字符串、解构全受限。
-
-**B1. `esc()` 有 5 份拷贝、3 种实现**
-
-- 位置：`admin/pageScript.ts:17`、`dashboard/pageScript.ts:51`、`dashboard/calls/PageScript.ts:16`
-  （这 3 份只转 `& < > "`，**不转单引号**）；`console/page.tsx:187`、`orders/page.tsx:178`
-  （这 2 份转 5 个字符）。
-- 当前**恰好安全**（不转单引号的那 3 份只插进双引号属性），但这只是运气——
-  谁写一句 `<td onclick="f('...')">` 就是 XSS，而且没有工具会警告。
-- 修法（成本最低、收益最高）：把转 5 个字符的版本放进取
-  `_components/toastHelper.ts` 的 `TOAST_HELPER_JS`（5 个页面都注入它），
-  删掉 5 份本地定义。约 30 行改动，XSS 半径从 5 个文件收拢到 1 处。
-
-**B2. 管理页的 fetch 模板复制了 22 份**
-
-- 位置：`admin/pageScript.ts` 约 22 处「fetch → 401 跳转 → 403 提示 → !ok 取 error →
-  catch 网络错误 → finally 复位」。
-- **已经有 2 种不一致**：16 处用 `'/admin'`、6 处用 `location.pathname`——
-  后者**丢掉了 `#tab`**，登录回来后落到「上游账单」而不是用户原来的 Tab。
-  还有 1 处（`saveLimit`）catch 里只写元素不发 toast。
-- 修法：加一个 `ADMIN_API_HELPER_JS`（跟 `TOAST_HELPER_JS` 同一套模式），
-  导出 `apiPost/apiGet`，内部统一处理 401/403/网络错误。
-  参照 `orders/page.tsx` 和 `console/page.tsx` 已有的 `api()` 封装（两份几乎逐字相同，
-  也可以一起下沉）。
-
-**B3. `renderStatus()` 跨板块写入**
-
-- 位置：`admin/pageScript.ts:35-65`。它是「网站设置」板块的函数，却去碰
-  「收费管理」的 `feeTiers`、「爱发电」的 `renderAfdian()`、「可信 IP」的 `renderIpTrust()`。
-- 这是「分节了但没解耦」——比其他地方更危险，因为分节注释会让人以为各节独立。
-- 修法：拆成 `renderUpstreamKey()` / `renderPricingSource()` / `renderServiceFee()` /
-  `renderIpTrust()`，各自归位、由 `init()` 分别调用。约 40 行。
-
-**B4. 四个页面仍用 `DOMContentLoaded`，admin 已改成 `readyState` 判断**
-
-- `admin/pageScript.ts` 专门写过「不能只监听 DOMContentLoaded，注入时机受水合影响，
-  某些场景会烧过去、整段静默失效」（2026-12-01 事故）；
-- 但 `dashboard/pageScript.ts`、`console/page.tsx`、`orders/page.tsx`、
-  `calls/PageScript.ts` **四个页面没跟上**，同一个坑仍可能在那几页复现。
-- 修法：把 admin 那段 `readyState + booted` 去重逻辑抽成公共 helper。
-
-**B5. 建议补 lint（项目现在一条 lint 配置都没有）**
-
-- `package.json` 无 `lint` 脚本，无 `.eslintrc*`。代码本身很干净（`console.log` 1 处、
-  `TODO` 0 处），缺的不是自觉而是**门禁**——B1 能长到 5 份拷贝就是因为没有 lint。
-- 最低配：`eslint` + `@typescript-eslint`，先只开「禁止本地重定义 `esc`」
-  「禁止裸 `innerHTML =` 拼接」两条。
-
-### C. 结构与测试
-
-**C1. `relay_usage` 没有单一写入边界**
-
-- 现状：`usage.ts`（写记录）、`meter.ts`（3 处 update 结算）、`quota.ts`（读求和）、
-  `api/pricing/route.ts`（绕开一切自己查）——**4 个模块直连同一张表**，
-  共享同一条「`cost_usd` vs `estimated_usd`」口径，而 `rowCost` 只在 `quota.ts` 定义、
-  `meter.ts` 自己另写一版。
-- 后果已经出现：`api/pricing/route.ts:70` 那 20 行就是「绕过门面 → 各自长歪」的标本
-  （硬编码 `/v1/chat/completions` 字面量、`.limit(5000)` 截断）。
-- 修法：新建 `usageStore.ts` 收拢 `relay_usage` / `relay_usage_snapshot` /
-  `relay_pricing` 的所有 SQL；金额口径合并成 `costOf(row)` 一个函数。
-- 这条和上面 A2 建议一起做，因为 A2 要往这张表体系里加新表。
-
-**C2. `meter.ts` 和 `orderStore.ts` 仍然几乎没有测试**
-
-- 2026-12-05 已经把最危险的 delta 分配抽成 `planDeltaAllocation` 并配了 21 条用例
-  （`tests/meter-delta.test.ts`），但**这两个文件合计 1318 行，绝大部分仍无测试**。
-- **重要：不是「因为耦合所以测不了」**。审查逐条核实过，`meter.ts` / `orderStore.ts`
-  顶层零副作用（`adminClient()` 懒创建），**完全能被 Node 直接导入**，只是没人写。
-- 真正因机制测不了的只有两个：`apiAuth.ts`（`next/server`）和 `session.ts`
-  （`next/headers`）——纯 Node 环境提供不了 Next 的请求上下文。
-- 可以马上补的（都是纯函数或接近纯函数）：
-  - `orderStore`：状态机能删 / 能取消 / 能查单的判定、金额折算分支；
-  - `meter`：`settleStaleEstimates` 的 7 天判定、`readSnapshot` 的缺列处理；
-  - `keys.ts`：`looksLikeKey` / `readRelayKey`（`Authorization` 解析有
-    「逗号合并 / 大小写 / 裸 token」三条分支，**是安全边界**，零测试）；
-  - `priceSync.ts`：`checkSourceUrl` / `isPrivateAddress`（**SSRF 防线**，零测试，见 SECURITY.md）。
-- 顺带：`apiAuth.ts` 的 `jsonError` 组已经可以抽到 `lib/http.ts`（零依赖），
-  抽完之后想测鉴权分支就不用拖进 `next/server` 了。
-
-**C3. `lib/` 28 个文件平铺一个目录**
-
-- 层次全靠 import 语句和注释表达，没有物理边界。
-- 不用加抽象层，**只加目录**就够：`lib/domain/{users,keys,quota,pricing}`、
-  `lib/flow/{meter,usage,orderStore,budget}`、`lib/infra/{config,supabase,settings}`。
-- 低优先级：现在零循环依赖、扇出最高才 5，没有立刻会出事的迹象。
-
-### D. 明确「不用改」的（免得以后有人当成问题去"优化"）
-
-以下是审查里重点确认过、**看着像问题但实际上是对的**：
-
-- **`meter.ts` 里 3 处 `.select("id")` 重复**：`advanceBaseline` 的注释解释了——
-  Supabase 不 `.select()` 时只回 error、拿不到受影响行数，乐观锁等于没生效。
-  抽成 helper 反而会让这条约束从调用点消失。
-- **`[...path]/route.ts` 的 `handle()` 343 行**：它是**编排层**不是上帝模块，
-  620 行里 90% 是注释、实际业务约 150 行，嵌套深度 ≤ 3。不要为「行数好看」硬拆。
-  唯一该动的：3 份 `trackCall` 参数各写一遍，改记账字段要改 3 处。
-- **`settings.ts` 13 个下游不是上帝模块**：13 个下游全是「读一个配置值」，
-  没有依赖它的行为或状态——这是基础设施门面该有的样子。
-- **`apiAuth.ts` 22 个下游也不是**：22 个全是 API 路由，「所有路由都要鉴权」是安全目标。
-  拆小反而危险（分散的鉴权入口会有人写错）。
-- **`session.ts` 查库失败退回签名信息**：看起来像 hack，但注释明确了取舍，
-  且**转发鉴权不走这条路**（`keys.ts` 每次回库查）。
-- **`AdminBoot` 的哑标签注入**：是有充分论证的妥协（两条失败路径都写清了）。
-  但值得实测一件事：`next/script` 的 `afterInteractive` 策略**官方支持
-  `dangerouslySetInnerHTML`**，如果成立，AdminBoot + 哑标签 + `suppressHydrationWarning`
-  可以收敛成一行。**先实测再动手**，别凭猜测重写。
+> 无循环依赖、注释质量是强项。
+>
+> **本节的 A/B/C/D 条目已全部迁入 [TECH-DEBT.md](TECH-DEBT.md)**，编号保持一致：
+>
+> | 原编号 | 内容 | 现在在哪 |
+> | --- | --- | --- |
+> | A1 | `.limit(5000)` 静默截断 | [TECH-DEBT.md A1](TECH-DEBT.md#a1)（**✅ 已修**，本节原文已过时） |
+> | A2 | 「分不出去的钱」只打 warn | [TECH-DEBT.md A2](TECH-DEBT.md#a2) |
+> | B1–B5 | `pageScript.ts` 前端脚本层 | [TECH-DEBT.md B1–B5](TECH-DEBT.md#b1) |
+> | C1–C3 | 结构与测试 | [TECH-DEBT.md C1–C3](TECH-DEBT.md#c1) |
+> | D | 明确「不用改」的 | [TECH-DEBT.md 的 G 节](TECH-DEBT.md#g-明确不用改的免得以后有人当成问题去优化) |
+>
+> ⚠️ **A1 的原文曾写「待修」，但代码在 2026-12-05 已经改好了**
+> （`usage.ts` 已翻页到底，提交 `f98447e`）。这类「文档和代码对不上」正是
+> 把技术债集中到一处的原因——**以后请以 TECH-DEBT.md 为准。**

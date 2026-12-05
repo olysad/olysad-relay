@@ -249,9 +249,11 @@ budget = (used_now − used_usd) − (allocated_now − allocated_usd)
 >
 > 范围仍是「30 天内、`/v1/chat/completions`、按次数倒序、最多 20 个」：
 > 这是「提醒补价」的清单，不是完整报表，别让它长成第二张用量表。
-> 注意底层扫描有 **`limit(5000)`**（`src/app/api/pricing/route.ts`）：
+> 注意底层扫描仍有 **`limit(5000)`**（`src/app/api/pricing/route.ts`）：
 > 30 天内的 chat 调用超过 5000 条时只统计其中 5000 条，所以次数是近似值、
 > 靠后的模型可能漏掉——这个清单本来只用来「提醒补价」，不是报表。
+> 这个路由还直接写 SQL、违反「路由层很薄」的规矩，已登记为
+> [TECH-DEBT.md 的 D1](TECH-DEBT.md#d1)。
 
 **单价匹配顺序**（`pricing.ts` 的 `lookup()`，越来越宽松；匹配不到才退回差值）：
 1. **完全同名**：表里就有这个模型名（**大小写敏感**，`Gemini-4-hydrogen` 不等于 `gemini-4-hydrogen`）；

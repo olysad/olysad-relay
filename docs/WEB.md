@@ -484,7 +484,8 @@ curl "https://你的域名/api/balance?days=7" \
 > | **同时开两个标签页** | 会互相覆盖（两个标签写同一个 localStorage 键），后写的盖掉先写的 |
 > | **联网 / 图片 / 附件** | 第一阶段有意不做，输入这些会被入口直接拒绝 |
 >
-> 完整清单见 [CHAT-UI.md](CHAT-UI.md) 的「已知问题清单」。
+> 完整清单见 [TECH-DEBT.md](TECH-DEBT.md) 的 E 节（网页对话产品缺口）；
+> 设计与取舍见 [CHAT-UI.md](CHAT-UI.md)。
 
 ### 不产生任何密钥
 
