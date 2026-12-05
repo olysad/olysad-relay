@@ -444,6 +444,7 @@ export const chatCss = `
 
 /* 分组容器：贴在「对话」那一条下面，左右留白和 sh-nav 对齐（14px） */
 .chat-panel { padding: 0 14px 4px; }
+/* 分组里的列表项也用 sh-nav 的左右留白，保证两个列表左边缘对齐 */
 
 /* 分组标题：整行按钮，三角 + 文字，点一下折叠 */
 .chat-head {
@@ -464,21 +465,27 @@ export const chatCss = `
 
 /* 列表：最多 20 条，后面跟着「新建对话」 */
 .chat-list {
-  display: flex; flex-direction: column; gap: 2px;
+  display: flex; flex-direction: column; gap: 4px;
+  /* 每一条都撑满分组宽度（默认 stretch 也行，写出来免得以后有人改掉） */
+  align-items: stretch;
   max-height: 46vh; overflow-y: auto; overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
   padding: 2px 0;
 }
 
-/* 一条会话：名字 + 时间 + 删除键。⚠️ 不要把它做成整行 <button>：
+/* 一条会话：标题 + 删除键。⚠️ 不要把它做成整行 button：
    里面还有一个删除按钮，button 套 button 是无效 HTML，键盘顺序也会乱。
-   整行是容器，点击目标是里面的 <a>。 */
-/* 一条会话：**两行**——标题一行、时间一行，左对齐。
-   （2026-12-05 用户反馈「列表 item 样式不好看」：之前时间单独居中在下面，
-   和上方的标题撑得上下分离、中间空一块，看着像没对齐。） */
+   整行是容器，点击目标是里面的 a 链接。 */
+/* 一条会话。
+   （2026-12-05 用户两次反馈「列表 item 样式不好看」。第一次我把时间从左下居中改成
+   左对齐，还是不对——真正的问题是**尺寸和上面的主导航完全不是一套**：
+   主导航项 48px 高 / 圆角 10 / 字号 15，会话项 40px / 圆角 8 / 字号 13。
+   两个列表紧挨着却各长各的，眼睛看到的就是「一坨东西堆在那里」。
+   现在统一成和 sh-nav 同一套：48px 高、圆角 10、字号 15、gap 4。） */
 .chat-item {
   display: flex; align-items: center; gap: 2px;
-  border-radius: 8px;
+  min-height: 48px;
+  border-radius: 10px;
   -webkit-user-select: none; user-select: none;
   -webkit-touch-callout: none;
 }
@@ -487,18 +494,28 @@ export const chatCss = `
 .chat-item.active { background: #eef1f4; }
 .chat-item.confirming { background: #fff1f0; }
 
-.chat-link {
+/* 会话项是一行 a，但它渲染在 sh-nav 那个 nav 容器里面，
+   要压住 _components/styles.ts 里 .sh-nav a 那一套（选择器优先级 0,1,1），
+   所以这里**所有关键属性都用 .chat-item .chat-link（0,2,0）**：
+   - .sh-nav a 的 align-items: center 会让标题被 stretch、时间被居中，
+     看着「标题左、时间中」对不齐（2026-12-05 用户两次反馈的怪样子）；
+   - 同理 min-height / 字号 / 圆角都要显式覆盖。 */
+.chat-item .chat-link {
   flex: 1 1 auto; min-width: 0;
-  display: flex; flex-direction: column; justify-content: center; gap: 2px;
-  min-height: 40px; padding: 6px 10px;
-  border-radius: 8px;
-  color: #1f2328; font-size: 13px; line-height: 1.35;
+  /* 只有一行内容了：横向布局、垂直居中，和主导航项完全一致 */
+  display: flex; align-items: center;
+  min-height: 48px; padding: 0 12px;
+  border-radius: 10px;
+  color: #1f2328; font-size: 15px; font-weight: 400; line-height: 1.3;
   text-decoration: none;
   /* ⚠️ 必须有：下面的 .chat-item.active .chat-link::before 是 position:absolute，
      需要一个定位祖先。没有它时它会相对更外层的容器定位，那条竖线就跑到
      标题文字中间去了（2026-12-05 用户截图报告的「难看的竖线」）。 */
   position: relative;
 }
+/* .sh-nav a 还有 hover 背景和 min-height，这里压掉它的 hover 背景，
+   保留 .chat-item 自己那层（否则 hover 会叠出两层色） */
+.chat-item .chat-link:hover { background: none; }
 .chat-link:hover { text-decoration: none; }
 .chat-link:focus-visible { outline: 2px solid #4a7dff; outline-offset: -2px; }
 /* 当前会话：左边一条黑边（和 sh-nav 的 aria-current 同一种记号）。
@@ -515,14 +532,8 @@ export const chatCss = `
 .chat-title {
   display: block; width: 100%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  /* 标题是主要信息：稍粗一点，和时间拉开层次 */
+  /* 和主导航项一样的字重，整个抽屉只有一种主文字风格 */
   font-weight: 500;
-}
-/* 时间：和标题左对齐（不再居中），小一号、更淡 */
-.chat-time {
-  display: block;
-  font-size: 11px; color: #8b949e; font-variant-numeric: tabular-nums;
-  line-height: 1.2;
 }
 
 /* 删除键：34px，鼠标悬停 / 键盘 focus / 当前会话 / 长按露出才显示。

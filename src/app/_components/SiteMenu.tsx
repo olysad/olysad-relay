@@ -49,29 +49,6 @@ const SIDEBAR_LIMIT = 20;
 /** 两次点击之间的确认窗口 */
 const CONFIRM_MS = 4000;
 
-/** 列表项上显示的时间：`14:05`（今天）/ `昨天` / `12-05`。解析不了就不显示 */
-function shortTime(iso: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) {
-    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  }
-  const yesterday = new Date(now.getTime() - 24 * 3600 * 1000);
-  if (
-    d.getFullYear() === yesterday.getFullYear() &&
-    d.getMonth() === yesterday.getMonth() &&
-    d.getDate() === yesterday.getDate()
-  ) {
-    return "昨天";
-  }
-  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
 
 /** 从地址栏读「当前聊天是哪个」：`?chat=12` → 12；没有 / 不合法 → null */
 function readActiveChatId(search: string): number | null {
@@ -157,9 +134,14 @@ export function SiteMenu({ user }: Props) {
     }
   }, [open]);
 
-  /* ---- 拉会话列表：只在「抽屉打开 + 在 /chat + 还没拉过」时拉一次 ---- */
+  /* ---- 拉会话列表：**抽屉一打开就拉**，不限于 /chat ---- */
+  //
+  // 2026-12-05 用户反馈：「必须点新建会话才加载列表，应该打开抽屉就加载。」
+  // 原来的条件是 `open && onChatPage`，在别的页面（比如 /dashboard）打开抽屉
+  // 分组是显示「还没有对话」的——那不是「没有」，是「没去拉」。
+  // 现在只要抽屉打开就拉一次（用户登录了才有意义），切页不重拉（组件不卸载）。
   useEffect(() => {
-    if (!open || !onChatPage || !user) return;
+    if (!open || !user) return;
     // 已经拉过就不重拉（组件挂在根布局上，切页不会卸载它，缓存一直有效）
     if (chats !== null) return;
 
@@ -536,8 +518,11 @@ export function SiteMenu({ user }: Props) {
                           }}
                           title={c.title || "新对话"}
                         >
+                          {/* 只显示标题，不显示时间（2026-12-05 用户：
+                              「干嘛一定要写这个时间呢，删了不就行了」）。
+                              标题足够认出是哪段对话，时间那一行只会让行高变松、
+                              还带来对齐问题。要看时间就进对话页。 */}
                           <span className="chat-title">{displayTitle(c.title)}</span>
-                          <span className="chat-time">{shortTime(c.updated_at ?? c.created_at)}</span>
                         </a>
                         {confirming ? (
                           <button
