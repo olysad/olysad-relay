@@ -83,6 +83,11 @@ export function loadHistory(storage: Storage | null): ChatMessage[] {
  *
  * 只存 `role` + `content` 两个字段：不存模型名、不存时间戳、更不存任何凭据
  * （本来也没有凭据——会话在 httpOnly Cookie 里，JS 读不到）。
+ *
+ * ⚠️ **「不存模型名」目前是个缺口**：用户选的模型没有任何地方记着，
+ * 刷新页面会静默回退到白名单第一个（见 TECH-DEBT.md 的 A6）。
+ * 修的时候**另起一个键**存选择（如 `relay-chat-model-v1`），
+ * **不要**往这里的消息条目上加 `model` 字段——那个结构要留给 A3 的服务端表。
  */
 export function saveHistory(storage: Storage | null, messages: ChatMessage[]): void {
   if (!storage) return;

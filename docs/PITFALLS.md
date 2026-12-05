@@ -441,11 +441,12 @@ Cookie 是 `SameSite=Lax`（`auth.ts:201,213`），它只挡跨站 POST——
 
 **`setWebModelWhitelist([])` 会「删配置 → 回退默认名单 → 全开」，不是「关闭」（2026-12-05，很隐蔽）**。
 网页对话模型白名单（`relay_settings.web_model_whitelist`）的读取有**三级回退**：
-库里配过 → 用库里的；**库里没配 → 用代码里的试点默认名单（18 个模型，非空，
-但名字没对上游验证过，实测 `deepseek-v4-flash` 返回 400）**；
+库里配过 → 用库里的；**库里没配 → 用代码里的试点默认名单（18 个模型，非空）**；
 读库失败 → `[]`（关闭）。于是 `setWebModelWhitelist([])` 为了「别在库里留一条空数组配置」
 写的是 **`null` = 删除这条配置**，下一次读就回退到默认名单——**结果上是把对话重新打开**。
 管理员的直觉是「清空名单 = 关掉网页对话」，一保存反而全开，而且**没有任何报错**。
+（**2026-12-05 勘误**：原文这里写着「名字没对上游验证过，实测 `deepseek-v4-flash` 返回 400」，
+**该结论已推翻**——34 次实测全部 200，见本文末同名一节的订正和 [TECH-DEBT.md A5](TECH-DEBT.md#a5)。）
 
 - **现在的防护（三道）**：
   1. `POST /api/admin/settings` 收到 `web_models: []` **直接 400**，文案里写明
@@ -487,15 +488,33 @@ TypeError: Body is unusable: Body has already been read
 
 ### 2026-12-05 · 白名单里的模型名「单价表里有」≠「上游认」
 
-**症状**：网页对话选 `deepseek-v4-flash`，每次都是用户气泡下面挂一个
+> **🚨 2026-12-05 当天勘误：这一条的结论是错的，保留它本身作为反面教材。**
+>
+> 原文据「上线当天 `deepseek-v4-flash` 每次都是 400」推断「上游不认这个名字」。
+> 当天经线上 `/api/chat` 打真实上游实测：
+>
+> | 模型 | 次数 | 结果 |
+> | --- | --- | --- |
+> | `deepseek-v4-flash` | 17 | **全 200** |
+> | `deepseek-v4.1-flash` | 8 | **全 200** |
+> | `deepseek-v4-pro` / `kimi-k3` / `glm-5.3` / `claude-sonnet-5` | 各 3 | **全 200** |
+>
+> **名字上游是认的。** 那几条 400 的真实原因仍未查明。
+>
+> **真正的教训换成了这个**：`relay_usage` **不保存上游响应正文**，
+> 所以「看状态码猜原因」必然猜错——**观测缺口会直接生产出错误结论**。
+> 见 [TECH-DEBT.md 的 A5](TECH-DEBT.md#a5)。
+
+**症状**（原记录）：网页对话选 `deepseek-v4-flash`，用户气泡下面挂一个
 「请求失败（HTTP 400）」，没有任何解释。`relay_usage` 里能看到 `status=400`。
 
-**原因**：`relay_pricing`（单价表）是从 **llm24.net 人工抄的**，
-**不是**上游 `api.aihubmix.com` 的模型列表（见 `lib/priceSync.ts` 文件头）。
-两者模型名集合根本不是一回事。录入白名单时只核了单价表，就以为模型可用。
+**原推断（已作废）**：`relay_pricing`（单价表）是从 **llm24.net 人工抄的**，
+**不是**上游 `api.olysad-relay.site` 的模型列表（见 `lib/priceSync.ts` 文件头），
+两者模型名集合根本不是一回事；录入白名单时只核了单价表，就以为模型可用。
 
 **为什么伤**：「单价表里有价」只证明**我们会算这个模型的钱**，
 不证明**上游肯给我们这个模型**。前者是本地数据，后者只有真发一次请求才知道。
+**——这个判断方向本身没错，错的是当时没做「真发一次」这件事就下了结论。**
 
 **怎么查**：`relay_usage` 里 `status=eq.200` 且 `model=not.is.null` 的去重模型名，
 就是历史上上游真正接受过的名字：
@@ -503,7 +522,7 @@ TypeError: Body is unusable: Body has already been read
 select distinct model from relay_usage
  where status = 200 and model is not null order by model;
 ```
-新加模型前先在这里找到它，或者真发一次请求试。
+新加模型前先在这里找到它，**或者真发一次请求试**（推荐：成本几分钱，几秒钟）。
 
 **怎么修**：上游不认的名字 → 换名字（去上游确认可用的那个）；
 名字对但查不到单价 → 补 `relay_pricing`。**两个都要满足**。
@@ -512,3 +531,29 @@ select distinct model from relay_usage
 因为保存只写库、不验证上游。名字错了要等用户来投诉才知道。
 
 
+
+### 2026-12-05 · 网页对话刷新后模型被静默换回默认值
+
+**症状**：在 `/chat` 选了 Claude，关掉页面再打开，下拉框显示回了 `deepseek-v4-flash`
+（白名单第一个）。历史对话还在，AI 接得上话，**所以很容易以为模型也还是原来那个**。
+接着打字发送，这一段就真的转给了 DeepSeek——用户只会觉得「它变笨了」。
+
+**实测证据**（Playwright 打线上，2026-12-05）：
+
+```
+首次进入的默认选中:   deepseek-v4-flash
+手动选了:             claude-sonnet-5
+选完后 localStorage:  __allKeys__ = ""     ← 空的，什么都没存
+刷新后选中:           deepseek-v4-flash   ← 打回名单第一个
+```
+
+**原因**：模型选择**从来没有被持久化**。`sse.ts` 的 `saveHistory` 只存
+`role` + `content`（注释还明确写着「不存模型名」），`ChatClient.tsx` 的
+`setModel` 初值是 `""`，所以每次挂载都回退到 `info.models[0]`。
+
+**为什么容易复发**：「历史恢复了 ≠ 模型也恢复了」。两件事看起来是一套状态，
+实际一个存了一个没存。以后给 `/chat` 加任何「用户选的东西」，都要问一句**它存哪**。
+
+**怎么修**：见 [TECH-DEBT.md 的 A6](TECH-DEBT.md#a6)。
+过渡方案是另起一个键存模型名（并在恢复时校验仍在白名单里）；
+长期方案是 A3 建表时把 `model` 存进会话（`relay_chats.model`）。
