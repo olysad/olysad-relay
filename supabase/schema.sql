@@ -22,7 +22,11 @@ create table if not exists public.relay_usage (
   -- 这次调用属于哪个账号：限额按它求和，删密钥不影响，见 migrations/20261206
   user_id     bigint,
   -- 没有 usage 时的临时估算金额（只用于限额，不参与账单），见 migrations/20261206
-  estimated_usd numeric(12,6)
+  estimated_usd numeric(12,6),
+  -- 上游 4xx/5xx 响应正文快照（截断 2048 字节），见 migrations/20261216。
+  -- 排障用：没有它，400 只能猜（TECH-DEBT.md A5 的教训）。
+  -- ⚠️ 只给管理员看，不得进响应 / 前端。
+  error_body  text
 );
 
 -- 面板按时间倒序查，这个索引必须有
@@ -433,3 +437,58 @@ begin
   end if;
 end;
 $$;
+
+-- ==============================================================
+-- 站内网页对话（/chat）的服务端存储，见 migrations/20261215_relay_chats.sql
+--
+-- 字段名与 docs/CHAT-UI.md、docs/TECH-DEBT.md 的 A3 **完全一致，不要改名**。
+-- 三件事必须同时成立（少一件这张表就裸奔，见 20261213 / 20261214 的教训）：
+--   1. RLS 开启且**不写任何 policy**（默认拒绝）；
+--   2. revoke anon / authenticated 的表级权限（双层防护，RLS 被误关也读不到）；
+--   3. 应用只走 service_role，不给 service_role 做任何 revoke。
+-- ⚠️ 这里全是**用户对话框全文**，比其它表更敏感。
+-- ==============================================================
+
+create table if not exists public.relay_chats (
+  id          bigserial primary key,
+  user_id     bigint      not null references public.relay_users (id) on delete cascade,
+  title       text,
+  model       text,
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now(),
+  -- 第一版**不做软删**：用户明确要求硬删，这列恒为 null，代码不读不写。
+  -- 留着只是以后想改软删时不用再加列。
+  deleted_at  timestamptz
+);
+
+create index if not exists relay_chats_user_updated_idx
+  on public.relay_chats (user_id, updated_at desc, id desc);
+
+alter table public.relay_chats enable row level security;
+
+create table if not exists public.relay_chat_messages (
+  id           bigserial primary key,
+  chat_id      bigint not null references public.relay_chats (id) on delete cascade,
+  -- 会话内单调序号（1 起）。不能用时间戳：同毫秒并发会乱序
+  seq          integer not null,
+  role         text    not null
+    constraint relay_chat_messages_role_check
+    check (role in ('user', 'assistant', 'system')),
+  content      text    not null,
+  -- 发送时快照：只有 user 行有意义（assistant 行写 null，见 lib/chatStore.ts 文件头）
+  sent_payload jsonb,
+  created_at   timestamptz not null default now()
+);
+
+create unique index if not exists relay_chat_messages_chat_seq_idx
+  on public.relay_chat_messages (chat_id, seq);
+create index if not exists relay_chat_messages_chat_idx
+  on public.relay_chat_messages (chat_id, seq asc);
+
+alter table public.relay_chat_messages enable row level security;
+
+-- 显式 revoke：不指望 20261214 的遍历覆盖（万一有人只挑着跑迁移）
+revoke all on table public.relay_chats from anon;
+revoke all on table public.relay_chats from authenticated;
+revoke all on table public.relay_chat_messages from anon;
+revoke all on table public.relay_chat_messages from authenticated;
