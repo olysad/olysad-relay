@@ -298,6 +298,162 @@ export class DeltaBuffer {
 }
 
 /* ------------------------------------------------------------------ */
+/* 3.5 匀速播出（打字机效果）                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 上游 SSE 实际上**不是逐 token 推的**（2026-12-05 用 Playwright 在线上实测）：
+ *
+ * ```
+ * deepseek-v4-flash    → 1 个 chunk，整段一次性到达
+ * deepseek-v4.1-flash  → 4 个 chunk，单个最大 17KB
+ * kimi-k3              → 4 个 chunk，单个最大 11KB
+ * glm-5.3              → 11 个 chunk，单个最大 35KB
+ * ```
+ *
+ * 也就是说**上游 AIHubMix 是把完整回答按块打包发下来的**，不是真逐 token。
+ * 前端再怎么合并 setState 也变不出逐字效果——数据本身就是「一坨一坨」的。
+ *
+ * 所以这一层做的是：**把已经收到的字按固定速度吐出去**，让用户看到连续的、
+ * 一个字一个字长出来的效果，而不是一次蹦出一大段。
+ *
+ * ## 速度怎么定
+ *
+ * 目标不是「追平上游」，是「看着舒服」：中文阅读速度约 300–500 字/分钟
+ * （≈8 字/秒），但流式时用户期待的是「快」。这里取**每帧吐出 `charsPerFrame`**，
+ * 默认 3（60fps 下 ≈180 字/秒）。收到 17KB 的情况下几秒钟播完，
+ * 看着是连续的，也不会慢到让人等。
+ *
+ * **自适应**：如果积压越来越多（上游一次给太多），就按积压量加码，
+ * 保证不会出现「已经答完了还在慢慢打字」——积压超过 `CATCH_UP_THRESHOLD`
+ * 时直接一次吐完剩余。这条是必须的：用户点「停止」或流结束时不能还在假播。
+ *
+ * ## 为什么和 DeltaBuffer 分开
+ *
+ * `DeltaBuffer` 解决的是「别让每个 chunk 都 setState」（性能）；
+ * 这个解决的是「数据形状是块状的，要摊平」。（观感）。两件事，两个类。
+ * 现实中这个类**套在** DeltaBuffer 外面用：DeltaBuffer.onCommit → TypewriterBuffer.push。
+ */
+export interface TypewriterHooks {
+  /** 这一帧应该显示出来的**新曾**文字（空串不会调） */
+  onTick: (piece: string) => void;
+  /** 每帧吐出多少字。默认 `DEFAULT_CHARS_PER_FRAME` */
+  charsPerFrame?: number;
+  /** 积压超过这么多字就直接一次吐完（追平） */
+  catchUpThreshold?: number;
+  /** 取当前时间戳（毫秒）。默认 `Date.now`；测试里可注入 */
+  now?: () => number;
+  /** 帧调度（生产 = `requestAnimationFrame`） */
+  schedule: (fn: () => void) => number;
+  cancel: (handle: number) => void;
+}
+
+/** 默认每帧吐 3 个字（60fps ≈ 180 字/秒） */
+export const DEFAULT_CHARS_PER_FRAME = 3;
+
+/**
+ * 积压超过这么多字就直接一次吐完。
+ *
+ * 200 字 ≈ 一屏中文。到这个量级说明上游已经给了一大段，再慢慢打就变成
+ * 「答完了还在打字」——那种等待比跳一段更难受。用户点停止 / 流结束时也要
+ * 直接 `flush()`，不能还在假播。
+ */
+export const DEFAULT_CATCH_UP_THRESHOLD = 200;
+
+export class TypewriterBuffer {
+  /** 还没吐出去的字 */
+  private queue = "";
+  private handle: number | null = null;
+  private disposed = false;
+  private readonly hooks: TypewriterHooks;
+
+  constructor(hooks: TypewriterHooks) {
+    this.hooks = hooks;
+  }
+
+  /** 收到一批新字（来自 DeltaBuffer 的 onCommit） */
+  push(text: string): void {
+    if (this.disposed || !text) return;
+    this.queue += text;
+
+    // 积压太多就不演了，直接追平
+    const threshold = this.hooks.catchUpThreshold ?? DEFAULT_CATCH_UP_THRESHOLD;
+    if (this.queue.length > threshold) {
+      this.emitAll();
+      return;
+    }
+    this.arm();
+  }
+
+  /** 立刻吐完剩余并停表（流结束 / 点停止时调） */
+  flush(): void {
+    if (this.disposed) return;
+    this.cancelFrame();
+    this.emitAll();
+  }
+
+  /**
+   * 已排队但还没执行的帧回调（内部 tick 用）。
+   *
+   * ⚠️ 不能只靠 `cancel()` 就认为帧没了：`cancelAnimationFrame` 在浏览器里可靠，
+   * 但**取消接口本身可能不生效**（测试替身、某些 polyfill），那时帧还会来。
+   * 所以 `tick()` 自己再查一次「队列空不空」——空就什么都不做。
+   * 这条是被 `tests/chat-sse.test.ts` 的 flush 用例逼出来的。
+   */
+  private tickGuard(): boolean {
+    return !this.disposed && this.queue.length > 0;
+  }
+
+  /** 放弃：还没吐的字全部丢掉（卸载时用，避免 setState 到已卸载组件） */
+  dispose(): void {
+    this.cancelFrame();
+    this.disposed = true;
+    this.queue = "";
+  }
+
+  /** 还有多少字没吐（测试 / 调试用） */
+  get pending(): number {
+    return this.queue.length;
+  }
+
+  private arm(): void {
+    if (this.handle !== null || this.disposed) return;
+    this.handle = this.hooks.schedule(() => {
+      this.handle = null;
+      this.tick();
+    });
+  }
+
+  private cancelFrame(): void {
+    if (this.handle !== null) {
+      this.hooks.cancel(this.handle);
+      this.handle = null;
+    }
+  }
+
+  private tick(): void {
+    // 见 tickGuard 的注释：不信任「取消一定生效」，队列空就当这一帧作废
+    if (!this.tickGuard()) return;
+    const n = Math.min(this.hooks.charsPerFrame ?? DEFAULT_CHARS_PER_FRAME, this.queue.length);
+    // 按**码点**切，不按 UTF-16 码元切：否则 emoji / 生僻字会被劈成半个，
+    // 显示成 �。和 chatLimits 的 chatTitleFrom 用的是同一套处理。
+    const chars = Array.from(this.queue);
+    const piece = chars.slice(0, n).join("");
+    this.queue = chars.slice(n).join("");
+    if (piece) this.hooks.onTick(piece);
+    // 还有剩余就继续排下一帧
+    if (this.queue) this.arm();
+  }
+
+  private emitAll(): void {
+    if (!this.queue) return;
+    const rest = this.queue;
+    this.queue = "";
+    this.hooks.onTick(rest);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* 4. SSE 解析                                                         */
 /* ------------------------------------------------------------------ */
 

@@ -35,10 +35,13 @@ import {
   shouldSkipHighlight,
 } from "../src/app/chat/markdownPipeline";
 import {
+  DEFAULT_CATCH_UP_THRESHOLD,
+  DEFAULT_CHARS_PER_FRAME,
   DeltaBuffer,
   LEGACY_HISTORY_KEY,
   MODEL_KEY,
   SSELineParser,
+  TypewriterBuffer,
   buildOutgoing,
   clearLegacyHistory,
   describeFailure,
@@ -920,5 +923,108 @@ describe("normalizeStoredMessages：界面上不显示 system 气泡", () => {
       ["user", "assistant"],
       "system 不该出现在消息列表里",
     );
+  });
+});
+
+/* ================================================================== */
+/* TypewriterBuffer：上游成块推送 → 摊平成一个字一个字                  */
+/* ================================================================== */
+
+describe("TypewriterBuffer：把上游的「一块」摊成「逐字」", () => {
+  /** 手动驱动的帧调度器：不自动跑，测试自己决定什么时候「下一帧」 */
+  function manualFrames() {
+    // 用手柄 -> 回调的 Map，让 cancel 像真浏览器一样真的能取消
+    const queue = new Map<number, () => void>();
+    let next = 1;
+    return {
+      schedule: (fn: () => void) => {
+        const h = next++;
+        queue.set(h, fn);
+        return h;
+      },
+      cancel: (h: number) => {
+        queue.delete(h);
+      },
+      /** 跑最早那一帧 */
+      tick: () => {
+        const first = queue.entries().next();
+        if (first.done) return;
+        const [h, fn] = first.value;
+        queue.delete(h);
+        fn();
+      },
+      pendingFrames: () => queue.size,
+    };
+  }
+
+  it("一次收到一大块 → 每帧只吐 charsPerFrame 个字", () => {
+    const frames = manualFrames();
+    const out: string[] = [];
+    const tw = new TypewriterBuffer({ ...frames, onTick: (p) => out.push(p), charsPerFrame: 3 });
+    tw.push("一二三四五六七八九十");
+    assert.equal(out.length, 0, "push 本身不该立刻吐");
+    frames.tick();
+    assert.equal(out.join(""), "一二三");
+    frames.tick();
+    assert.equal(out.join(""), "一二三四五六");
+    assert.equal(tw.pending, 4);
+  });
+
+  it("默认每帧 3 个字、追平阈值 200 字（常量没被改坏）", () => {
+    assert.equal(DEFAULT_CHARS_PER_FRAME, 3);
+    assert.equal(DEFAULT_CATCH_UP_THRESHOLD, 200);
+  });
+
+  it("积压超过阈值 → 直接一次吐完（不能让用户等一个已答完的回答）", () => {
+    const frames = manualFrames();
+    const out: string[] = [];
+    const tw = new TypewriterBuffer({
+      ...frames,
+      onTick: (p) => out.push(p),
+      catchUpThreshold: 10,
+    });
+    tw.push("x".repeat(11));
+    assert.equal(out.join(""), "x".repeat(11), "超过阈值应当立刻追平");
+    assert.equal(tw.pending, 0);
+  });
+
+  it("flush：立刻吐完剩余，且之后不再排帧", () => {
+    const frames = manualFrames();
+    const out: string[] = [];
+    const tw = new TypewriterBuffer({ ...frames, onTick: (p) => out.push(p), charsPerFrame: 2 });
+    tw.push("abcdef");
+    frames.tick(); // abc -> 吐 ab
+    assert.equal(out.join(""), "ab");
+    tw.flush();
+    assert.equal(out.join(""), "abcdef");
+    assert.equal(frames.pendingFrames(), 0, "flush 之后不该再有排队的帧");
+  });
+
+  it("按码点切，不把 emoji 劈成半个", () => {
+    const frames = manualFrames();
+    const out: string[] = [];
+    const tw = new TypewriterBuffer({ ...frames, onTick: (p) => out.push(p), charsPerFrame: 1 });
+    tw.push("😀😀😀");
+    frames.tick();
+    assert.equal(out[0], "😀", "不能吐出代理对的一半");
+    assert.ok(!out[0]!.includes("\uFFFD"));
+  });
+
+  it("dispose：丢掉还没吐的字，之后 push 无效", () => {
+    const frames = manualFrames();
+    const out: string[] = [];
+    const tw = new TypewriterBuffer({ ...frames, onTick: (p) => out.push(p), charsPerFrame: 1 });
+    tw.push("abcdef");
+    tw.dispose();
+    tw.push("后面来的");
+    assert.equal(out.length, 0, "dispose 之后一个字都不该吐");
+    assert.equal(tw.pending, 0);
+  });
+
+  it("空串 push 不排帧", () => {
+    const frames = manualFrames();
+    const tw = new TypewriterBuffer({ ...frames, onTick: () => {}, charsPerFrame: 3 });
+    tw.push("");
+    assert.equal(frames.pendingFrames(), 0);
   });
 });

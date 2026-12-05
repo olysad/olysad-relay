@@ -619,19 +619,6 @@ export async function forward(
   // 截断在 `truncateErrorBody()` 里统一做（2048 字节），调用点别自己再写一份。
   const errorBody = res.status >= 400 ? await readUpstreamErrorBody(res) : null;
 
-  // 上游错误正文（2026-12-05，TECH-DEBT.md A5 第 1 项）。
-  //
-  // **只有 status >= 400 才读，而且只读这一次。** 成功路径完全不碰：
-  // 流式成功要交给 `teeForUsage`，非流式成功马上 `arrayBuffer()`，
-  // 任何一次多余的读取都会得到 `Body is unusable`。
-  //
-  // 读法：先 `clone()` 再 `text()`。clone 出来的流和原流互不影响，
-  // 所以这条既不破坏上面两种成功路径，也不会让上游连接多挂一份——
-  // 读完之后克隆流自己就结束了。
-  //
-  // 失败（远程已关、解码异常等）一律当「没有正文」：观测能力是锦上添花，
-  // **绝不能因为读错误正文失败而改变这次转发的返回值**。
-
   if (streamed) {
     const { response, sniffDone } = teeForUsage(res);
     // 流式调用无条件记一行：哪怕上游没回 usage，这次调用也要出现在控制台上，

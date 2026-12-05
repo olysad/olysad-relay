@@ -13,6 +13,7 @@ import {
 } from "./api";
 import {
   DeltaBuffer,
+  TypewriterBuffer,
   buildOutgoing,
   clearLegacyHistory,
   loadRememberedModel,
@@ -511,15 +512,37 @@ export default function ChatClient({ username }: Props) {
       cancel: (h) =>
         typeof cancelAnimationFrame === "function" ? cancelAnimationFrame(h) : clearTimeout(h),
       onCommit: (piece) => {
-        // `piece` 是「这段时间攒下的增量」，接到已经显示的回答尾部。
-        // 用函数式更新：拿到的一定是最新的 state，不会因为闭包旧值丢字。
+        /*
+         * ⚠️ 不要直接 setLive（2026-12-05 线上实测后改的）。
+         *
+         * 实测发现上游**不是逐 token 推**的：deepseek-v4-flash 整段一行发完，
+         * deepseek-v4.1-flash 单块 17KB，glm-5.3 单块 35KB。
+         * 直接接到界面上就是「憋一会儿，蹦一大段」——用户反馈的正是这个。
+         *
+         * 所以交给 TypewriterBuffer 摊平：它把已收到的字按每帧 3 个吐出来，
+         * 积压超过 200 字就直接追平（不能让用户等一个已经答完的回答）。
+         */
+        typewriter.push(piece);
+      },
+    });
+    deltaRef.current = buffer;
+
+    // 匀速播出：DeltaBuffer 合帧之后，再摊平成「一个字一个字」的效果
+    const typewriter = new TypewriterBuffer({
+      schedule: (fn) =>
+        typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame(fn)
+          : (setTimeout(fn, 16) as unknown as number),
+      cancel: (h) =>
+        typeof cancelAnimationFrame === "function" ? cancelAnimationFrame(h) : clearTimeout(h),
+      onTick: (piece) => {
+        // 用函数式更新：拿到的一定是最新的 state，不会因为闭包旧值丢字
         setLive((prev) => {
           if (!prev) return prev;
           return { text: prev.text + piece };
         });
       },
     });
-    deltaRef.current = buffer;
 
     let streamed = "";
     let failed: ChatFailure | null = null;
@@ -540,8 +563,10 @@ export default function ChatClient({ username }: Props) {
         },
       });
 
-      // 先把缓冲里剩下的交出去（收尾不能拖一帧），再处理失败
+      // 先把缓冲里剩下的交出去（收尾不能拖一帧），再处理失败。
+      // typewriter 也要 flush：流结束不能还在假播。
       buffer.flush();
+      typewriter.flush();
       landedChatId = result.chatId;
       truncated = result.warnings.truncated;
       notSaved = result.warnings.notSaved;
@@ -549,11 +574,13 @@ export default function ChatClient({ username }: Props) {
     } catch (e) {
       // 只有 AbortError 会走到这里（点「停止」）
       buffer.flush();
+      typewriter.flush();
       if (!(e instanceof DOMException && e.name === "AbortError")) {
         failed = { kind: "error", text: e instanceof Error ? e.message : "请求失败" };
       }
     } finally {
       buffer.dispose();
+      typewriter.dispose();
       if (deltaRef.current === buffer) deltaRef.current = null;
       abortRef.current = null;
       setBusy(false);
@@ -1002,7 +1029,13 @@ function MessageBubbleImpl({ role, content, note, streaming }: BubbleProps) {
           {content && (
             <div className="ch-bubble">
               {/* 只渲染 assistant 的 Markdown；用户输入保持纯文本（E1 第 4 个坑） */}
-              {isAssistant ? <Markdown source={content} /> : <div className="ch-plaintext">{content}</div>}
+              {isAssistant ? (
+                // streaming 传给 Markdown：流式中把「已定型部分」和「正在长的最后一块」
+                // 分开渲染，避免每帧重解析整段（见 Markdown.tsx 的「流式拆段」注释）
+                <Markdown source={content} streaming={streaming} />
+              ) : (
+                <div className="ch-plaintext">{content}</div>
+              )}
               {streaming && <span className="ch-caret" aria-hidden />}
             </div>
           )}

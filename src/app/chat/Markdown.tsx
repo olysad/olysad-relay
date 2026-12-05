@@ -209,33 +209,89 @@ function readLangLabel(children: React.ReactNode): string {
 const componentsWithCode: Components = { ...components, pre: preWithLang };
 
 /**
+ * ⚠️ `remarkPlugins` / `rehypePlugins` **必须是模块级常量**，不能写成内联数组字面量。
+ *
+ * 这一条直接决定流式是否流畅（2026-12-05 用户反馈「一下子全爆出来」时查出来的）：
+ * `react-markdown` 每次 render 都会拿这份 props 去构建 pipeline。写成
+ * `remarkPlugins={[remarkGfm]}` 的话**每次 render 都是新数组引用**，
+ * react-markdown 里按依赖判断的 memo 全部失效，于是每帧都重建整条 unified 管线、
+ * 重新解析整段 Markdown、重新跑一遍 highlight。实测每帧 5–7ms，
+ * 带代码块时 32ms（`/tmp` 下的 benchmark，见 HISTORY.md）——一帧 16ms 的预算被吃光，
+ * 浏览器只能隔几帧才画一次，看起来就是「憋一大段一起蹦出来」。
+ *
+ * 常量之后引用稳定，前面的历史气泡和未变化的片段不会被反复重建。
+ */
+const REMARK_PLUGINS: PluggableList = [remarkGfm];
+
+/**
  * Markdown 气泡内容。
  *
  * `memo`：流式时只有最后一条在变，前面的气泡由 `MessageBubble` 的 memo 挡住；
  * 这一层再 memo 一次，挡住「同一条内容因为父组件别的状态变化而被重新解析」的情况
  * ——Markdown 解析 + 高亮都不便宜，没必要为一次滚动重跑。
  */
-function MarkdownImpl({ source }: { source: string }) {
+function MarkdownImpl({ source, streaming = false }: { source: string; streaming?: boolean }) {
   // 超长：退回纯文本。用 `pre-wrap` 的 div，保住换行和空白
   if (source.length > MAX_MARKDOWN_CHARS) {
     return <div className="ch-plaintext">{source}</div>;
   }
+
+  /*
+   * 流式时把「已经写完的部分」和「正在长的那一块」拆开（2026-12-05 加）。
+   *
+   * 为什么：流式每帧都要重渲染，如果每次把**整段**交给 react-markdown，
+   * 解析成本随字数线性增长——4000 字实测 6ms/帧、带代码块 32ms/帧，
+   * 一帧只有 16ms，于是浏览器隔好几帧才画一次，肉眼看就是「憋一大段突然蹦出来」。
+   *
+   * 拆法：找到**最后一个空行**（Markdown 的块级分隔符），它之前的全部内容
+   * 已经定型，交给 Markdown 正常解析；之后的残块（可能是个没写完的代码块、
+   * 半张表格）先按纯文本显示。等它被空行收尾后自然并入前面，重新排版一次。
+   *
+   * 这样每帧真正重新解析的只有「最后那一块」，长度有界，帧耗时基本恒定。
+   *
+   * 代价：最后那一块在写完前是**不带样式**的纯文本。这比整页卡顿好得多，
+   * 而且用户看到的字一个不少、顺序也对。
+   */
+  let settled = source;
+  let tail = "";
+  if (streaming) {
+    const cut = source.lastIndexOf("\n\n");
+    if (cut > 0) {
+      settled = source.slice(0, cut + 2);
+      tail = source.slice(cut + 2);
+    }
+  }
+
   return (
     <div className="ch-md">
-      <ReactMarkdown
-        // 顺序：先 sanitize（白名单），再跳过超大块，最后 highlight（上色）。
-        // 见文件头「管线顺序」；`buildHastPipeline()` 用的是同一组插件。
-        rehypePlugins={SANITIZE_HIGHLIGHT_PLUGINS}
-        // 和测试管线一致：GFM 表格 / 删除线 / 自动链接
-        remarkPlugins={[remarkGfm]}
-        components={componentsWithCode}
-        // 源文里的原始 HTML 直接丢弃，不解析、不显示
-        skipHtml
-      >
-        {source}
-      </ReactMarkdown>
+      <Settled final={!streaming} source={settled} />
+      {tail && <div className="ch-plaintext ch-stream-tail">{tail}</div>}
     </div>
   );
 }
+
+/**
+ * 已定型的那段 Markdown。**单独一个 memo 组件**是关键：
+ * 父组件每帧变的是 `tail`（和一直变长的 `settled`），但这个 memo 只有在
+ * `source` 真的变了才重渲染——而 `source` 只在遇到空行时才变一次，
+ * 不是每帧都变。这就是「帧耗时保持恒定」的落地点。
+ */
+const Settled = memo(function SettledImpl({ source, final }: { source: string; final: boolean }) {
+  void final;
+  return (
+    <ReactMarkdown
+      // 顺序：先 sanitize（白名单），再跳过超大块，最后 highlight（上色）。
+      // 见文件头「管线顺序」；`buildHastPipeline()` 用的是同一组插件。
+      rehypePlugins={SANITIZE_HIGHLIGHT_PLUGINS}
+      // 和测试管线一致：GFM 表格 / 删除线 / 自动链接
+      remarkPlugins={REMARK_PLUGINS}
+      components={componentsWithCode}
+      // 源文里的原始 HTML 直接丢弃，不解析、不显示
+      skipHtml
+    >
+      {source}
+    </ReactMarkdown>
+  );
+});
 
 export const Markdown = memo(MarkdownImpl);

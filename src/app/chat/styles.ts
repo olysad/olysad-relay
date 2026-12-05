@@ -487,11 +487,19 @@ export const chatCss = `
   border-radius: 8px;
   color: #1f2328; font-size: 13px; line-height: 1.4;
   text-decoration: none;
+  /* ⚠️ 必须有：下面的 .chat-item.active .chat-link::before 是 position:absolute，
+     需要一个定位祖先。没有它时它会相对更外层的容器定位，那条竖线就跑到
+     标题文字中间去了（2026-12-05 用户截图报告的「难看的竖线」）。 */
+  position: relative;
 }
 .chat-link:hover { text-decoration: none; }
 .chat-link:focus-visible { outline: 2px solid #4a7dff; outline-offset: -2px; }
+/* 当前会话：左边一条黑边（和 sh-nav 的 aria-current 同一种记号）。
+   用 top/left 明确锚在 .chat-link 的左内边缘，不再靠负 margin 猜——
+   负 margin 在字号 / 行高变化时会漂到文字中间去。 */
 .chat-item.active .chat-link::before {
-  content: ""; display: block; position: absolute; margin: 3px 0 0 -8px;
+  content: ""; position: absolute; top: 50%; left: 0;
+  transform: translateY(-50%);
   width: 3px; height: 18px; border-radius: 2px; background: #1f2328;
 }
 .chat-title {
