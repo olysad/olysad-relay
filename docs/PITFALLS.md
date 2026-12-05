@@ -483,3 +483,31 @@ TypeError: Body is unusable: Body has already been read
   记的是「按这个顺序写」的约定，不是已验证的故障。）
 - **教训**：任何「先检查 body 再转发 body」的中间层，第一行要想到**流能不能读两次**；
   这类 bug 报错信息看起来像框架问题，很容易被误判成 Next 的 bug 去查半天。
+
+### 2026-12-05 · 白名单里的模型名「单价表里有」≠「上游认」
+
+**症状**：网页对话选 `deepseek-v4-flash`，每次都是用户气泡下面挂一个
+「请求失败（HTTP 400）」，没有任何解释。`relay_usage` 里能看到 `status=400`。
+
+**原因**：`relay_pricing`（单价表）是从 **llm24.net 人工抄的**，
+**不是**上游 `api.aihubmix.com` 的模型列表（见 `lib/priceSync.ts` 文件头）。
+两者模型名集合根本不是一回事。录入白名单时只核了单价表，就以为模型可用。
+
+**为什么伤**：「单价表里有价」只证明**我们会算这个模型的钱**，
+不证明**上游肯给我们这个模型**。前者是本地数据，后者只有真发一次请求才知道。
+
+**怎么查**：`relay_usage` 里 `status=eq.200` 且 `model=not.is.null` 的去重模型名，
+就是历史上上游真正接受过的名字：
+```sql
+select distinct model from relay_usage
+ where status = 200 and model is not null order by model;
+```
+新加模型前先在这里找到它，或者真发一次请求试。
+
+**怎么修**：上游不认的名字 → 换名字（去上游确认可用的那个）；
+名字对但查不到单价 → 补 `relay_pricing`。**两个都要满足**。
+
+**界面上的表现**：`/admin`「网页对话模型白名单」保存时**不会报错**，
+因为保存只写库、不验证上游。名字错了要等用户来投诉才知道。
+
+
