@@ -29,6 +29,17 @@ export interface UsageRow {
    * 结算出真实 cost_usd 后要清空，见 meter.ts。
    */
   estimated_usd?: number | null;
+  /**
+   * 上游 4xx/5xx 的响应正文快照（已截断到 2048 字节），**只有错误调用才有**。
+   *
+   * 2026-12-05 新增（migrations/20261216）。存在的唯一理由：让「下一次再出 400
+   * 到底为什么」查得动——上一轮就是因为没存正文，一个错误结论被写进了 5 份文档。
+   *
+   * ⚠️ **只给管理员排查用**：不得进任何响应体、不得展示给普通用户、
+   * 导出前必须先过 `maskSecretsInErrorBody()`（见 upstreamError.ts）。
+   * 截断与脱敏都在 `src/lib/upstreamError.ts`，调用点不要自己写一份。
+   */
+  error_body?: string | null;
 }
 
 /**

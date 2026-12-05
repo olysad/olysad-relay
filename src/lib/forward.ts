@@ -2,6 +2,7 @@ import { after } from "next/server";
 
 import { relayTarget } from "./config";
 import { CHAT_PATH, trackCall } from "./usage";
+import { truncateErrorBody } from "./upstreamError";
 import { teeForUsage, usageFromJson, type SSEUsage } from "./stream";
 import { getUpstreamKey } from "./settings";
 import { getCustomHeaders } from "./headers";
@@ -250,6 +251,20 @@ function searchOf(req: Request): string {
   const nextUrl = (req as { nextUrl?: { search?: string } }).nextUrl;
   if (nextUrl && typeof nextUrl.search === "string") return nextUrl.search;
   return new URL(req.url).search;
+}
+
+/**
+ * 读一次上游坏响应的正文并截断（只给 status >= 400 用）。
+ *
+ * 为什么单独抽出来：调用点只该看见「有 / 没有」，不该看见 clone / text / 截断这些细节。
+ * 失败返回 null 而不是抛——观测能力不能反过来把一次转发搞挂。
+ */
+async function readUpstreamErrorBody(res: Response): Promise<string | null> {
+  try {
+    return truncateErrorBody(await res.clone().text());
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -566,6 +581,9 @@ export async function forward(
         status: 502,
         duration_ms: Date.now() - started,
         streamed: false,
+        // 502 是「连不上上游」，本来就拿不到正文（fetch 就抛了），所以是 null。
+        // 这里显式写 null 是为了让以后有人加分支时看得见「这一格要填」。
+        error_body: null,
       });
       // 上面这行虽然没记金额，但清一次缓存无副作用且与其它写库点保持一致，
       // 避免「刚有调用落库、spentByUser 却还读着 2 秒前的旧值」的窗口期。
@@ -585,6 +603,34 @@ export async function forward(
 
   const ctype = res.headers.get("content-type") ?? "";
   const streamed = ctype.includes("text/event-stream");
+
+  // 上游错误正文（2026-12-05，TECH-DEBT.md A5 第 1 项）。
+  //
+  // **只有 status >= 400 才读，而且只读这一次。** 成功路径完全不碰：
+  // 流式成功要交给 `teeForUsage`，非流式成功马上 `arrayBuffer()`，
+  // 任何一次多余的读取都会得到 `Body is unusable: Body has already been read`。
+  //
+  // 读法：先 `clone()` 再 `text()`。克隆出来的流与原流互不影响，
+  // 所以这条既不破坏上面两种成功路径，也不会让上游连接多挂一份。
+  //
+  // 读取失败（远程已关、解码异常）一律当「没有正文」：观测能力是锦上添花，
+  // **绝不能因为读错误正文失败而改变这次转发的返回值**。
+  //
+  // 截断在 `truncateErrorBody()` 里统一做（2048 字节），调用点别自己再写一份。
+  const errorBody = res.status >= 400 ? await readUpstreamErrorBody(res) : null;
+
+  // 上游错误正文（2026-12-05，TECH-DEBT.md A5 第 1 项）。
+  //
+  // **只有 status >= 400 才读，而且只读这一次。** 成功路径完全不碰：
+  // 流式成功要交给 `teeForUsage`，非流式成功马上 `arrayBuffer()`，
+  // 任何一次多余的读取都会得到 `Body is unusable`。
+  //
+  // 读法：先 `clone()` 再 `text()`。clone 出来的流和原流互不影响，
+  // 所以这条既不破坏上面两种成功路径，也不会让上游连接多挂一份——
+  // 读完之后克隆流自己就结束了。
+  //
+  // 失败（远程已关、解码异常等）一律当「没有正文」：观测能力是锦上添花，
+  // **绝不能因为读错误正文失败而改变这次转发的返回值**。
 
   if (streamed) {
     const { response, sniffDone } = teeForUsage(res);
@@ -617,6 +663,7 @@ export async function forward(
         duration_ms: Date.now() - started,
         streamed: true,
         ...(est != null ? { estimated_usd: est } : {}),
+        ...(errorBody != null ? { error_body: errorBody } : {}),
       });
       // 刚花掉的钱要立刻反映到限额判断里：spentByUser 有 2 秒缓存，不清的话
       // 下一次调用可能还读着旧值，卡在限额边上的账号就能多过一笔。
@@ -657,6 +704,7 @@ export async function forward(
       duration_ms: Date.now() - started,
       streamed: false,
       ...(est != null ? { estimated_usd: est } : {}),
+      ...(errorBody != null ? { error_body: errorBody } : {}),
     });
     // 同上：清掉 spentByUser 的 2 秒缓存，这笔花费下一请求就能看到
     if (userId != null) invalidateSpent(userId);

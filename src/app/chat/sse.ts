@@ -1,21 +1,38 @@
 /**
- * `/chat` 的**纯函数**工具层：SSE 解析、错误分支判定、历史存取。
+ * `/chat` 的**纯函数**工具层：SSE 解析、错误分支判定、增量缓冲、模型记忆。
  *
  * 为什么单独拆一个文件、且不放任何 React / DOM 依赖：
  *  - 这几段是最容易写错、也最难靠肉眼验证的部分（跨 chunk 切开的行、`\r\n`、
- *    `[DONE]`、上游改字段名、localStorage 里是脏数据），单独放能被直接读、
- *    也能在组件之外被推导验证；ChatClient 只负责把它们接到界面上。
+ *    `[DONE]`、上游改字段名、增量按帧合并、localStorage 里是脏数据），单独放能被直接读、
+ *    也能在组件之外被测试（见 `tests/chat-sse.test.ts`）；ChatClient 只负责把它们接到界面上。
  *  - 这个文件和 `api/chat/guard.ts` 是同一个思路：判断归判断，渲染归渲染。
+ *
+ * ## 2026-12-05 重写（V2）
+ *
+ * 1. **对话历史不再存浏览器**（TECH-DEBT A3）：键 `relay-chat-history-v1` 的读写代码整个删掉，
+ *    只剩一个 `clearLegacyHistory()` 在挂载时清掉老用户浏览器里的残留
+ *    （用户 2026-12-05 拍板：旧数据直接丢弃，不迁移、不兜底恢复）。
+ *    现在的历史全部走 `/api/me/chats`（见 `api.ts`）。
+ * 2. **A4 流式卡顿**：新增 `DeltaBuffer`——把上游一堆 delta 攒起来，一帧（`requestAnimationFrame`）
+ *    只交给 React 一次。见 `DeltaBuffer` 的注释。
+ * 3. **A6 模型记忆**：新增 `relay-chat-model-v1` 的存取与白名单校验（`loadRememberedModel` 等）。
  *
  * ## 第一阶段范围（2026-12-05 用户明确）
  *
  * **只做纯文本聊天。** 这里没有任何联网 / 图片 / 附件 / 工具调用的字段或分支：
- * 请求体只有 `{ model, messages }`，`content` 只可能是 `string`，
+ * 请求体只有 `{ model, messages, chatId }`，`content` 只可能是 `string`，
  * 收到的增量也只取纯文本那一份。
  */
 
+/**
+ * 为什么用相对路径而不是 `@/lib/...`：`tests/chat-sse.test.ts` 用
+ * `node --experimental-strip-types` 直接跑这个文件，测试的 resolve 钩子只补扩展名、
+ * 不认 tsconfig 的 `paths` 别名。相对路径两边都能解析，别名只有 Next 能解析。
+ */
+import { chatTitleFrom, MESSAGE_MAX_CHARS } from "../../lib/chatLimits";
+
 /* ------------------------------------------------------------------ */
-/* 1. 消息与历史                                                       */
+/* 1. 消息                                                             */
 /* ------------------------------------------------------------------ */
 
 /**
@@ -30,96 +47,258 @@ export interface ChatMessage {
   content: string;
 }
 
-/** localStorage 的键。带版本号：以后真要做多会话再说，现在只存一条对话线 */
-export const HISTORY_KEY = "relay-chat-history-v1";
-
-/** 单条消息最多存多少字。防止有人往 localstorage 塞进一屏的代码后被浏览器拒写 */
-const STORAGE_MAX_MESSAGES = 200;
-const STORAGE_MAX_CHARS = 200_000;
+/**
+ * 旧版 localStorage 历史的键。**已废弃**（TECH-DEBT A3，2026-12-05）。
+ *
+ * ⚠️ **不要再往这个结构里读写任何东西**。它唯一还留着的作用就是被
+ * `clearLegacyHistory()` 删掉——常量留在 `sse.ts` 里，是为了让「清理残留」这件事
+ * 和原始键名出现在同一个文件，以后谁 grep 到这个键都能看到「已经废弃、只清不写」。
+ */
+export const LEGACY_HISTORY_KEY = "relay-chat-history-v1";
 
 /**
- * 读历史。**任何异常都返回空数组**：localStorage 可能被禁用（隐私模式 / 第三方
- * iframe 里 Safari 会直接抛）、可能存着旧版本格式、也可能是别人塞的乱码。
- * 聊天页最不该做的事就是「因为历史读不出来，整页白屏」。
+ * 用户选过的模型名（A6）。**唯一被允许读写的 localStorage 键**。
  *
- * 校验很严：`role` 必须是三者之一、`content` 必须是 `string`。其它一律丢掉——
- * 特别是**丢掉 `content` 是数组的条目**（旧版本或别的脚本写进去的多模态形状），
- * 免得把它原样发回后端吃一个 400。
+ * 只存一个模型名字符串，不存任何对话内容、不存凭据（本来也没有凭据——
+ * 会话在 httpOnly Cookie 里，JS 读不到）。
  */
-export function loadHistory(storage: Storage | null): ChatMessage[] {
-  if (!storage) return [];
-  let raw: string | null = null;
-  try {
-    raw = storage.getItem(HISTORY_KEY);
-  } catch {
-    return [];
-  }
-  if (!raw) return [];
+export const MODEL_KEY = "relay-chat-model-v1";
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-
-  const out: ChatMessage[] = [];
-  for (const item of parsed) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
-    const m = item as Record<string, unknown>;
-    const role = m.role;
-    const content = m.content;
-    if (role !== "user" && role !== "assistant" && role !== "system") continue;
-    if (typeof content !== "string") continue;
-    out.push({ role, content });
-    if (out.length >= STORAGE_MAX_MESSAGES) break;
-  }
-  return out;
-}
+/** 单条消息最多存多少字（和 `chatLimits.MESSAGE_MAX_CHARS` 同一个数，前端先拦一道） */
+export const MAX_CONTENT_CHARS = MESSAGE_MAX_CHARS;
 
 /**
- * 存历史。**写不进去就算了**（配额满 / 隐私模式），绝不因此打断对话。
+ * 清掉旧版历史（A3 的「删残留」一半）。
  *
- * 只存 `role` + `content` 两个字段：不存模型名、不存时间戳、更不存任何凭据
- * （本来也没有凭据——会话在 httpOnly Cookie 里，JS 读不到）。
+ * 调用时机：`ChatClient` 挂载时调一次。**不读、不判断、不迁移**——
+ * 用户拍板旧数据直接丢弃。读都读不出来（隐私模式里 `localStorage` 一碰就抛）
+ * 也不影响页面：清理失败就失败，聊天照常走服务端。
  *
- * ⚠️ **「不存模型名」目前是个缺口**：用户选的模型没有任何地方记着，
- * 刷新页面会静默回退到白名单第一个（见 TECH-DEBT.md 的 A6）。
- * 修的时候**另起一个键**存选择（如 `relay-chat-model-v1`），
- * **不要**往这里的消息条目上加 `model` 字段——那个结构要留给 A3 的服务端表。
+ * 返回 `true` 表示真的删了/本来就没有；`false` 表示环境不允许（存储被禁用）。
+ * 返回值只给测试和调试看，界面不依赖它。
  */
-export function saveHistory(storage: Storage | null, messages: ChatMessage[]): void {
-  if (!storage) return;
+export function clearLegacyHistory(storage: Storage | null): boolean {
+  if (!storage) return false;
   try {
-    // 超长的对话从头截：用户最近说的话比半小时前的重要，而且从头发送时
-    // 中间截断会让上下文不连续（一问一答对不上），从头截至少是一致的子序列。
-    const keep: ChatMessage[] = [];
-    let chars = 0;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i]!;
-      chars += m.content.length;
-      if (keep.length > 0 && (keep.length >= STORAGE_MAX_MESSAGES || chars > STORAGE_MAX_CHARS)) break;
-      keep.unshift({ role: m.role, content: m.content });
-    }
-    storage.setItem(HISTORY_KEY, JSON.stringify(keep));
+    storage.removeItem(LEGACY_HISTORY_KEY);
+    return true;
   } catch {
-    /* 存不下就算了，不影响这次对话 */
-  }
-}
-
-/** 清空历史。同样吞掉异常（隐私模式里 removeItem 也可能抛） */
-export function clearHistory(storage: Storage | null): void {
-  if (!storage) return;
-  try {
-    storage.removeItem(HISTORY_KEY);
-  } catch {
-    /* 同上 */
+    return false;
   }
 }
 
 /* ------------------------------------------------------------------ */
-/* 2. SSE 解析                                                         */
+/* 2. 模型记忆（A6）                                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 读「上次选的模型」，并**校验它仍然在允许发送的名单里**。
+ *
+ * 三条规则（TECH-DEBT A6 的修法 2）：
+ *   1. 存的是非空字符串才认；
+ *   2. 必须仍在 `models` 里——管理员改了白名单后，不能让下拉框停在一个
+ *      **已经不允许发送**的值上（选中它发出去只会吃 400 `model not allowed`）；
+ *   3. 任何一步不满足都返回 `null`，由调用方回退到名单第一个。
+ *
+ * `models` 为空时**恒返回 null**：没有可选范围，记忆没有意义。
+ *
+ * 读不出（禁用 / 脏数据 / 抛异常）一律 `null`，绝不让它挡住页面。
+ */
+export function loadRememberedModel(storage: Storage | null, models: readonly string[]): string | null {
+  if (!storage || models.length === 0) return null;
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(MODEL_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  const name = raw.trim();
+  if (!name) return null;
+  // 只认名单里的原样名字（不做大小写/空格归一：白名单是精确匹配，见 modelWhitelist.ts）
+  return models.includes(name) ? name : null;
+}
+
+/** 记住模型选择。写不进去就算了（配额满 / 隐私模式），绝不因此打断对话 */
+export function rememberModel(storage: Storage | null, model: string): void {
+  if (!storage) return;
+  const name = model.trim();
+  if (!name) return;
+  try {
+    storage.setItem(MODEL_KEY, name);
+  } catch {
+    /* 存不下就算了；下次挂载会回退到名单第一个 */
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. 增量缓冲（A4）                                                   */
+/* ------------------------------------------------------------------ */
+
+/** 一次「提交」要干的事：把攒好的增量交给回调 */
+export interface DeltaBufferHooks {
+  /** 一帧内攒下的增量，**一次性**交出来（空串不会调） */
+  onCommit: (accumulated: string) => void;
+  /** 取当前时间戳（毫秒）。默认 `Date.now`；测试里可注入 */
+  now?: () => number;
+  /**
+   * 用「触发刷新」的定时器实现（生产 = `requestAnimationFrame`）。
+   *
+   * ⚠️ 这个钩子签名写成抽象形式是为了能在 Node 里测：React 的状态更新批处理
+   * 不是「同一事件循环内合并」这么简单，所以**不能靠它兜底**，只能显式合并。
+   */
+  schedule: (fn: () => void) => number;
+  /** 取消一个还没触发的定时器（卸载 / 中途放弃时用） */
+  cancel: (handle: number) => void;
+}
+
+/**
+ * 把上游一串 delta **按帧合并**后再交给 React。
+ *
+ * ## 为什么需要它（TECH-DEBT A4）
+ *
+ * 上游 SSE 按 token 推，一个 800 字的回答 ≈ 800 次 `setMessages`。
+ * 「React 会把多次更新合成一次渲染」这个假设**不成立**——自动批处理只合并
+ * **同一个任务 / 同一个事件处理函数里**的更新，而每个网络 chunk 到达是独立任务，
+ * `read()` 的 `await` 之后又是一次全新的微任务，合并不了。于是 800 次 setState
+ * ≈ 800 次渲染 + 800 次布局，手机上直接掉帧。
+ *
+ * 这里的做法：
+ *   - `push()` 只往缓冲里拼字符串，**如果没有已排队的帧就排一个**；
+ *   - 帧触发时把这段时间攒下的全部拿出来，**只调一次** `onCommit`；
+ *   - `flush()` 立刻结算（流结束时用：不能让最后一截等下一帧，否则收尾会拖一帧）；
+ *   - 标签页在后台时 rAF 根本不跑，那时 `push()` 发现「距上次结算超过 `STALL_MS`」
+ *     就**直接同步结算**一次，避免缓冲在没人消费的情况下无限增长。
+ *     一次内容很多的回答（远超 `STALL_MS` 才读完）会因此多结算几次，但那是
+ *     「后台标签页」这个本来就不需要流畅的场景，宁可多刷几次也不漏字。
+ *
+ * 一个细节：`onCommit` 收到的不是「这一帧新增的部分」而是**这段时间攒的全部**，
+ * 由调用方自己决定是追加还是替换（ChatClient 里是拼到全文尾部）。
+ * 这样即使某一帧被丢、`flush` 提前结算，也不会漏字。
+ */
+/** rAF 被节流超过这么久没消费，就同步结算一次（见 `DeltaBuffer.STALL_MS`） */
+const STALL_STALL_MS = 2000;
+
+export class DeltaBuffer {
+  private buf = "";
+  /** 已经排队、还没触发的帧句柄（null = 当前没有排队的帧） */
+  private handle: number | null = null;
+  /** 当前排队的那一帧是什么时候排的（毫秒时间戳）；没有排队的帧时为 null */
+  private armedAt: number | null = null;
+  private lastCommit = 0;
+  private disposed = false;
+
+  private readonly hooks: DeltaBufferHooks;
+
+  /**
+   * 显式赋值而不是构造函数参数属性（`private readonly hooks: ...`）：
+   * 参数属性是 **TS 独有语法**，`node --experimental-strip-types` 只做类型擦除、
+   * 遇到它直接抛 `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`——那样这个类就没法在
+   * `tests/chat-sse.test.ts` 里跑。测试要能跑，就别用参数属性。
+   */
+  constructor(hooks: DeltaBufferHooks) {
+    this.hooks = hooks;
+    this.lastCommit = (hooks.now ?? Date.now)();
+  }
+
+  /**
+   * 距上次提交超过这么久还没消费，就同步结算（后台标签页 rAF 不跑时的兜底）。
+   *
+   * ⚠️ 是 `getter` 转发到模块常量，**不是** `static readonly STALL_MS = 2000`：
+   * 字段初始化器属于「类字段」，`node --experimental-strip-types` 只做类型擦除时
+   * 会把它**静默丢掉**，于是运行期 `DeltaBuffer.STALL_MS` 是 undefined、
+   * 兜底判断 `now - armedAt >= undefined` 永远为 false——A4 的兜底就悄悄失效了，
+   * 而测试是在 Node 里跑的，必须能看见真值。模块常量没有这个问题。
+   */
+  static get STALL_MS(): number {
+    return STALL_STALL_MS;
+  }
+
+  /** 收一段增量。**不返回任何东西**：结算由帧驱动 */
+  push(piece: string): void {
+    if (this.disposed || !piece) return;
+    this.buf += piece;
+
+    const now = (this.hooks.now ?? Date.now)();
+    /*
+     * ⚠️ 顺序：**先判断停顿，再看有没有排队的帧**。
+     *
+     * 「有排队的帧」正是停顿的症状（帧排了但迟迟不执行）。如果按
+     * 「handle 非空就直接 return」先短路，后台标签页里 rAF 不跑的时候
+     * 缓冲会一路堆到整个回答结束才交一次——兜底等于没写。
+     * （这个顺序错误是 `tests/chat-sse.test.ts` 的 staleness 用例抓出来的。）
+     */
+    /*
+     * 兜底判断用「**已经排队的这一帧是什么时候排的**」（`armedAt`），
+     * 不是「上次提交是什么时候」。
+     *
+     * 为什么不能用 lastCommit：后台标签页里 rAF 的回调可能在很久之后才**迟到执行**，
+     * 它一跑就把 lastCommit 刷新成「刚刚」，于是「这一帧已经卡了 3 秒」这个事实
+     * 被抹掉了，缓冲会继续堆到下一次 rAF——恰恰是兜底要救的情况。
+     * armedAt 记录的是「这一帧的承诺时间」，迟到执行不会改它。
+     *
+     * ⚠️ `armedAt = null` 必须在判断**之前**：兜底结算之后要立刻排一个新帧，
+     * 而这时 handle 还是 null；如果 armedAt 留在旧值，下一次 push 会立刻
+     * 再次判定「卡了」→ 每一段增量都同步结算，帧合并就失效了。
+     */
+    if (this.armedAt !== null && now - this.armedAt >= STALL_STALL_MS) {
+      /*
+       * 后台标签页 / rAF 被节流：这一帧指望不上了，**先结算已攒下的**再 return。
+       * `armedAt = null` 必须在判断之后、结算之前：后面若还有增量进来，
+       * 会因为 handle 仍非空而走不到这里（等 flush 或流结束统一结算）。
+       */
+      this.armedAt = null;
+      this.commit();
+      return;
+    }
+    // 已经有排队的帧：等它执行就够了（这一帧会把缓冲一次全交出去）
+    if (this.handle !== null) return;
+
+    this.armedAt = now;
+    this.handle = this.hooks.schedule(() => {
+      this.handle = null;
+      this.armedAt = null;
+      this.commit();
+    });
+  }
+
+  /** 立刻结算缓冲区；没有东西就什么都不做（不会调 `onCommit("")`） */
+  flush(): void {
+    if (this.disposed) return;
+    if (this.handle !== null) {
+      this.hooks.cancel(this.handle);
+      this.handle = null;
+      this.armedAt = null;
+    }
+    this.commit();
+  }
+
+  /** 卸载 / 放弃：丢掉还没结算的增量，之后 `push` 全部无效 */
+  dispose(): void {
+    if (this.handle !== null) {
+      this.hooks.cancel(this.handle);
+      this.handle = null;
+      this.armedAt = null;
+    }
+    this.disposed = true;
+    this.buf = "";
+  }
+
+  /** 缓冲里还有没有没交出去的字（测试与调试用） */
+  get pending(): number {
+    return this.buf.length;
+  }
+
+  private commit(): void {
+    const out = this.buf;
+    this.buf = "";
+    this.lastCommit = (this.hooks.now ?? Date.now)();
+    if (out) this.hooks.onCommit(out);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. SSE 解析                                                         */
 /* ------------------------------------------------------------------ */
 
 /**
@@ -243,7 +422,7 @@ export class SSELineParser {
 }
 
 /* ------------------------------------------------------------------ */
-/* 3. 错误分支                                                         */
+/* 5. 错误分支                                                         */
 /* ------------------------------------------------------------------ */
 
 /** 接口约定的错误体：`{ error: 稳定标识, detail: 给用户看的中文 }` */
@@ -376,4 +555,115 @@ export function textFromCompletionJson(obj: unknown): string {
   }
 
   return "";
+}
+
+/* ------------------------------------------------------------------ */
+/* 6. 会话存储的辅助（契约 3.x）                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 解析响应头 `x-chat-id`（契约 3.5）。
+ *
+ * 规则：
+ *   - 缺头 / 空串 → `null`（= **这一轮没存上**，前端据此提示「刷新后会消失」）；
+ *   - 不是正整数 → `null`（同理当没存上，但别把脏字符串塞进状态里）；
+ *   - `> Number.MAX_SAFE_INTEGER` → `null`（bigserial 不会到这个量级，
+ *     真到了说明这个头不可信）。
+ *
+ * ⚠️ 这个值**只当 id 用**，绝不拼进 DOM 文本或 HTML。
+ */
+export function parseChatIdHeader(raw: string | null | undefined): number | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
+  return n;
+}
+
+/**
+ * 解析响应头 `x-chat-truncated`：被裁掉的历史条数。
+ *
+ * 缺头 / 空串 / 不是数字 → `0`（契约：`0` 或省略 = 没裁）。
+ * 负数同样归 0；超大的数字原样返回（界面只显示「N 条」，不做运算）。
+ */
+export function parseTruncatedHeader(raw: string | null | undefined): number {
+  if (typeof raw !== "string") return 0;
+  const s = raw.trim();
+  if (!/^\d+$/.test(s)) return 0;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
+
+/**
+ * 把库里读回来的消息（`GET /api/me/chats/[id]`）洗成前端认识的形状。
+ *
+ * 只认 `user` / `assistant` 两种角色：
+ *   - **`system` 不显示**：它是拼给上游的人格 / 规则，不是用户和 AI 的对话；
+ *   - `content` 必须是 string，其它（数组、null、对象）一律丢——
+ *     发给上游时 `guard.ts` 会因为类型不对直接 400，留在界面上只会变成一个空气泡；
+ *   - 空内容的条目也丢（历史上失败轮次可能留下过空 assistant）。
+ *
+ * 不做条数截断：**显示的是全部历史，发给上游的才是裁过的**。
+ * 裁多少由服务端按 `chatLimits` 决定，并通过 `x-chat-truncated` 告诉前端。
+ */
+export function normalizeStoredMessages(raw: unknown): ChatMessage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatMessage[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const m = item as Record<string, unknown>;
+    const role = m.role;
+    const content = m.content;
+    if (role !== "user" && role !== "assistant") continue;
+    if (typeof content !== "string" || content === "") continue;
+    out.push({ role, content });
+  }
+  return out;
+}
+
+/**
+ * 给一条消息拍「这一轮上下文」快照，用来算发出的 payload。
+ *
+ * 为什么单独一个函数：**发出去的消息列表必须和界面上显示的有确定的对应关系**，
+ * 中间不能夹着空气泡（正在流式的最后一条）、也不能夹着被丢弃的错误占位。
+ * 调用方传入「用户那句 + 之前完整的对话」时，这里只做清洗和长度上限，
+ * 不做裁剪（裁剪是服务端 `trimHistory` 的事，前端不能自己裁——
+ * 前端裁了就没法告诉用户「被裁了 N 条」）。
+ *
+ * ## ⚠️ 前端**不发** system（2026-12-05 定）
+ *
+ * 默认 system prompt 由**服务端 `/api/chat` 注入**（常量在 `src/lib/chatLimits.ts`，
+ * 注入顺序在 `trimHistory` 之前，`sent_payload` 里也会包含它）。前端这里
+ * **主动剔掉所有 system**，理由有三：
+ *   1. 双份：前端塞一条、服务端再判断「已经有了就不加」——看着没问题，
+ *      但两处的文案一旦不同步，线上行为就会随「谁先到」而变；
+ *   2. 不可信：system 是「AI 的人格 / 规则」，必须由服务端决定，不能让浏览器端拼；
+ *   3. 界面上用户也从来看不到 system（`normalizeStoredMessages` 同样把它滤掉）。
+ *
+ * 单条超过 `MAX_CONTENT_CHARS` 的**保留**（那是用户真发出去的东西，
+ * 截了会让这一轮的上下文和账单对不上；长度在输入框那里先拦）。
+ */
+export function buildOutgoing(history: ChatMessage[], text: string): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  for (const m of history) {
+    if (m.role === "system") continue;
+    if (typeof m.content !== "string" || m.content === "") continue;
+    out.push({ role: m.role, content: m.content });
+  }
+  out.push({ role: "user", content: text });
+  return out;
+}
+
+/**
+ * 侧边栏列表项的标题：库里可能没有标题（`title` 为 null / 空串）。
+ *
+ * 兜底**不自己截字符**，而是走 `chatLimits.chatTitleFrom`（同一套宽度规则，
+ * 免得侧边栏里一个标题长得能撑破一行）。
+ */
+export function displayTitle(title: unknown, fallback = "新对话"): string {
+  if (typeof title !== "string") return fallback;
+  const t = title.trim();
+  if (!t) return fallback;
+  return chatTitleFrom(t);
 }

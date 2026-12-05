@@ -39,7 +39,13 @@ export type AuditAction =
   | "afdian.order_created"
   | "afdian.order_credited"
   | "afdian.order_cancelled"
-  | "afdian.order_deleted";
+  | "afdian.order_deleted"
+  /**
+   * 用户删自己的网页对话。**硬删**（2026-12-05 用户拍板），删了没有转储。
+   * 记这条是因为「用户索要删除权」时服务端要能自证删过——
+   * 审计表只记「谁在什么时候删了哪个会话」，**不记对话内容**。
+   */
+  | "chat.delete";
 
 /**
  * 全部合法动作。两个用途：
@@ -68,6 +74,7 @@ export const AUDIT_ACTIONS: readonly AuditAction[] = [
   "afdian.order_credited",
   "afdian.order_cancelled",
   "afdian.order_deleted",
+  "chat.delete",
 ];
 
 /** 判断一个字符串是不是白名单里的动作（审计查询的 ?action= 用它） */

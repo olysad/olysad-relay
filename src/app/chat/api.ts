@@ -1,37 +1,47 @@
 /**
- * `/chat` 的请求层：调后端三个接口，把「读流」这件麻烦事收在这里。
+ * `/chat` 的请求层：调后端接口，把「读流」和「读写会话」这两件麻烦事收在这里。
  *
  * ## 为什么单拆一层
  *
- * `ChatClient` 里有加载 / 生成 / 错误 / 滚动等一堆界面状态，如果再把
- * `res.body.getReader()`、`TextDecoder`、分片拼行塞进去，它会变成一团。
- * 这里只回答三件事：「现在有哪些模型」「发送后到了什么增量」「这次为什么失败」。
+ * `ChatClient` 里有加载 / 生成 / 错误 / 滚动 / 会话列表等一堆界面状态，如果再把
+ * `res.body.getReader()`、`TextDecoder`、分片拼行、二次确认塞进去，它会变成一团。
+ * 这里只回答四件事：「现在有哪些模型」「发送后到了什么增量」「这次为什么失败」
+ * 「我的会话列表长什么样」。
  *
- * ## 三个接口（都不是我写的，契约见各路由文件头）
+ * ## 五个接口（契约见 `docs/CHAT-V2-CONTRACT.md` 第 3 节，都不是这里定的）
  *
- *   GET  /api/me/models  → { models: string[], open: boolean }
- *   GET  /api/me/quota   → { limit, spent, remaining, percent, over }
- *   POST /api/chat       → SSE（text/event-stream）或普通 JSON
+ *   GET    /api/me/models         → { models: string[], open: boolean }
+ *   GET    /api/me/quota          → { limit, spent, remaining, percent, over }
+ *   POST   /api/chat              → SSE（text/event-stream）或普通 JSON + 响应头
+ *   GET    /api/me/chats          → { chats: ChatSummary[] }
+ *   POST   /api/me/chats          → 201 { chat: ChatSummary }
+ *   GET    /api/me/chats/[id]     → { chat: { ...ChatSummary, messages } }
+ *   DELETE /api/me/chats/[id]     → { ok: true }     ← **硬删**
  *
  * ## 一个都不带凭据
  *
  * 会话是 httpOnly Cookie，同源 fetch 默认就带着。这里**不读、不写、不存任何 key**——
  * 网页版本来就没有 key（`api/chat/route.ts` 文件头：`keyId` 恒为 null）。
  *
- * ## 第一阶段范围
+ * ## 2026-12-05 V2 改了什么
  *
- * 请求体**只有** `{ model, messages }`。没有 `tools` / `search` / `extra_body`
- * （后端 `guard.ts` 见到这些字段直接 400），也没有图片相关内容：
- * 每条消息的 `content` 只可能是 `string`。
+ * - `POST /api/chat` 的 body 多了可选 `chatId`，响应多了两个头 `x-chat-id` / `x-chat-truncated`
+ *   （契约 3.5）。**SSE body 仍然是原样透传**，头是唯一的新信息渠道。
+ * - `messages` 不再是「全量重发」：现在是**这一轮**的消息（用户刚说的那句 + 需要的上下文由
+ *   服务端按 `chatId` 自己拼），前端只负责把「用户这一句」和「界面上已有的对话」发出去。
  */
 import {
   SSELineParser,
   describeFailure,
+  normalizeStoredMessages,
+  parseChatIdHeader,
+  parseTruncatedHeader,
   textFromCompletionJson,
   type ApiErrorBody,
   type ChatFailure,
   type ChatMessage,
 } from "./sse";
+import { MESSAGE_MAX_CHARS } from "../../lib/chatLimits";
 
 /** 模型清单。`open = models.length > 0`，由后端算好，前端不自己推 */
 export interface ModelsInfo {
@@ -50,6 +60,20 @@ export interface QuotaInfo {
   over: boolean;
 }
 
+/** 会话列表项（契约 3.1） */
+export interface ChatSummary {
+  id: number;
+  title: string;
+  model: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+/** 一个会话的全部内容（契约 3.3）。`messages` 已经洗成前端认识的形状 */
+export interface ChatDetail extends ChatSummary {
+  messages: ChatMessage[];
+}
+
 /** 401 的标记：调用方据此跳登录页 */
 export class UnauthorizedError extends Error {
   constructor() {
@@ -58,9 +82,17 @@ export class UnauthorizedError extends Error {
   }
 }
 
-/** 带「要不要去充值」标记的失败，方便界面在气泡下方挂一个 /orders 链接 */
-export interface SendFailure {
-  failure: ChatFailure;
+/**
+ * 会话接口的 404：**「不存在」和「不是你的」在这里是同一个东西**（契约 3.1–3.4）。
+ *
+ * 前端不区分这两者，也不该试图区分——区分就等于帮攻击者探测 id 是否存在。
+ * 界面上统一显示成「会话不存在或已删除」。
+ */
+export class ChatNotFoundError extends Error {
+  constructor() {
+    super("会话不存在或已删除");
+    this.name = "ChatNotFoundError";
+  }
 }
 
 /**
@@ -88,6 +120,54 @@ function networkMessage(e: unknown): string {
   if (e instanceof TypeError) return "网络错误，检查一下连接再试";
   const msg = e instanceof Error ? e.message : String(e);
   return msg || "请求失败";
+}
+
+/**
+ * 会话接口的统一请求器：管好 401 / 404 的语义，其余交给调用方。
+ *
+ * - 401 → 抛 `UnauthorizedError`（调用方跳登录页）；
+ * - 404 → 抛 `ChatNotFoundError`（界面统一文案）；
+ * - 其它非 2xx → 抛普通 Error，消息取后端的 `detail`，没有就用调用方给的兜底文案。
+ *
+ * `no-store`：会话列表 / 详情每次都要新的，浏览器缓存拿着一个删过的会话等于死链。
+ */
+async function chatRequest(
+  path: string,
+  init: { method: string; body?: unknown; fallback: string; signal?: AbortSignal },
+): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: init.method,
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: init.body === undefined
+        ? { accept: "application/json" }
+        : { accept: "application/json", "content-type": "application/json" },
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      signal: init.signal,
+    });
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") throw e;
+    throw new Error(networkMessage(e));
+  }
+
+  if (res.status === 401) throw new UnauthorizedError();
+  if (res.status === 404) throw new ChatNotFoundError();
+  if (!res.ok) {
+    const body = await readErrorBody(res);
+    throw new Error(body?.detail || body?.error || init.fallback);
+  }
+  return res;
+}
+
+/** 宽松地读 JSON；读不出来返回 null（调用方按「格式异常」处理） */
+async function readJson(res: Response): Promise<unknown> {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -184,14 +264,148 @@ export async function fetchQuota(): Promise<QuotaInfo> {
 }
 
 /* ------------------------------------------------------------------ */
+/* 会话（契约 3.1–3.4）                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 把后端的会话对象洗成 `ChatSummary`。
+ *
+ * `id` 必须是**正整数**：`bigserial` 从 1 开始，`0` / 负数 / 小数 / 字符串都是脏数据。
+ * 洗不出来就返回 `null`，调用方整条丢掉——宁可少显示一条，
+ * 也不要让一个坏 id 被拼进 URL 去请求（那是拿不可信数据直接拼接口路径）。
+ *
+ * `title` / `model` 允许 null：库里就是可空的（契约第 2 节），
+ * 侧边栏显示用 `displayTitle()` 兜底。
+ */
+function normalizeSummary(raw: unknown): ChatSummary | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const o = raw as Record<string, unknown>;
+  const id = typeof o.id === "number" ? o.id : Number.NaN;
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  return {
+    id,
+    title: typeof o.title === "string" ? o.title : "",
+    model: typeof o.model === "string" && o.model ? o.model : null,
+    created_at: typeof o.created_at === "string" ? o.created_at : null,
+    updated_at: typeof o.updated_at === "string" ? o.updated_at : null,
+  };
+}
+
+/**
+ * 拉会话列表（按 `updated_at desc`，最多 200 条，排序由后端负责，前端不再排）。
+ *
+ * 后端返回的形状不对（不是 `{ chats: [] }`）就抛错，让界面显示「列表读取失败」，
+ * **而不是假装「你没有会话」**——后者会让用户以为历史被删了。
+ */
+export async function fetchChats(signal?: AbortSignal): Promise<ChatSummary[]> {
+  const res = await chatRequest("/api/me/chats", {
+    method: "GET",
+    fallback: "读取对话列表失败",
+    signal,
+  });
+  const data = await readJson(res);
+  const raw = typeof data === "object" && data !== null ? (data as Record<string, unknown>).chats : undefined;
+  if (!Array.isArray(raw)) throw new Error("读取对话列表失败");
+  const out: ChatSummary[] = [];
+  for (const item of raw) {
+    const s = normalizeSummary(item);
+    if (s) out.push(s);
+  }
+  return out;
+}
+
+/**
+ * 新建一个空会话（契约 3.2）。返回新会话的 id 与标题。
+ *
+ * 为什么新建时要先拿 id：第一轮消息发出去时就能带上 `chatId`，
+ * 不必等响应头 `x-chat-id` 回来才把「临时会话」换成真的——
+ * 少一次「临时 id → 真 id」的状态迁移，也就少一类「切走后响应头回来了」的竞态。
+ *
+ * `model` 可以为 null（还没选 / 不想记）。后端不认这个字段也无所谓，它只是提示。
+ */
+export async function createChat(model: string | null, signal?: AbortSignal): Promise<ChatSummary> {
+  const res = await chatRequest("/api/me/chats", {
+    method: "POST",
+    body: { model },
+    fallback: "新建对话失败",
+    signal,
+  });
+  const data = await readJson(res);
+  const raw = typeof data === "object" && data !== null ? (data as Record<string, unknown>).chat : undefined;
+  const chat = normalizeSummary(raw);
+  if (!chat) throw new Error("新建对话失败");
+  return chat;
+}
+
+/**
+ * 读一个会话的全部消息（契约 3.3）。
+ *
+ * 404 抛 `ChatNotFoundError`（不存在 / 不是你的 / 已经删了，前端不区分）。
+ * 消息用 `normalizeStoredMessages` 洗一遍：**system 不显示**、非 string 的 content 丢掉。
+ */
+export async function fetchChat(id: number, signal?: AbortSignal): Promise<ChatDetail> {
+  const res = await chatRequest(`/api/me/chats/${encodeURIComponent(String(id))}`, {
+    method: "GET",
+    fallback: "读取会话失败",
+    signal,
+  });
+  const data = await readJson(res);
+  const raw = typeof data === "object" && data !== null ? (data as Record<string, unknown>).chat : undefined;
+  const chat = normalizeSummary(raw);
+  if (!chat) throw new Error("读取会话失败");
+  const o = raw as Record<string, unknown>;
+  return { ...chat, messages: normalizeStoredMessages(o.messages) };
+}
+
+/**
+ * **硬删**一个会话（契约 3.4）。
+ *
+ * ⚠️ 删了就真的没了：没有回收站、没有转储、消息跟着级联删（用户 2026-12-05 拍板）。
+ * 所以调用方**必须先二次确认**——这个函数本身不弹确认，它只负责发请求。
+ *
+ * 幂等性：删第二次会得到 404（记录真的没了）。调用方据此**把本地状态也删掉**，
+ * 因为结果是一样的（那个 id 已经不存在了）。
+ */
+export async function deleteChat(id: number, signal?: AbortSignal): Promise<void> {
+  await chatRequest(`/api/me/chats/${encodeURIComponent(String(id))}`, {
+    method: "DELETE",
+    fallback: "删除会话失败",
+    signal,
+  });
+}
+
+/* ------------------------------------------------------------------ */
 /* 发送                                                                */
 /* ------------------------------------------------------------------ */
 
-/** 生成过程中回调：`onDelta` 每来一段增量调一次 */
+/** 「这一轮没存上」的原因（界面上只显示一句提示，不打断对话） */
+export interface SendWarnings {
+  /**
+   * 响应头里没有 `x-chat-id`（契约 3.5）：**这一轮没落库**，
+   * 刷新页面就没了。界面显示「这一轮没存上，刷新后会消失」。
+   */
+  notSaved: boolean;
+  /** `x-chat-truncated` > 0：被裁掉的历史条数。界面显示「前面的对话被裁掉了 N 条」 */
+  truncated: number;
+}
+
+/** 生成过程中回调：`onDelta` 每来一段增量调一次（**回调频率由 ChatClient 的帧合并决定**） */
 export interface SendOptions {
+  /** 选中的模型（下拉框的值） */
   model: string;
-  /** **全量**重发：历史 + 这次用户刚说的话，一条不少 */
+  /**
+   * 这一轮的上下文：界面上已有的对话 + 用户刚说的那句（**顺序不能乱**）。
+   *
+   * 和后端 `validateChatBody` 期待的「非空 messages 数组」一致。
+   * 带 `chatId` 时，服务端还会用它自己的存储补齐 / 校验上下文，
+   * 前端这份是「这场对话在用户眼里长什么样」的权威版本。
+   */
   messages: ChatMessage[];
+  /**
+   * 已有会话的 id（契约 3.5）。**省略 = 这是第一轮，让后端新建会话**，
+   * 新 id 从响应头 `x-chat-id` 取。
+   */
+  chatId?: number | null;
   onDelta: (text: string) => void;
   /** 用来中途取消（点「停止」/ 组件卸载）。没传就不支持取消 */
   signal?: AbortSignal;
@@ -200,55 +414,100 @@ export interface SendOptions {
 /**
  * 一次发送的结果。
  *
- *   - `{ ok: true, text }` —— 成功，`text` 是完整回答（流式时是拼起来的全文）；
- *   - `{ ok: false, failure }` —— 失败，`failure` 里是给用户看的话。
+ *   - `{ ok: true, text, chatId, warnings }` —— 成功；
+ *   - `{ ok: false, failure, chatId, warnings }` —— 失败。
  *
- * 失败**不抛异常**：界面要显示成一条可读的提示，而不是让调用方 try/catch 到处传。
- * 只有真正的中断（用户点停止）会抛 `AbortError`，由调用方静默处理。
+ * **失败也带 `chatId` / `warnings`**：上游可能已经 200 之后中途断流，
+ * 那时响应头已经到了、会话也已经建好了，前端得知道这些才能正确刷新侧边栏。
+ *
+ * 失败**不抛异常**（401 除外）：界面要显示成一条可读的提示，而不是让调用方 try/catch 到处传。
+ * 中断（用户点停止）也返回 `{ ok: true }` + 已收到的部分——那是用户自己要停的。
  */
-export type SendResult = { ok: true; text: string } | { ok: false; failure: ChatFailure };
+export type SendResult =
+  | { ok: true; text: string; chatId: number | null; warnings: SendWarnings }
+  | { ok: false; failure: ChatFailure; text: string; chatId: number | null; warnings: SendWarnings };
+
+/**
+ * 从响应头里取「这一轮落库的会话 id」与「裁掉了多少」。
+ *
+ * ⚠️ **必须在读 body 之前调**：读 body 期间 `res.headers` 仍然可读，
+ * 但流式路径上我们要在第一个 chunk 到达时就把 id 交给界面（侧边栏立刻能出现新会话），
+ * 所以先取好放着，不留「读到一半再回头读头」这种依赖。
+ *
+ * ⚠️ 两个头都是**不可信输入**，经过 `parseChatIdHeader` / `parseTruncatedHeader`
+ * 的严格校验后才是 number；任何一个不合法都退化成「没有」。
+ */
+function readChatHeaders(res: Response): { chatId: number | null; warnings: SendWarnings } {
+  const chatId = parseChatIdHeader(res.headers.get("x-chat-id"));
+  return {
+    chatId,
+    warnings: { notSaved: chatId === null, truncated: parseTruncatedHeader(res.headers.get("x-chat-truncated")) },
+  };
+}
+
+/** 单条消息长度上限兜底：超了**截断并标注**，而不是让整个请求被上游 400 */
+function clampContent(s: string): string {
+  if (s.length <= MESSAGE_MAX_CHARS) return s;
+  return s.slice(0, MESSAGE_MAX_CHARS);
+}
 
 /**
  * 发一条消息，**流式**读回回答。
  *
- * ## 请求体
+ * ## 请求体（契约 3.5，只扩不破）
  *
- * 只有三个顶层键，且和后端 `guard.ts` 的规则逐条对齐：
  *   - `model`：非空字符串（下拉框选出来的）；
  *   - `messages`：非空数组，每条 `{ role, content }`，`content` **必须是 string**；
- *   - `stream: true`：让上游回 SSE。这是 `forward.ts` 允许原样透传的字段之一，
- *     不涉及联网 / 工具，所以不违反第一阶段的限制。
+ *   - `stream: true`：让上游回 SSE；
+ *   - `chatId`：**可选**。省略 / null = 第一轮，后端新建会话。
  *
  * ⚠️ **绝不能加** `tools` / `search` / `web_search` / `enable_search` / `extra_body`：
  * `guard.ts` 见字段即 400 `unsupported feature`（连 `null` 都不行）。
  *
- * ## 为什么发之前要再洗一遍 messages
+ * ## 为什么发之前还要再洗一遍 messages
  *
- * 历史是从 localStorage 读回来的（可能被改过 / 是旧版本留下的）。后端对 `content`
- * 的类型很严（非 string 就 400），所以在**发出去之前**再按同一套规则过一遍，
- * 比让后端回一个「当前只支持纯文本输入」让用户莫名其妙要好。
- * 这一步同时也保证了：这里**不可能**发出数组形式的 content。
+ * 历史来自服务端，但经过网络 / 编辑器 / 未来的插件，谁也不知道会不会混进
+ * 非 string 的 content。后端对类型很严（非 string 就 400），所以在**发出去之前**
+ * 再按同一套规则过一遍，比让后端回一个「当前只支持纯文本输入」让用户莫名其妙要好。
  *
  * ## 流式 / 非流式
  *
  * 不靠猜：看响应头 `content-type` 里有没有 `text/event-stream`。
- *   - 有 → 按 SSE 逐行解析，一边读一边 `onDelta`（真正的逐字追加）；
+ *   - 有 → 按 SSE 逐行解析，一边读一边 `onDelta`；
  *   - 没有 → 等 `res.text()` 一次性读完，按 JSON 取正文，一次性 `onDelta`。
- * 两种都返回拼好的全文，调用方只认返回值就行。
+ * 两种都返回拼好的全文。
  */
 export async function sendMessage(opts: SendOptions): Promise<SendResult> {
-  const { model, messages, onDelta, signal } = opts;
+  const { model, messages, chatId, onDelta, signal } = opts;
 
   // ── 发之前再洗一遍：只保留 role 合法的、content 是字符串的消息 ──
+  //
+  // 注意：这里**不会**出现 system。默认 system prompt 由服务端 `/api/chat` 注入
+  // （见 `buildOutgoing` 的注释）：前端既不拼 system，也不把历史里的 system 带上去。
+  // 万一上游某处塞了一条，`ChatClient` 的 `messages` 里也已经没有 system 了；
+  // 这条分支留着只是为了让类型完整。
   const cleaned: ChatMessage[] = [];
   for (const m of messages) {
     if (m.role !== "user" && m.role !== "assistant" && m.role !== "system") continue;
     if (typeof m.content !== "string") continue;
-    cleaned.push({ role: m.role, content: m.content });
+    if (m.content === "") continue;
+    cleaned.push({ role: m.role, content: clampContent(m.content) });
   }
   if (cleaned.length === 0) {
-    return { ok: false, failure: { kind: "error", text: "没有可发送的内容" } };
+    return {
+      ok: false,
+      failure: { kind: "error", text: "没有可发送的内容" },
+      text: "",
+      chatId: null,
+      warnings: { notSaved: true, truncated: 0 },
+    };
   }
+
+  /** 请求都没发出去 / 没拿到响应时的空告警 */
+  const noHeaders: SendWarnings = { notSaved: true, truncated: 0 };
+
+  // chatId 也校验一遍：只允许正整数，其它一律当「没有」
+  const safeChatId = typeof chatId === "number" && Number.isSafeInteger(chatId) && chatId > 0 ? chatId : null;
 
   let res: Response;
   try {
@@ -260,18 +519,39 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
         "content-type": "application/json",
         accept: "text/event-stream, application/json",
       },
-      body: JSON.stringify({ model, messages: cleaned, stream: true }),
+      body: JSON.stringify({
+        model,
+        messages: cleaned,
+        stream: true,
+        // 省略 = 新建会话。**不要传 `chatId: null` 以外的假值**（0 / "" 会被当成非法 id）
+        ...(safeChatId === null ? {} : { chatId: safeChatId }),
+      }),
       signal,
     });
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
-    return { ok: false, failure: { kind: "error", text: networkMessage(e) } };
+    return {
+      ok: false,
+      failure: { kind: "error", text: networkMessage(e) },
+      text: "",
+      chatId: null,
+      warnings: noHeaders,
+    };
   }
+
+  // ── 先取响应头，再碰 body（契约 3.5；顺序写死，别在流式分支里回头读）──
+  const { chatId: landedChatId, warnings } = readChatHeaders(res);
 
   // ── 非 2xx：一律是 JSON 错误体（见 describeFailure 的对照表）──
   if (!res.ok) {
     const body = await readErrorBody(res);
-    return { ok: false, failure: describeFailure(res.status, body) };
+    return {
+      ok: false,
+      failure: describeFailure(res.status, body),
+      text: "",
+      chatId: landedChatId,
+      warnings,
+    };
   }
 
   const ctype = res.headers.get("content-type") ?? "";
@@ -280,7 +560,13 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
   if (ctype.includes("text/event-stream")) {
     // 没有 body 也要当失败，否则会显示一个「空回答」的气泡
     if (!res.body) {
-      return { ok: false, failure: { kind: "error", text: "回答为空，请重试" } };
+      return {
+        ok: false,
+        failure: { kind: "error", text: "回答为空，请重试" },
+        text: "",
+        chatId: landedChatId,
+        warnings,
+      };
     }
 
     const reader = res.body.getReader();
@@ -309,7 +595,7 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
     } catch (e) {
       // 用户点「停止」：把已经收到的部分当正常结果返回，不报错
       if (e instanceof DOMException && e.name === "AbortError") {
-        return { ok: true, text };
+        return { ok: true, text, chatId: landedChatId, warnings };
       }
       // 中途断流：已经收到的内容比一句「网络错误」有用，保留它并提示没说完
       return {
@@ -318,6 +604,9 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
           kind: "error",
           text: text ? "连接中断了，上面是已经收到的部分" : "网络错误，检查一下连接再试",
         },
+        text,
+        chatId: landedChatId,
+        warnings,
       };
     } finally {
       // 主动放掉 reader：不出这步，中断后连接会挂到浏览器自己回收为止
@@ -330,9 +619,15 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
 
     // 200 但一个增量都没有：上游可能提前收尾了
     if (!text.trim()) {
-      return { ok: false, failure: { kind: "error", text: "空回答，请重试" } };
+      return {
+        ok: false,
+        failure: { kind: "error", text: "空回答，请重试" },
+        text: "",
+        chatId: landedChatId,
+        warnings,
+      };
     }
-    return { ok: true, text };
+    return { ok: true, text, chatId: landedChatId, warnings };
   }
 
   /* ---------- ② 非流式 JSON ---------- */
@@ -341,7 +636,13 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
     raw = await res.text();
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
-    return { ok: false, failure: { kind: "error", text: networkMessage(e) } };
+    return {
+      ok: false,
+      failure: { kind: "error", text: networkMessage(e) },
+      text: "",
+      chatId: landedChatId,
+      warnings,
+    };
   }
 
   let obj: unknown = null;
@@ -349,7 +650,13 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
     obj = JSON.parse(raw);
   } catch {
     // 不是 JSON：多半是上游 / 代理吐的一页 HTML。不把原始内容贴给用户
-    return { ok: false, failure: { kind: "error", text: "回答格式异常，请重试" } };
+    return {
+      ok: false,
+      failure: { kind: "error", text: "回答格式异常，请重试" },
+      text: "",
+      chatId: landedChatId,
+      warnings,
+    };
   }
 
   // 有些上游即使要了 stream 也会回一个错误对象（HTTP 200 但带 error）
@@ -362,14 +669,26 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
           : typeof (errObj as Record<string, unknown>)?.message === "string"
             ? ((errObj as Record<string, unknown>).message as string)
             : "";
-      return { ok: false, failure: { kind: "error", text: msg || "上游返回了错误" } };
+      return {
+        ok: false,
+        failure: { kind: "error", text: msg || "上游返回了错误" },
+        text: "",
+        chatId: landedChatId,
+        warnings,
+      };
     }
   }
 
   const text = textFromCompletionJson(obj);
   if (!text.trim()) {
-    return { ok: false, failure: { kind: "error", text: "空回答，请重试" } };
+    return {
+      ok: false,
+      failure: { kind: "error", text: "空回答，请重试" },
+      text: "",
+      chatId: landedChatId,
+      warnings,
+    };
   }
   onDelta(text);
-  return { ok: true, text };
+  return { ok: true, text, chatId: landedChatId, warnings };
 }

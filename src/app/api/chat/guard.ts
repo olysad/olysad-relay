@@ -169,7 +169,24 @@ export interface ChatBodyError {
 }
 
 export type ChatBodyCheck =
-  | { ok: true; body: Record<string, unknown>; model: string }
+  | {
+      ok: true;
+      body: Record<string, unknown>;
+      model: string;
+      /**
+       * 这一轮要落进哪个会话（2026-12-05 新增，`docs/CHAT-V2-CONTRACT.md` 3.5）。
+       *
+       *   - `null`：请求体没带 `chatId`（或带了 null）→ **新建一个会话**
+       *     （第一轮就是这种：前端还没有 id 可用，要靠响应头 `x-chat-id` 拿回来）；
+       *   - 正整数：追加到这个会话。**这里不做归属校验**——
+       *     「这个会话是不是这个人的」由 `chatStore` 用 `user_id` 在查询里判
+       *     （见 chatStore.ts 文件头铁律 1）。guard 只负责形状。
+       *   - 形状不对（0 / 负数 / 小数 / 字符串 / 布尔）→ 走 `ChatBodyError` 400，
+       *     不在这里静默当成 null：静默会让「前端传错了 id」表现成
+       *     「凭空多出一个新会话」，用户会以为历史丢了。
+       */
+      chatId: number | null;
+    }
   | ChatBodyError;
 
 /** 第一阶段允许的角色。`tool` / `function` 说明前端在发工具调用，本阶段不支持 */
@@ -284,7 +301,31 @@ export function validateChatBody(input: unknown): ChatBodyCheck {
     }
   }
 
-  return { ok: true, body, model: model.trim() };
+  // ── 7. chatId（2026-12-05 新增）──────────────────────────────────
+  //
+  // 这是**本项目自己的字段**，不属于上游协议。在这里只做**形状**校验：
+  //   - 缺失 / null → null（= 新建会话，第一轮就是这种）
+  //   - 正整数 → 原样
+  //   - 其它（0 / 负数 / 小数 / 字符串 / 布尔 / 对象）→ 400 `invalid chatId`
+  //
+  // **不做归属校验**：这个会话是不是这个人的，由 `chatStore` 用 `user_id`
+  // 当查询条件去判（chatStore.ts 文件头铁律 1）。guard 是纯函数，不碰库。
+  //
+  // 为什么形状不对不静默当 null：那会让「前端传错 id」表现成「凭空开了个新会话」，
+  // 用户以为历史丢了，而且没有任何报错。
+  let chatId: number | null = null;
+  const rawChatId = body.chatId;
+  if (rawChatId !== undefined && rawChatId !== null) {
+    if (typeof rawChatId !== "number" || !Number.isInteger(rawChatId) || rawChatId <= 0) {
+      return fail(
+        "invalid chatId",
+        `chatId 必须是正整数或省略，收到 ${JSON.stringify(rawChatId)}`,
+      );
+    }
+    chatId = rawChatId;
+  }
+
+  return { ok: true, body, model: model.trim(), chatId };
 }
 
 /**

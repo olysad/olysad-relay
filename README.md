@@ -13,8 +13,8 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 **README 只讲现在怎么用。** 过去发生过什么、每次大改的来龙去脉、事故复盘，
 全部在 **[docs/HISTORY.md](docs/HISTORY.md)**（2026-12-05 从本文件迁出，共 9 条，最近的在前）。
 
-最近几条：网页对话 `/chat` 上线 · 计费差值事故 · CF 前置后 IP 限流失效 ·
-登录端点被爆破 · 爱发电充值 V1。
+最近几条：网页对话 V2（服务端存储 + 多会话 + 硬删 + Markdown）· 网页对话 `/chat` 上线 ·
+计费差值事故 · CF 前置后 IP 限流失效 · 登录端点被爆破 · 爱发电充值 V1。
 
 > ⚠️ **升级前必看**：需要跑哪些数据库迁移、顺序怎么排，见「[部署](#部署)」里的
 > 「[已经有库的老项目](#已经有库的老项目按文件名顺序执行增量迁移)」一张表。
@@ -29,7 +29,7 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 | 调 API、传图片、接入客户端 | 本文「调用方式」「传图片」 |
 | 部署到 Vercel、开管理员、配域名 | 本文「部署」 |
 | 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) |
-| **网页对话 `/chat` 的设计与取舍** | [docs/CHAT-UI.md](docs/CHAT-UI.md)（2026-12-05 已实施，试点阶段；用户视角的页面说明在 [docs/WEB.md](docs/WEB.md)） |
+| **网页对话 `/chat` 的设计与取舍** | [docs/CHAT-UI.md](docs/CHAT-UI.md)（2026-12-05 已实施；V2 加了服务端会话存储、多会话、硬删、Markdown。用户视角的页面说明在 [docs/WEB.md](docs/WEB.md)） |
 | 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
 | 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
 | 查审计日志 / 加审计动作 | [docs/AUDIT.md](docs/AUDIT.md) |
@@ -235,6 +235,8 @@ curl https://你的域名/v1/chat/completions \
 | `20261212_usage_snapshot_baseline.sql` | 快照加 `allocated_usd`（本地已登记金额基线）+ `baseline_initialized_at`（是否对齐过）；**只加列不初始化**，基线由服务端在首次结算时同刻对齐 | **所有人**（不跑的话差值结算报错、没配单价的调用永远「待定」，因为读快照缺列会直接报错而不是静默降级；**必须先跑本迁移再部署代码**） |
 | `20261213_afdian_orders_revoke_public.sql` | **收回 `anon` / `authenticated` 对订单表的全部表级权限**（只 revoke，不动 RLS、不动 `service_role`） | **所有人**（不跑不会坏，只是少一层防护：订单表以前只靠「RLS 开启 + 无策略」兜底，一旦 RLS 被误关，这两个角色就能直接读全表订单与支付流水。**已部署的生产库 2026-12-04 已手工执行过**） |
 | `20261214_revoke_public_all_tables.sql` | **收回 `anon` / `authenticated` 对 public schema 全部表 + 全部 SECURITY DEFINER 函数的权限**（遍历 pg_tables，将来新表也自动覆盖） | **所有人**（20261213 只救了订单表，其余 9 张是同一个洞——`relay_users` 的密码哈希、`relay_keys` 的密钥哈希、`relay_settings` 里加密的上游密钥都只靠 RLS 单层兜底。**生产库 2026-12-05 已执行并做了反证**：关掉 RLS 后 authenticated 仍是 permission denied） |
+| `20261215_relay_chats.sql` | 新建 `relay_chats`（会话）+ `relay_chat_messages`（消息），RLS 开启 + 零 policy + 显式 revoke `anon` / `authenticated` | **所有人**（不跑的话 `/chat` 的会话列表 / 新建 / 读取 / 删除四个接口全部 500，对话无法落库；旧 localStorage 历史已按决定直接丢弃，**不迁移**） |
+| `20261216_usage_upstream_error.sql` | `relay_usage` 加 `error_body`（上游 4xx / 5xx 响应正文截断快照，2048 字节）+ 只收非空行的部分索引 | **所有人**（不跑的话 `error_body` 那列不存在，写库会静默失败、下次再出 400 仍然只能猜原因——见 TECH-DEBT.md 的 A5） |
 
 > ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
 > 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。

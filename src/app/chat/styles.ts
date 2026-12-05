@@ -14,8 +14,28 @@
  * ## 移动端优先
  *
  * 用户在手机上用，所以整页是 **flex 纵向铺满视口**：
- *   顶栏(56px，布局层给的) + 我的额度条 + 消息区(自适应) + 输入区(贴底)
+ *   顶栏(56px，布局层给的) + 顶部条(会话标题) + 提示条 + 消息区 + 输入区
+ *   + 底栏(模型下拉 / 额度 / 提示语)
+ *
+ * **模型选择器在输入框下面，不在顶部**（用户 2026-12-05 要求）：手机拇指落在屏幕下半截，
+ * 顶部的下拉单手几乎点不到。顶部只留会话标题，一行，不占地方。
  * 输入区不滚动、消息区自己滚，键盘弹出时不会把输入框顶出屏幕。
+ *
+ * ## 会话列表**不在这一页**（2026-12-05 Lead 拍板）
+ *
+ * 多会话入口放在**站点抽屉**（`_components/SiteMenu.tsx`，「对话」下面的「最近的对话」）
+ * ——抽屉本身就是「选去哪」的容器，页面里再塞一个侧边栏就是抽屉套抽屉。
+ * 所以这里**没有任何侧边栏 / 抽屉 / 遮罩样式**，宽度也回到内容区该有的尺寸。
+ *
+ * ## 2026-12-05（V2）改了什么
+ *
+ * - 气泡的 `white-space: pre-wrap` **只留给用户消息和纯文本兜底**；
+ *   assistant 的 Markdown 内容改成按块级标签分别排版（`.ch-md p/pre/code/ul/ol/table`），
+ *   代码块在 `pre` 上横向滚动；
+ * - 气泡宽度上限 `min(86%, 760px)`：宽屏上 Markdown 的表格 / 代码块
+ *   在一条 900px 的气泡里读起来太长；
+ * - 新增顶部会话标题（`.ch-head`）、提示条关闭键（`.ch-dismiss`）、
+ *   输入区右侧的「新建」（`.ch-clear`）。
  */
 
 export const chatCss = `
@@ -25,28 +45,44 @@ export const chatCss = `
 .ch-page {
   height: calc(100vh - 56px);
   display: flex; flex-direction: column;
-  max-width: 860px; margin: 0 auto;
+  width: 100%; max-width: 900px; margin: 0 auto;
   padding: 0 0 env(safe-area-inset-bottom, 0);
 }
 @supports (height: 100dvh) {
   .ch-page { height: calc(100dvh - 56px); }
 }
 
-/* ---- 顶部条：模型下拉 + 额度 ---- */
+/* ---- 顶部条：只放会话标题（模型已挪到输入区下面） ---- */
 .ch-top {
   flex: none;
   display: flex; align-items: center; gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
+  padding: 9px 14px;
   border-bottom: 1px solid #e5e8ec;
   background: #fff;
+  /* 标题一行到底，超出省略——它不该换行把消息区挤没 */
+  min-height: 44px;
 }
-.ch-top .ch-model { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 180px; }
-.ch-top .ch-model label { font-size: 12.5px; color: #57606a; flex: none; }
+.ch-head-title {
+  flex: 1 1 auto; min-width: 0;
+  margin: 0;
+  font-size: 14.5px; font-weight: 600; line-height: 1.4;
+  color: #1f2328;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 「对话列表在左上角菜单」：给找不到会话列表的人一句指引。
+   手机窄屏上放不下就跟标题抢宽度，所以窄屏隐藏（那时菜单键就在左上角，看得到） */
+.ch-head-hint { flex: none; font-size: 11.5px; color: #8b949e; white-space: nowrap; }
+
+/* ---- 底栏第一行：模型下拉（输入框下面，拇指够得着） ---- */
+.ch-pick {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 8px; min-height: 38px;
+}
+.ch-pick label { font-size: 12.5px; color: #57606a; flex: none; }
 
 /* 下拉框：16px 字号是硬要求（iOS 低于 16px 聚焦会放大整页） */
 .ch-select {
-  flex: 1 1 auto; min-width: 0; max-width: 320px;
+  flex: 1 1 auto; min-width: 0;
   min-height: 38px; padding: 0 10px;
   border: 1px solid #d8dee4; border-radius: 8px;
   background: #fff; color: #1f2328;
@@ -57,8 +93,9 @@ export const chatCss = `
 .ch-select:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
 .ch-select:disabled { background: #f6f8fa; color: #8b949e; }
 
-/* 额度：常驻显示「已用 $x.xx / 限额 $y.yy」+ 细进度条 */
-.ch-quota { flex: none; min-width: 0; margin-left: auto; text-align: right; }
+/* 额度：常驻显示「已用 $x.xx / 限额 $y.yy」+ 细进度条。
+   在底栏第二行，**和模型 / 提示语各占一行**，不挤。 */
+.ch-quota { flex: 1 1 auto; min-width: 0; text-align: left; }
 .ch-quota .ch-qtext {
   font-size: 12.5px; color: #656d76; font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -79,27 +116,36 @@ export const chatCss = `
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   padding: 16px 14px 8px;
+  display: flex; flex-direction: column;
+}
+/* 消息条：撑满滚动容器的高度（min-height: 100%），否则「内容不满一屏」时
+   空态说明会贴在顶部而不是居中。间距放在这里而不是滚动容器上，
+   是因为 gap 不参与 padding 计算，居中会偏。 */
+.ch-scroll-inner {
+  flex: 1 1 auto; min-height: 100%;
   display: flex; flex-direction: column; gap: 12px;
 }
+.ch-loading { margin: 4px 0; font-size: 12.5px; color: #8b949e; text-align: center; }
 
 /* 一条消息：左右分开靠 align，不靠 float */
 .ch-msg { display: flex; flex-direction: column; max-width: 100%; }
 .ch-msg.user { align-items: flex-end; }
 .ch-msg.assistant { align-items: flex-start; }
 
-/* 气泡：宽度上限 86%，长英文 / URL 必须强制断行，否则手机上会横向滚 */
+/* 气泡：宽度上限取两者较小值——手机上 86%，宽屏 760px。
+   长英文 / URL 必须强制断行，否则手机上会横向滚。 */
 .ch-bubble {
-  max-width: 86%;
+  max-width: min(86%, 760px);
   padding: 10px 13px;
   border-radius: 14px;
   font-size: 15px; line-height: 1.65;
-  white-space: pre-wrap;
   overflow-wrap: anywhere; word-break: break-word;
-  /* 中文靠 anywhere 断行已经够，pre-wrap 让用户输入的换行原样保留 */
 }
 .ch-msg.user .ch-bubble {
   background: #1f2328; color: #fff;
   border-bottom-right-radius: 4px;
+  /* 用户输入是纯文本：换行、连续空格原样保留，不解析 Markdown */
+  white-space: pre-wrap;
 }
 .ch-msg.assistant .ch-bubble {
   background: #fff; color: #1f2328;
@@ -119,6 +165,150 @@ export const chatCss = `
 @keyframes ch-blink { to { visibility: hidden; } }
 @media (prefers-reduced-motion: reduce) { .ch-caret { animation: none; } }
 
+/* 纯文本兜底（用户消息 / 超长回答退回纯文本时）：保换行、保空白 */
+.ch-plaintext { white-space: pre-wrap; }
+
+/* ---- Markdown（E1）：块级标签分别排版，不用 pre-wrap 一把梭 ---- */
+.ch-md { overflow-wrap: anywhere; word-break: break-word; }
+.ch-md > :first-child { margin-top: 0; }
+.ch-md > :last-child { margin-bottom: 0; }
+.ch-md p { margin: 0 0 .6em; }
+.ch-md h1, .ch-md h2, .ch-md h3, .ch-md h4, .ch-md h5, .ch-md h6 {
+  margin: 1em 0 .45em; line-height: 1.35; font-weight: 600;
+}
+.ch-md h1 { font-size: 1.3em; }
+.ch-md h2 { font-size: 1.18em; }
+.ch-md h3 { font-size: 1.08em; }
+.ch-md h4, .ch-md h5, .ch-md h6 { font-size: 1em; }
+
+/* 列表：保留项目符号，缩进两格；嵌套列表少缩一点 */
+.ch-md ul, .ch-md ol { margin: 0 0 .6em; padding-left: 1.4em; }
+.ch-md li { margin: .18em 0; }
+.ch-md li > ul, .ch-md li > ol { margin: .18em 0 .1em; }
+
+/* 引用块：左边一条竖线 */
+.ch-md blockquote {
+  margin: 0 0 .6em; padding: .1em 0 .1em .8em;
+  border-left: 3px solid #d8dee4; color: #57606a;
+}
+
+/* 行内代码：浅底、等宽，注意**不能**影响 pre 里的 code */
+.ch-md :not(pre) > code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: .88em;
+  padding: .12em .34em;
+  border-radius: 5px;
+  background: #f3f4f6;
+  color: #24292f;
+  white-space: break-spaces;
+}
+
+/* 代码块：横向滚动（不改行、不折行——折行的代码最难读），
+   max-width 靠父级气泡的 min() 收住，不会把页面撑宽 */
+.ch-md pre {
+  margin: 0 0 .6em;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: #f6f8fa;
+  border: 1px solid #e5e8ec;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  font-size: 13px; line-height: 1.55;
+  /* 手机横滚时让滑块细一点，不抢视觉 */
+  scrollbar-width: thin;
+}
+.ch-md pre > code {
+  display: block;
+  background: none; padding: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  white-space: pre;
+  color: #24292f;
+}
+
+/* 表格：允许横向滚动（宽表在手机上必然超宽），行间浅线 */
+.ch-md table {
+  display: block; width: max-content; max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0 0 .6em;
+  font-size: 13.5px;
+}
+.ch-md th, .ch-md td {
+  border: 1px solid #e5e8ec; padding: 5px 9px;
+  text-align: left; vertical-align: top;
+}
+.ch-md th { background: #f6f8fa; font-weight: 600; white-space: nowrap; }
+
+.ch-md hr { border: 0; border-top: 1px solid #e5e8ec; margin: .9em 0; }
+.ch-md img { max-width: 100%; height: auto; border-radius: 8px; }
+.ch-md a { color: #0969da; text-decoration: underline; text-underline-offset: 2px; }
+.ch-md a:hover { color: #0550ae; }
+.ch-md strong { font-weight: 600; }
+
+/* ---------- 代码高亮主题（rehype-highlight / highlight.js 的 token 类） ---------- */
+/* 配色照抄 GitHub 浅色主题（highlight.js 的 github.css）的 token 颜色，
+   底色仍是站内的 #f6f8fa，不另引一份主题文件。
+   类名前缀是 hljs-（rehype-highlight 默认），和 markdownPipeline 的白名单
+   hljs-* 放行一一对应：CSS 里写了但白名单没放行的类名永远不会生效，
+   改一边必须看另一边。 */
+.ch-md .hljs { background: transparent; color: #24292f; }
+.ch-md .hljs-doctag,
+.ch-md .hljs-keyword,
+.ch-md .hljs-meta .hljs-keyword,
+.ch-md .hljs-template-tag,
+.ch-md .hljs-template-variable,
+.ch-md .hljs-type,
+.ch-md .hljs-variable.language_ { color: #cf222e; }
+.ch-md .hljs-title,
+.ch-md .hljs-title.class_,
+.ch-md .hljs-title.class_.inherited__,
+.ch-md .hljs-title.function_ { color: #8250df; }
+.ch-md .hljs-attr,
+.ch-md .hljs-attribute,
+.ch-md .hljs-literal,
+.ch-md .hljs-meta,
+.ch-md .hljs-number,
+.ch-md .hljs-operator,
+.ch-md .hljs-variable,
+.ch-md .hljs-selector-attr,
+.ch-md .hljs-selector-class,
+.ch-md .hljs-selector-id { color: #0550ae; }
+.ch-md .hljs-regexp,
+.ch-md .hljs-string,
+.ch-md .hljs-meta .hljs-string { color: #0a3069; }
+.ch-md .hljs-built_in,
+.ch-md .hljs-symbol { color: #953800; }
+.ch-md .hljs-comment,
+.ch-md .hljs-code,
+.ch-md .hljs-formula { color: #6e7781; font-style: italic; }
+.ch-md .hljs-name,
+.ch-md .hljs-quote,
+.ch-md .hljs-selector-tag,
+.ch-md .hljs-selector-pseudo { color: #116329; }
+.ch-md .hljs-subst { color: #24292f; }
+.ch-md .hljs-section { color: #0550ae; font-weight: 600; }
+.ch-md .hljs-bullet { color: #953800; }
+.ch-md .hljs-emphasis { color: #24292f; font-style: italic; }
+.ch-md .hljs-strong { color: #24292f; font-weight: 600; }
+/* 删除的行（diff）用浅红底，和站点错误色一致 */
+.ch-md .hljs-addition { color: #116329; background: #dafbe1; }
+.ch-md .hljs-deletion { color: #82071e; background: #ffebe9; }
+
+/* 代码块右上角标语言名（可选）：绝对定位在 pre 的右上角，不参与滚动内容 */
+.ch-md pre { position: relative; padding-top: 22px; }
+.ch-md .ch-code-lang {
+  position: absolute; top: 0; right: 0;
+  padding: 3px 9px;
+  border-radius: 0 8px 0 8px;
+  background: #eef1f4; color: #57606a;
+  font-size: 10.5px; line-height: 1.4; font-weight: 600;
+  letter-spacing: .02em;
+  pointer-events: none;
+  user-select: none;
+}
+/* 没标语言的代码块不加顶部留白（不留一条空气）——没有角标时 padding-top 收回 */
+.ch-md pre:not([data-lang]) { padding-top: 10px; }
+
 /* 错误气泡里的「去充值 →」：做成整条能点，拇指好按 */
 .ch-orderlink {
   display: inline-flex; align-items: center; min-height: 36px;
@@ -133,6 +323,7 @@ export const chatCss = `
   margin-top: 8px; padding: 0 14px;
   border: 1px solid #d8dee4; border-radius: 8px; background: #fff;
   color: #1f2328; font-size: 13.5px; text-decoration: none;
+  font: inherit; cursor: pointer;
 }
 .ch-act2:hover { background: #f3f4f6; }
 
@@ -189,39 +380,180 @@ export const chatCss = `
 .ch-send.stop { background: #cf222e; }
 .ch-send.stop:hover { background: #a40e26; }
 
-/* 输入框下面那行小字：提示语 + 清空按钮 */
+/* 底栏第二行：额度 / 提示语 / 新建。**额度单独占宽度**，提示语可以省略号 */
 .ch-foot {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 10px;
   margin-top: 6px; min-height: 20px;
 }
-.ch-foot .ch-tip { flex: 1 1 auto; min-width: 0; font-size: 11.5px; color: #8b949e;
+.ch-foot .ch-tip { flex: 0 1 auto; min-width: 0; font-size: 11.5px; color: #8b949e;
                    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-foot .ch-dotsep { margin-left: auto; }
 .ch-clear {
   flex: none; border: 0; background: none; padding: 2px 4px;
   color: #656d76; font: inherit; font-size: 12.5px; cursor: pointer;
 }
-.ch-clear:hover:not(:disabled) { color: #cf222e; text-decoration: underline; }
+.ch-clear:hover:not(:disabled) { color: #1f2328; text-decoration: underline; }
 .ch-clear:disabled { color: #c4ccd4; cursor: default; }
 
-/* 顶部那条「已断开 / 出错了」的通告，正常时不占位 */
+/* 顶部那条「额度用完 / 被裁了 / 没存上 / 删除结果」的通告，正常时不占位 */
 .ch-notice {
   flex: none; padding: 8px 14px;
   background: #fff8e1; border-bottom: 1px solid #f0d58c;
   color: #7a5b00; font-size: 12.5px; line-height: 1.5;
+  display: flex; align-items: center; gap: 8px;
+}
+/* 删除成功这类「说明一下就好」的，用中性色，不要和警告抢注意力 */
+.ch-notice.info {
+  background: #f6f8fa; border-bottom-color: #e5e8ec; color: #57606a;
+}
+.ch-notice .ch-dismiss {
+  flex: none; margin-left: auto;
+  min-width: 28px; min-height: 28px;
+  border: 0; border-radius: 6px; background: none;
+  color: inherit; font-size: 16px; line-height: 1; opacity: .65;
+  cursor: pointer;
+}
+.ch-notice .ch-dismiss:hover { opacity: 1; background: rgba(0,0,0,.05); }
+
+@media (prefers-reduced-motion: reduce) {
+  /* 本页没有滑出动画了，这条留给以后加动效时提醒「要关掉」 */
 }
 
 /* ---- 窄屏（手机）微调 ---- */
 @media (max-width: 520px) {
   .ch-top { padding: 8px 12px; gap: 8px; }
-  .ch-top .ch-model { flex: 1 1 auto; }
-  .ch-select { max-width: none; }
-  /* 额度那块在手机上换到第二行，不跟下拉框抢宽度 */
-  .ch-quota { flex: 1 1 100%; margin-left: 0; text-align: left;
-              display: flex; align-items: center; gap: 10px; }
-  .ch-quota .ch-qbar { flex: 1 1 auto; margin-top: 0; }
+  /* 窄屏上「对话列表在左上角菜单」那句会跟标题抢空间，藏掉（菜单键就在左上角，看得见） */
+  .ch-head-hint { display: none; }
+  /* 底栏两行在手机上也会挤：提示语让位给额度和「新建」 */
+  .ch-foot .ch-dotsep { display: none; }
   .ch-scroll { padding: 12px 10px 6px; }
   .ch-bubble { max-width: 92%; }
   .ch-composer { padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0)); }
+  .ch-md pre { font-size: 12.5px; padding: 9px 10px; }
+}
+
+/* ================================================================== */
+/* 站点抽屉里的「最近的对话」分组（SiteMenu 渲染，样式跟着这份走）      */
+/* ================================================================== */
+/* 为什么放在这里：见 SiteMenu.tsx 里注入处的注释。类名统一 sh-chat-*，
+   和抽屉自己的 sh-nav / sh-foot 互不重叠。 */
+
+/* 分组容器：贴在「对话」那一条下面，左右留白和 sh-nav 对齐（14px） */
+.chat-panel { padding: 0 14px 4px; }
+
+/* 分组标题：整行按钮，三角 + 文字，点一下折叠 */
+.chat-head {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%; min-height: 32px; padding: 0 6px;
+  border: 0; border-radius: 8px; background: none;
+  color: #57606a; font: inherit; font-size: 12px; font-weight: 600;
+  cursor: pointer; text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+.chat-head:hover { background: #f3f4f6; }
+.chat-head:focus-visible { outline: 2px solid #4a7dff; outline-offset: 1px; }
+.chat-head svg { flex: none; transition: transform .15s ease; }
+.chat-head[aria-expanded="true"] svg { transform: rotate(90deg); }
+.chat-head .txt { flex: 1 1 auto; min-width: 0; overflow: hidden;
+                  text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .chat-head svg { transition: none; } }
+
+/* 列表：最多 20 条，后面跟着「新建对话」 */
+.chat-list {
+  display: flex; flex-direction: column; gap: 2px;
+  max-height: 46vh; overflow-y: auto; overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 0;
+}
+
+/* 一条会话：名字 + 时间 + 删除键。⚠️ 不要把它做成整行 <button>：
+   里面还有一个删除按钮，button 套 button 是无效 HTML，键盘顺序也会乱。
+   整行是容器，点击目标是里面的 <a>。 */
+.chat-item {
+  display: flex; align-items: center; gap: 2px;
+  border-radius: 8px;
+  -webkit-user-select: none; user-select: none;
+  -webkit-touch-callout: none;
+}
+.chat-item:hover { background: #f3f4f6; }
+/* 当前会话：浅底 + 左边一条黑边（和 sh-nav 的 aria-current 同一种记号） */
+.chat-item.active { background: #eef1f4; }
+.chat-item.confirming { background: #fff1f0; }
+
+.chat-link {
+  flex: 1 1 auto; min-width: 0;
+  display: flex; flex-direction: column; gap: 1px;
+  min-height: 42px; padding: 6px 8px;
+  border-radius: 8px;
+  color: #1f2328; font-size: 13px; line-height: 1.4;
+  text-decoration: none;
+}
+.chat-link:hover { text-decoration: none; }
+.chat-link:focus-visible { outline: 2px solid #4a7dff; outline-offset: -2px; }
+.chat-item.active .chat-link::before {
+  content: ""; display: block; position: absolute; margin: 3px 0 0 -8px;
+  width: 3px; height: 18px; border-radius: 2px; background: #1f2328;
+}
+.chat-title {
+  display: block; width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chat-time { font-size: 10.5px; color: #8b949e; font-variant-numeric: tabular-nums; }
+
+/* 删除键：34px，鼠标悬停 / 键盘 focus / 当前会话 / 长按露出才显示。
+   手机上没有悬停（那 34px 太容易误触），所以窄屏默认常显——见下面的媒体查询。 */
+.chat-del {
+  flex: none;
+  display: none; align-items: center; justify-content: center;
+  width: 34px; height: 34px; margin-right: 4px;
+  border: 0; border-radius: 8px; background: none;
+  color: #8b949e; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.chat-item:hover .chat-del,
+.chat-item:focus-within .chat-del,
+.chat-item.active .chat-del { display: inline-flex; }
+.chat-del:hover { background: #fde8e6; color: #cf222e; }
+.chat-del:focus-visible { outline: 2px solid #4a7dff; outline-offset: 1px; }
+
+/* 确认态：**必须写清后果**。第一次点的按钮写的是「删除」，第二次只写「确定」，
+   很多人会以为是普通确认而直接点下去——而硬删没有后悔药。 */
+.chat-del.sure {
+  display: inline-flex; flex: 1 1 auto;
+  width: auto; min-height: 32px; margin: 3px 4px 3px 0; padding: 0 8px;
+  border: 1px solid #f0b8b3; border-radius: 8px;
+  background: #cf222e; color: #fff;
+  font: inherit; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+}
+.chat-item.confirming .chat-link { display: none; }
+.chat-del.sure:hover { background: #a40e26; }
+
+/* 新建：分组最下面一条，和列表其它行区分开（虚线边） */
+.chat-new {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  width: 100%; min-height: 36px; margin-top: 2px;
+  border: 1px dashed #d8dee4; border-radius: 8px; background: #fff;
+  color: #57606a; font: inherit; font-size: 12.5px; font-weight: 500;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.chat-new:hover { background: #f6f8fa; color: #1f2328; }
+.chat-new:focus-visible { outline: 2px solid #4a7dff; outline-offset: 1px; }
+
+/* 提示 / 错误 / 重试 */
+.chat-hint { margin: 4px 6px; font-size: 11.5px; line-height: 1.5; color: #8b949e; }
+.chat-err { margin: 4px 6px; }
+.chat-err p { margin: 0 0 4px; font-size: 11.5px; line-height: 1.5; color: #cf222e; }
+.chat-err button {
+  border: 1px solid #d8dee4; border-radius: 6px; background: #fff;
+  padding: 3px 8px; font: inherit; font-size: 11.5px; color: #57606a;
+  cursor: pointer;
+}
+.chat-err button:hover { background: #f3f4f6; }
+
+/* 手机：没有悬停，删除键常显（34px 也够小，不会盖住标题） */
+@media (max-width: 899px) {
+  .chat-del { display: inline-flex; }
 }
 
 /* 键盘弹起时（Android 会缩视口）整页跟着缩，输入区始终可见，

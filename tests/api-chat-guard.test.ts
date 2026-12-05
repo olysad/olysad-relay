@@ -46,6 +46,20 @@ import {
   requestHost,
   validateChatBody,
 } from "../src/app/api/chat/guard";
+// chatLimits 是 V2 契约里的共享限额与纯函数（Lead 落盘，见 docs/CHAT-V2-CONTRACT.md）。
+// 这些函数被 guard / route / chatStore / 前端四处共用，数字只在这里定义一次，
+// 所以测试直接对着真实现打，不 mock。
+import {
+  CHAT_TITLE_MAX_CHARS,
+  DEFAULT_SYSTEM_PROMPT,
+  injectDefaultSystemPrompt,
+  MAX_HISTORY_CHARS,
+  MAX_HISTORY_MESSAGES,
+  SENT_PAYLOAD_MAX_BYTES,
+  chatTitleFrom,
+  trimHistory,
+  trimSentPayload,
+} from "../src/lib/chatLimits";
 
 /* ------------------------------------------------------------------ */
 /* 小工具                                                              */
@@ -596,11 +610,17 @@ describe("src/app/api/chat/route.ts：接线与顺序", () => {
     const iUser = pos("await requireUser()");
     const iWhite = pos("await getWebModelWhitelist()");
     const iBody = pos("validateChatBody(raw)");
-    const iForward = pos("return forward(");
+    // 2026-12-05 V2：forward 的结果还要用来加响应头 + 落库，所以不再是 `return forward(`
+    // 而是 `const res = await forward(`。位置守卫照样成立。
+    const iForward = pos("await forward(");
     assert.ok(iOrigin < iUser, "CSRF 必须在鉴权之前");
     assert.ok(iUser < iWhite, "鉴权必须在读白名单之前");
     assert.ok(iWhite < iBody, "白名单（总开关）必须在 body 校验之前：空名单时连 body 都不读");
     assert.ok(iBody < iForward, "body 校验必须在 forward 之前：被拒的多模态不应产生记账");
+    // 裁剪也必须在 forward 之前：否则超预算的上下文会先打给上游再被拒（吃 400 + 记账）
+    const iTrim = pos("trimHistory(withSystem)");
+    assert.ok(iBody < iTrim, "裁剪必须在 body 校验之后（要用校验过的 messages）");
+    assert.ok(iTrim < iForward, "裁剪必须在 forward 之前（不能让上游先吃到超长请求）");
   });
 
   it("body 校验必须读 req.clone()，不能直接读 req（否则 forward 读不到 body）", () => {
@@ -619,7 +639,32 @@ describe("src/app/api/chat/route.ts：接线与顺序", () => {
       "不许直接读 req 自己的 body",
     );
     // 转发用的仍是原 req（不是 clone），身份 / 头 / 流都由 forward 自己处理
-    assert.match(routeSrc, /return forward\(\s*\{[^}]*\},\s*req,/s);
+    //
+    // 2026-12-05 V2 起：转发用的是**裁剪过 messages 的新 Request**（forwardReq），
+    // 因为上下文预算要在这里生效。但它必须是**基于 req 重新构造的**
+    // （url / method / headers 原样沿用），而**不是 req.clone()**——
+    // clone 会让 body 被 tee 成两份，forward 里 `arrayBuffer()` 与浏览器端各自持有
+    // 一半流，上游一旦慢就会互相卡住。这条钉住的是「不许把 clone 当转发源」。
+    assert.match(routeSrc, /forward\(\s*\{[^}]*\},\s*forwardReq,/s);
+    assert.match(routeSrc, /new Request\(req\.url,\s*\{/);
+    // 头是**复制后再改**的：`new Headers(req.headers)` 然后删掉 `content-length`。
+    //
+    // 为什么不能直接 `headers: req.headers`（2026-12-05 自查抓到的真实 bug）：
+    // 裁剪改变了 body 的真实长度，而原请求的 `content-length` 是裁剪前的。
+    // 原样带过去有两条后果：
+    //   1. forward 里那道体积闸门读 `content-length` —— **裁剪后本该能过的大请求
+    //      仍然被判 413**，等于白裁；
+    //   2. Node 的 fetch 看到长度与 body 不一致，可能直接抛错或让上游读超时。
+    // 删掉之后由 fetch 按实际 body 重算（变分块传输，对上游完全合法）。
+    assert.match(routeSrc, /new Headers\(req\.headers\)/);
+    assert.match(routeSrc, /forwardHeaders\.delete\("content-length"\)/);
+    assert.match(routeSrc, /headers:\s*forwardHeaders/);
+    // 原样沿用 method / url，别把请求改造成别的
+    assert.match(routeSrc, /method:\s*req\.method/);
+    assert.ok(
+      !/forward\(\s*\{[^}]*\},\s*req\.clone\(\)/.test(routeSrc),
+      "绝不拿 req.clone() 当转发源（body 会被 tee 两份）",
+    );
   });
 
   it("forward 的 identity 写死：segs 来自 chatSegs()、keyId 为 null、userId 来自会话", () => {
@@ -742,5 +787,173 @@ describe("setWebModelWhitelist([]) 的真实语义 = 回退默认名单（所以
     assert.equal(views.length, 2, "GET 和 POST 的成功响应都要带 web_models");
     // configured 语义要在注释里写清楚（configured=false 时 models 非空是正常的）
     assert.match(src, /configured: false` 时 `models` 非空是正常的/);
+  });
+});
+
+/* ================================================================== */
+/* 五、chatId 形状校验（2026-12-05 新增，V2 服务端存储）                */
+/* ================================================================== */
+
+describe("validateChatBody：chatId 只校验形状", () => {
+  it("省略 chatId → null（= 新建会话，第一轮就是这种）", () => {
+    const r = validateChatBody(textBody());
+    assert.equal(r.ok, true);
+    if (r.ok) assert.equal(r.chatId, null);
+  });
+
+  it("chatId 为 null → null（前端显式传 null 与省略等价）", () => {
+    const r = validateChatBody(textBody({ chatId: null }));
+    assert.equal(r.ok, true);
+    if (r.ok) assert.equal(r.chatId, null);
+  });
+
+  it("chatId 为正整数 → 原样返回", () => {
+    const r = validateChatBody(textBody({ chatId: 12 }));
+    assert.equal(r.ok, true);
+    if (r.ok) assert.equal(r.chatId, 12);
+  });
+
+  for (const bad of [0, -1, 1.5, "12", true, {}, [], NaN, Infinity]) {
+    it(`chatId 是 ${JSON.stringify(bad)} → 400 invalid chatId（不静默当 null）`, () => {
+      const r = validateChatBody(textBody({ chatId: bad }));
+      assert.equal(r.ok, false);
+      if (!r.ok) {
+        assert.equal(r.status, 400);
+        assert.equal(r.error, "invalid chatId");
+      }
+    });
+  }
+
+  it("chatId 不属于「联网字段」那一组：它原样留在 body 里（不删字段）", () => {
+    const body = textBody({ chatId: 7 });
+    const r = validateChatBody(body);
+    assert.equal(r.ok, true);
+    if (r.ok) assert.equal((r.body as Record<string, unknown>).chatId, 7);
+  });
+
+  it("其他校验（content 非 string）先于 chatId 判——先粗后细", () => {
+    const r = validateChatBody({
+      model: "deepseek-v4.1-flash",
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      chatId: "bad",
+    });
+    assert.equal(r.ok, false);
+    // content 那条在前，所以先报 unsupported content
+    if (!r.ok) assert.equal(r.error, "unsupported content");
+  });
+});
+
+describe("chatLimits：上下文裁剪与快照截断（V2 契约）", () => {
+  it("trimHistory：system 永远保留，且排在最前", () => {
+    const msgs = [
+      { role: "user", content: "u1" },
+      { role: "system", content: "你是助手" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "u2" },
+    ];
+    const r = trimHistory(msgs);
+    assert.equal(r.dropped, 0);
+    assert.equal((r.messages[0] as { role: string }).role, "system");
+    assert.equal(r.messages.length, 4);
+  });
+
+  it("trimHistory：超过条数上限时从最老的裁，system 不动", () => {
+    const many = [];
+    many.push({ role: "system", content: "sys" });
+    for (let i = 0; i < MAX_HISTORY_MESSAGES + 10; i++) {
+      many.push({ role: i % 2 === 0 ? "user" : "assistant", content: `m${i}` });
+    }
+    const r = trimHistory(many);
+    assert.equal(r.dropped, 10);
+    assert.equal((r.messages[0] as { role: string }).role, "system");
+    // 最后一条（最新的）必须在
+    const last = many[many.length - 1] as { content: string };
+    assert.equal((r.messages[r.messages.length - 1] as { content: string }).content, last.content);
+  });
+
+  it("trimHistory：最新一条哪怕是超长单条也保留（否则这一轮无内容可问）", () => {
+    const r = trimHistory([{ role: "user", content: "x".repeat(MAX_HISTORY_CHARS + 100) }]);
+    assert.equal(r.messages.length, 1);
+    assert.equal(r.dropped, 0);
+  });
+
+  it("chatTitleFrom：压平空白、截断加省略号、空串兜底", () => {
+    assert.equal(chatTitleFrom("  你好\n世界  "), "你好 世界");
+    assert.equal(chatTitleFrom("   "), "新对话");
+    const long = chatTitleFrom("字".repeat(100));
+    assert.equal(Array.from(long).length, CHAT_TITLE_MAX_CHARS + 1);
+    assert.ok(long.endsWith("…"));
+  });
+
+  it("trimSentPayload：不超限原样返回，超限换成带标记的截断对象", () => {
+    const small = [{ role: "user", content: "hi" }];
+    assert.deepEqual(trimSentPayload(small), small);
+
+    const huge = [{ role: "user", content: "x".repeat(SENT_PAYLOAD_MAX_BYTES) }];
+    const t = trimSentPayload(huge) as { truncated: boolean; preview: string };
+    assert.equal(t.truncated, true);
+    assert.ok(t.preview.length > 0);
+  });
+});
+
+describe("默认 system prompt 注入（2026-12-05 用户要求）", () => {
+  it("没有任何 system → 插到最前面，其余原样保序", () => {
+    const msgs = [
+      { role: "user", content: "你好" },
+      { role: "assistant", content: "在" },
+      { role: "user", content: "继续" },
+    ];
+    const out = injectDefaultSystemPrompt(msgs);
+    assert.equal(out.length, 4);
+    assert.equal((out[0] as { role: string }).role, "system");
+    assert.equal((out[0] as { content: string }).content, DEFAULT_SYSTEM_PROMPT);
+    // 原顺序不变
+    assert.deepEqual(out.slice(1), msgs);
+    // 不就地改入参（返回新数组）
+    assert.equal(msgs.length, 3);
+  });
+
+  it("前端已经给了 system → 原样返回，不覆盖", () => {
+    const msgs = [
+      { role: "system", content: "我是自定义的" },
+      { role: "user", content: "你好" },
+    ];
+    const out = injectDefaultSystemPrompt(msgs);
+    assert.equal(out, msgs, "有 system 时应当是把入参原样返回（同一个引用）");
+    assert.equal((out[0] as { content: string }).content, "我是自定义的");
+  });
+
+  it("只有一条 system 且不在第一位的，也算「已有 system」", () => {
+    const msgs = [
+      { role: "user", content: "你好" },
+      { role: "system", content: "系统" },
+    ];
+    const out = injectDefaultSystemPrompt(msgs);
+    assert.equal(out.length, 2, "不许因为位置不对就再插一条");
+  });
+
+  it("注入后再裁剪：system 一定活着且在最前（顺序不能反）", () => {
+    const many: unknown[] = [];
+    for (let i = 0; i < MAX_HISTORY_MESSAGES + 20; i++) {
+      many.push({ role: i % 2 === 0 ? "user" : "assistant", content: `m${i}` });
+    }
+    const r = trimHistory(injectDefaultSystemPrompt(many));
+    assert.ok(r.dropped > 0);
+    assert.equal((r.messages[0] as { role: string }).role, "system");
+    assert.equal((r.messages[0] as { content: string }).content, DEFAULT_SYSTEM_PROMPT);
+  });
+
+  it("默认文案不承诺做不到的事：不提联网 / 图片 / 工具", () => {
+    for (const word of ["联网", "搜索", "图片", "多模态", "工具调用"]) {
+      assert.ok(!DEFAULT_SYSTEM_PROMPT.includes(word), `默认 system 不该提「${word}」`);
+    }
+  });
+
+  it("/api/chat 源码里：注入必须在 trimHistory 之前", () => {
+    const src = readFileSync(fileURLToPath(new URL("../src/app/api/chat/route.ts", import.meta.url)), "utf8");
+    const iInject = src.indexOf("injectDefaultSystemPrompt(");
+    const iTrim = src.indexOf("trimHistory(");
+    assert.ok(iInject > 0 && iTrim > 0);
+    assert.ok(iInject < iTrim, "注入 system 必须在裁剪之前，否则快照顺序会对不上");
   });
 });
