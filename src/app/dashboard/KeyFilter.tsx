@@ -5,6 +5,12 @@
  *  - 选中的密钥记在地址栏的 ?key_id= 上，不是记在内存里。好处：
  *    刷新、分享链接、从记录页返回都能保持同一把密钥的视角；
  *    页面重新加载时也天然按新密钥重新查一遍所有数据。
+ *  - **「网页版（无密钥）」单独一档，记在 ?source=web 上**（2026-12-05 加）。
+ *    网页版的调用 key_id 恒为 null，以前下拉里只有「全部」+ 各把密钥，
+ *    用户选了某把密钥后按 key_id 筛，网页版用量一条都不显示，而他会以为那就是全部。
+ *    这一项由后端翻译成 `key_id is null`，**不塞假 key_id**（那是脏数据：
+ *    0 / -1 会污染 key_id 列、还可能和真 key 撞号）。
+ *    source=web 与 key_id 互斥，后端同时收到会回 400。
  *  - 列表来自 GET /api/keys，只返回当前用户自己的密钥，且只有掩码没有明文：
  *    字段是 { id, name, key_prefix, masked, status }，显示时优先用后端拼好的 masked。
  *  - 接口不通时安静降级成「只有全部密钥一项」，不弹错误——
@@ -46,23 +52,43 @@ function keyLabel(k: KeyItem): string {
   return (k.name ?? "").trim() || "未命名密钥";
 }
 
-/** 从地址栏读当前选中的密钥 id；null = 全部密钥 */
-function readUrlKey(): number | null {
-  const raw = new URLSearchParams(window.location.search).get("key_id");
+/**
+ * 当前筛选：要么看全部（null），要么某把密钥（number），要么只看网页版（"web"）。
+ * 用三个形态而不是「number | null + 一个布尔」，是因为这三个选项在地址栏里
+ * 各自对应不同参数（无 / ?key_id=N / ?source=web），加一个布尔位很容易写出
+ * 两个字段互相矛盾的组合。
+ */
+type Selection = number | "web" | null;
+
+/** 从地址栏读当前选中项；null = 全部密钥 */
+function readUrlSelection(): Selection {
+  const sp = new URLSearchParams(window.location.search);
+  // 网页版优先：正常流程里两者不会同时出现（KeyFilter 自己会清掉另一个），
+  // 手改地址栏塞成两个的话，跟后端一样按「互斥」处理，这里只认 source=web。
+  if (sp.get("source") === "web") return "web";
+  const raw = sp.get("key_id");
   const n = Number(raw);
   return raw && Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** 选中项对应的显示名 */
+function selectionLabel(sel: Selection, keys: KeyItem[]): string {
+  if (sel === null) return "全部密钥";
+  if (sel === "web") return "网页版（无密钥）";
+  const k = keys.find((x) => x.id === sel);
+  return k ? keyLabel(k) : "全部密钥";
 }
 
 export function KeyFilter() {
   const [keys, setKeys] = useState<KeyItem[]>([]);
   const [open, setOpen] = useState(false);
-  const [current, setCurrent] = useState<number | null>(null);
+  const [current, setCurrent] = useState<Selection>(null);
   /** 密钥列表拉过了没（没拉到就只显示「全部密钥」） */
   const [ready, setReady] = useState(false);
 
   // 首次挂载：先读地址栏，再拉密钥列表
   useEffect(() => {
-    setCurrent(readUrlKey());
+    setCurrent(readUrlSelection());
     let alive = true;
     (async () => {
       try {
@@ -109,25 +135,33 @@ export function KeyFilter() {
 
   /**
    * 选一项：改地址栏（replaceState，不刷历史）→ 派发 relay:keyfilter，
-   * 页面里的原生脚本收到后按新密钥重新拉全部数据。
+   * 页面里的原生脚本收到后按新选择重新拉全部数据。
    * 脚本还没接管（启动瞬间点到）时 120ms 后兜底整页刷新，保证状态一定对得上。
+   *
+   * 地址栏只有三个合法形态，其余参数一律清掉：
+   *   - 全部密钥：无 key_id、无 source
+   *   - 某把密钥：?key_id=N，且**不带** source（后端两者互斥，并存会 400）
+   *   - 网页版：?source=web，且**不带** key_id（同上）
    */
-  const select = useCallback((id: number | null) => {
+  const select = useCallback((sel: Selection) => {
     setOpen(false);
-    setCurrent(id);
+    setCurrent(sel);
     const url = new URL(window.location.href);
-    if (id === null) url.searchParams.delete("key_id");
-    else url.searchParams.set("key_id", String(id));
+    url.searchParams.delete("key_id");
+    url.searchParams.delete("source");
+    if (typeof sel === "number") url.searchParams.set("key_id", String(sel));
+    else if (sel === "web") url.searchParams.set("source", "web");
     window.history.replaceState(null, "", url.pathname + (url.search || "") + url.hash);
 
-    window.dispatchEvent(new CustomEvent("relay:keyfilter", { detail: { keyId: id } }));
+    window.dispatchEvent(new CustomEvent("relay:keyfilter", { detail: { keyId: sel } }));
     setTimeout(() => {
       const w = window as unknown as { __relayKeyFilterBound?: boolean };
       if (!w.__relayKeyFilterBound) window.location.reload();
     }, 120);
   }, []);
 
-  const currentKey = current === null ? null : keys.find((k) => k.id === current) ?? null;
+  const currentKey =
+    typeof current === "number" ? keys.find((k) => k.id === current) ?? null : null;
 
   return (
     <>
@@ -141,7 +175,7 @@ export function KeyFilter() {
           onClick={() => setOpen(true)}
         >
           <span className="kf-dot" aria-hidden="true" />
-          <span className="kf-text">{currentKey ? keyLabel(currentKey) : "全部密钥"}</span>
+          <span className="kf-text">{selectionLabel(current, keys)}</span>
           <span className="kf-caret" aria-hidden="true">▾</span>
         </button>
         {/* 选中某把密钥后，按钮旁边再挂一个掩码：确认「就是这把」 */}
@@ -178,6 +212,19 @@ export function KeyFilter() {
                   <span className="kf-item-sub">账号下所有密钥合在一起统计</span>
                 </span>
                 <span className="kf-check" aria-hidden="true">{current === null ? "✓" : ""}</span>
+              </button>
+
+              {/* 网页版：key_id 恒为 null 的那批调用，后端翻译成 key_id is null */}
+              <button
+                type="button"
+                className={"kf-item" + (current === "web" ? " sel" : "")}
+                onClick={() => select("web")}
+              >
+                <span className="kf-item-main">
+                  <span className="kf-item-name">网页版（无密钥）</span>
+                  <span className="kf-item-sub">在网页对话里直接发起、没用密钥的调用</span>
+                </span>
+                <span className="kf-check" aria-hidden="true">{current === "web" ? "✓" : ""}</span>
               </button>
 
               {keys.map((k) => {

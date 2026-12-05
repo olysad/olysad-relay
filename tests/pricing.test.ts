@@ -206,3 +206,38 @@ describe("lookup：放宽匹配后仍要守住的错配边界", () => {
     assert.equal(lookup(withMini, "gpt-4o-mini")?.prompt_per_mtok, 0.15);
   });
 });
+
+// ── 模型名 trim（2026-12-05，对抗复核抓到的漏钱路径）──────────────────────
+//
+// 模型名是客户端可控的：`" deepseek-v4-flash "` 能通过白名单（白名单判定前 trim），
+// 但以前 lookup 不 trim → 查不到单价 → rowCost 按 0 算 → **这笔在限额上完全免费**。
+// 这是白名单本身要堵的洞从侧门又开回来的路径。
+describe("lookup：模型名 trim（2026-12-05 对抗复核）", () => {
+  it("带前后空格也能命中单价", () => {
+    const table = new Map<string, Price>([
+      ["deepseek-v4-flash", { prompt_per_mtok: 0.14, completion_per_mtok: 0.28 }],
+    ]);
+    for (const name of [
+      "deepseek-v4-flash",
+      " deepseek-v4-flash",
+      "deepseek-v4-flash ",
+      "  deepseek-v4-flash  ",
+    ]) {
+      assert.ok(lookup(table, name), `应当命中单价: ${JSON.stringify(name)}`);
+    }
+  });
+
+  it("先查原样、再查 trim —— 表里有带空格条目时原样优先", () => {
+    const table = new Map<string, Price>([
+      ["m", { prompt_per_mtok: 1, completion_per_mtok: 1 }],
+      [" m ", { prompt_per_mtok: 9, completion_per_mtok: 9 }],
+    ]);
+    assert.equal(lookup(table, " m ")?.prompt_per_mtok, 9, "原样命中应当优先");
+    assert.equal(lookup(table, "m")?.prompt_per_mtok, 1);
+  });
+
+  it("trim 之后仍然走前缀剥离那一层", () => {
+    const table = new Map<string, Price>([["gemini-4-hydrogen", { prompt_per_mtok: 1, completion_per_mtok: 1 }]]);
+    assert.ok(lookup(table, " google-vertex/gemini-4-hydrogen "), "trim + 前缀剥离应当命中");
+  });
+});

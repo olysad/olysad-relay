@@ -43,19 +43,35 @@ export interface Scope {
   userId: number;
   /** 只看这把密钥；null = 范围内全部 */
   keyId: number | null;
+  /**
+   * 只看「网页版」（没带密钥的调用，`key_id is null`）。与 keyId 互斥。
+   *
+   * 为什么要有这一维（2026-12-05 修的真实漏洞）：网页版记录 key_id 恒为 null，
+   * 用户选了某把密钥后按 `key_id = N` 筛，网页版用量一条都不显示，
+   * 而用户以为看到的就是全部。现在多给一个「网页版」选项，翻译成 `is null`。
+   * **不能**用假 key_id（0 / -1）表达它：那会把筛选语义搞脏，还可能撞上真 key。
+   */
+  source?: "web" | null;
 }
 
 export type ScopeResult = { ok: true; scope: Scope } | { ok: false; status: 400 | 404 };
 
 /**
- * 把「登录用户 + 可选的 ?key_id=」翻译成查询范围。
+ * 把「登录用户 + 可选的 ?key_id= / ?source=web」翻译成查询范围。
+ *   - key_id 与 source=web 同时出现 → 400（互斥：一把具体的 key 不可能是「网页版」）
  *   - key_id 不是自己的 → 404（不告诉对方「存在但不是你的」）
  *   - key_id 不合法 → 调用方已经用 parseKeyId 挡掉，这里兜底 400
  */
 export async function buildScope(
   user: { id: number; role: "admin" | "user" },
   keyId: number | null,
+  source: string | null = null,
 ): Promise<ScopeResult> {
+  if (source != null && source !== "web") return { ok: false, status: 400 };
+  if (keyId != null && source === "web") return { ok: false, status: 400 };
+  if (source === "web") {
+    return { ok: true, scope: { role: user.role, userId: user.id, keyId: null, source: "web" } };
+  }
   if (keyId == null) return { ok: true, scope: { role: user.role, userId: user.id, keyId: null } };
   if (!Number.isInteger(keyId) || keyId <= 0) return { ok: false, status: 400 };
   const key = await getKeyById(keyId);
@@ -73,16 +89,28 @@ export async function buildScope(
  * **从此在控制台和记录页里消失**；额度照常累计、照常 402，但用户核对不了账。
  *
  * 现在普通用户按 `relay_usage.user_id` 筛（那一列每笔调用都写，删 key 不影响）。
- * 三种形态，语义各不相同，别混：
+ * 几种形态，语义各不相同，别混：
  *   - `"all"`：不加条件（管理员）
  *   - `{ column: "key_id", value }`：只看这一把密钥（带 ?key_id= 时）
+ *   - `{ column: "key_id", value: null }`：只看网页版（带 ?source=web 时，翻成 `is null`）
+ *     + `andUser`：再 AND 一个 `user_id = andUser`（普通用户才有，见 scopeFilterIds）
  *   - `{ column: "user_id", value }`：只看这个账号（普通用户的默认范围）
  *   - `number[]`：**旧形态**，仅保留给还没迁移的调用方；空数组 = 恒假
  */
 export type UsageScopeFilter =
   | "all"
   | number[]
-  | { column: "key_id" | "user_id"; value: number };
+  | {
+      /** 主筛选列 */
+      column: "key_id" | "user_id";
+      value: number | null;
+      /**
+       * 额外叠加的 AND 条件。目前只有「普通用户 + source=web」用到：
+       * 只按 `key_id is null` 筛会把**别人的**老记录（全局令牌时代，key_id 与
+       * user_id 双 null 的那批）也带出来，属于越权。见 scopeFilterIds。
+       */
+      andUser?: number | null;
+    };
 
 /**
  * 把范围翻译成查询条件。
@@ -100,6 +128,22 @@ export type UsageScopeFilter =
  * 那些记录确实分不清是谁的，只有管理员「全部」能看到。
  */
 export async function scopeFilterIds(scope: Scope): Promise<UsageScopeFilter> {
+  // 网页版优先判断：它和 keyId 互斥，buildScope 已经拦住并存的情况。
+  // 语义：`key_id is null` 的那批调用。
+  //
+  // **普通用户必须再 AND 一个 user_id**（2026-12-05 修，线上实测得到的教训）：
+  // 线上 `relay_usage` 里 `key_id is null` 的行有 76 条，其中 64 条是
+  // 全局令牌时代的老记录（`key_id` 和 `user_id` 都是 null）。只按 `key_id is null`
+  // 筛，普通用户会看到这 64 条**不属于他的**记录——这是新引入的越权。
+  //
+  // 为什么不能干脆改成按 user_id 筛：那样「网页版」就等于「全部」（该账号所有记录
+  // 都有 user_id），筛选器形同虚设。所以是「主条件 is null + AND user_id」的复合。
+  // 管理员不加 andUser：他本来就该看全部，包括那些分不清是谁的老记录。
+  if (scope.source === "web") {
+    return scope.role === "admin"
+      ? { column: "key_id", value: null }
+      : { column: "key_id", value: null, andUser: scope.userId };
+  }
   if (scope.keyId != null) return { column: "key_id", value: scope.keyId };
   if (scope.role === "admin") return "all";
   return { column: "user_id", value: scope.userId };
@@ -112,14 +156,19 @@ export async function scopeFilterIds(scope: Scope): Promise<UsageScopeFilter> {
  * 普通用户按 user_id 筛，自然只命中自己的（那些老记录 user_id 也是 null）。
  * 按某把具体密钥筛选时，自然只剩 key_id 匹配的。
  *
- * 用最小结构描述查询构造器：只要它提供 eq / in / lt 并且原样返回自己就够了，
+ * 用最小结构描述查询构造器：只要它提供 eq / in / lt / is 并且原样返回自己就够了，
  * 这样 Supabase 的完整链式类型能一路带到调用点（.order / .range / .limit 都还在）。
+ *
+ * **链式调用不可变的前提**：Supabase 的这些构造器每次都返回自身（同一个 PostgrestFilterBuilder），
+ * 所以 `return q.is(...)` 之后再没有机会补第二个条件——叠加条件必须**按顺序都挂上**
+ * 再返回。这也是下面写成 q1 → q2 → q3 逐步赋值的原因（每条都基于上一条的返回值）。
  */
 export function applyUsageScope<
   Q extends {
     eq(column: never, value: never): Q;
     in(column: "key_id", values: number[]): Q;
     lt(column: "id", value: number): Q;
+    is(column: never, value: null): Q;
   },
 >(q: Q, ids: UsageScopeFilter): Q {
   if (ids === "all") return q;
@@ -129,11 +178,25 @@ export function applyUsageScope<
     if (!ids.length) return q.lt("id", 0);
     return q.in("key_id", ids);
   }
-  if (ids.column === "key_id") {
-    return (q as unknown as { eq(column: "key_id", value: number): Q }).eq("key_id", ids.value);
+
+  let out = q;
+  if (ids.value == null) {
+    // value = null → 网页版记录。PostgREST 里「等于 null」必须写成 `is null`，
+    // 写成 `eq("key_id", null)` 生成的是 `key_id=eq.null`，一条都匹配不上（静默空结果）。
+    out = (out as unknown as { is(column: "key_id" | "user_id", value: null): Q }).is(ids.column, null);
+  } else {
+    // eq 的形参是 never，这里一次具体化交给 Supabase 的链式类型。
+    out = (out as unknown as { eq(column: "key_id" | "user_id", value: number): Q }).eq(ids.column, ids.value);
   }
-  // user_id 走 eq。类型上 eq 的形参是 never，这里一次具体化交给 Supabase 的链式类型。
-  return (q as unknown as { eq(column: "user_id", value: number): Q }).eq("user_id", ids.value);
+
+  // 复合条件：再 AND 一个 user_id（目前只有「普通用户 + 网页版」会用到）。
+  // 必须在上面的主条件**之后**挂到同一个构造器上——两个条件是链式 AND 关系，
+  // 少挂任何一个都会变成越权（只 user_id = 网页版筛选失效；
+  // 只 key_id is null = 看到别人的老记录）。
+  if (ids.andUser != null) {
+    out = (out as unknown as { eq(column: "user_id", value: number): Q }).eq("user_id", ids.andUser);
+  }
+  return out;
 }
 
 /**
@@ -261,26 +324,84 @@ function emptyStats(days: number): StatsSummary {
 }
 
 /**
- * 控制台用：拉最近的调用记录并在服务端聚合，避免前端拿到全量数据。
- * scope 决定能看到谁的数据（普通用户=自己的密钥），见 buildScope。
+ * 统计窗口里的一行调用记录（聚合只需要这几个字段）。
+ * 明写成结构而不是 `Record<string, unknown>`：select 字符串太长，Supabase 推不出准确类型，
+ * 不收窄的话下面每个字段都变成 unknown，还得满屏 as。
+ * Supabase 推出来的可能是非 null 的 string，所以这边一律写成宽类型再统一 Number()/?? 收窄。
  */
+interface StatsRow {
+  created_at: string | null;
+  path: string | null;
+  model: string | null;
+  status: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  duration_ms: number | null;
+  client_ip: string | null;
+  cost_usd: number | string | null;
+  cost_kind: string | null;
+  settled_at: string | null;
+}
+
+/**
+ * 统计要拉的行数上限（防御用）。
+ * 翻页到底本来不设限，但一个 90 天窗口里
+ * 真有百万级调用时，一次统计请求扫全表会把 Supabase 拖垮，也会把这个函数
+ * 的耗时顶到超时。到了上限记一行日志（**不静默**给个错数）。
+ */
+const STATS_HARD_CAP = 200_000;
+/** 翻页步长。刻意用 1000：正好等于 Supabase 默认 max-rows，不浪费请求也不会被截断 */
+const STATS_PAGE_SIZE = 1000;
+
+/**
+ * 拉窗口内的调用明细，**翻页到底**。
+ *
+ * 为什么不能再写 `.limit(5000)`（2026-12-05 修，审查 A1）：
+ * Supabase/PostgREST 的 `max-rows` 默认 1000，`.limit(5000)` 只让服务端「最多给 5000」，
+ * 实际仍被 max-rows 砍到 1000 行，**超出部分静默丢弃**——调用次数 / token / 金额全部偏小，
+ * 而且一点报错都没有。网页版上线后单个账号 7 天超过 1000 次并不难，这个坑会变成日常。
+ *
+ * 写法照 `quota.ts:sumCostPages`（那边是拿钱做判断，早就翻页了），要点有两条：
+ *   1. 结束条件用「这一页是空」而不是「这页不满 PAGE_SIZE」——不依赖 max-rows 的具体值，
+ *      max-rows 哪天调小也不会在第一页就误判「读完了」；
+ *   2. 前进量按**实际拿到的行数**走，不能写死 `from += PAGE_SIZE`，否则 max-rows 比
+ *      PAGE_SIZE 小时会直接跳过中间一段。
+ * 排序固定成 `created_at desc, id desc`（id 兜底保证同秒记录有稳定顺序），翻页不重不漏。
+ */
+async function fetchStatsRows(ids: UsageScopeFilter, since: string): Promise<StatsRow[]> {
+  const out: StatsRow[] = [];
+  let from = 0;
+  while (from < STATS_HARD_CAP) {
+    const q = adminClient()
+      .from("relay_usage")
+      .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip,cost_usd,cost_kind,settled_at,key_id")
+      .eq("path", CHAT_PATH)
+      .gte("created_at", since);
+    // range 是闭区间 [from, to]，所以减 1
+    const { data, error } = await applyUsageScope(q, ids)
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(from, from + STATS_PAGE_SIZE - 1);
+    if (error) throw new Error(error.message);
+    // select 里带了 key_id，但 StatsRow 不需要它（统计不按密钥拆），
+    // 多的字段对结构化类型无害，这里直接当 StatsRow 用。
+    const rows = (data ?? []) as unknown as StatsRow[];
+    out.push(...rows);
+    if (rows.length === 0) return out;
+    from += rows.length;
+  }
+  console.error(`[usage] 统计窗口内记录超过 ${STATS_HARD_CAP} 行，统计数字可能偏小`);
+  return out;
+}
+
 export async function loadStats(scope: Scope, limitDays = 7): Promise<StatsSummary> {
   const days = Math.min(Math.max(Math.round(limitDays) || 7, 1), 90);
   const ids = await scopeFilterIds(scope);
 
   // 多拉一天，避免时区偏移把窗口边缘的记录漏掉
   const since = new Date(Date.now() - (days + 1) * 86400_000).toISOString();
-  const q = adminClient()
-    .from("relay_usage")
-    .select("created_at,path,model,status,prompt_tokens,completion_tokens,total_tokens,duration_ms,client_ip,cost_usd,cost_kind,settled_at,key_id")
-    .eq("path", CHAT_PATH)
-    .gte("created_at", since);
-  const { data, error } = await applyUsageScope(q, ids)
-    .order("created_at", { ascending: false })
-    .limit(5000);
-
-  if (error) throw new Error(error.message);
-  const rows = data ?? [];
+  const rows = await fetchStatsRows(ids, since);
 
   const byModel = new Map<string, { calls: number; total_tokens: number }>();
   const byDay = new Map<string, { calls: number; total_tokens: number }>();
@@ -331,13 +452,15 @@ export async function loadStats(scope: Scope, limitDays = 7): Promise<StatsSumma
     by_day: [...byDay].map(([day, v]) => ({ day, ...v }))
       .sort((a, b) => a.day.localeCompare(b.day)),
     recent: rows.slice(0, RECENT_LIMIT).map((r) => ({
-      created_at: r.created_at,
-      path: r.path,
+      // 这几列在 DB 里都是 not null；类型写宽是为了 select 字符串推不出准确类型，
+      // 这里统一兜一下，语义不变（以前是 as 过去的，等于信了 Supabase 的类型）。
+      created_at: r.created_at ?? "",
+      path: r.path ?? "",
       client_ip: r.client_ip,
       model: r.model,
-      status: r.status,
+      status: r.status ?? 200,
       total_tokens: r.total_tokens,
-      duration_ms: r.duration_ms,
+      duration_ms: r.duration_ms ?? 0,
       cost_usd: r.cost_usd == null ? null : Number(r.cost_usd),
       cost_kind: r.cost_kind ?? null,
       // 「待定」只用于成功但金额还没结清的调用（上游计费延迟）。

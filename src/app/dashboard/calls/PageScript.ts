@@ -28,10 +28,16 @@ const costText = (r) => {
   if (r.cost_pending) return '待定';
   return r.cost_usd === null || r.cost_usd === undefined ? '—' : money(r.cost_usd);
 };
-/** 密钥短标签：只显示 sk-oly- 后的 4 位，完整前缀放在 title 里 */
+/**
+ * 密钥短标签：只显示 sk-oly- 后的 4 位，完整前缀放在 title 里。
+ *
+ * key_prefix 为空 = 这次调用没带密钥（网页版）。**不能留白**：
+ * 空单元格看起来像「数据缺了」，用户分不清是网页版还是接口出问题。
+ * 所以空前缀一律渲染成「网页版」标签（.keytag.web，样式在 keyfilterCss.ts）。
+ */
 const keyTag = (r) => r.key_prefix
   ? '<span class="keytag" title="' + esc(r.key_prefix) + '">' + esc(String(r.key_prefix).replace('sk-oly-', '')) + '</span>'
-  : '';
+  : '<span class="keytag web">网页版</span>';
 
 const LIMIT = 30;
 let cur = 1;
@@ -50,9 +56,14 @@ function currentQuery(page) {
   document.querySelectorAll('.filters select[data-filter]').forEach(sel => {
     params.set(sel.dataset.filter, sel.value);
   });
-  // 密钥筛选：KeyFilter 把选择写在地址栏 ?key_id= 上，这里直接读
-  const k = new URLSearchParams(location.search).get('key_id');
+  // 密钥筛选：KeyFilter 把选择写在地址栏上，这里直接读。
+  //   - ?key_id=N → 只看这把密钥
+  //   - ?source=web → 只看网页版（key_id is null 的那批），后端翻成 is null 筛选
+  // 两者互斥（后端同时收到回 400）：地址栏手改成两个都在时只发 key_id，不把必然失败的组合发出去。
+  const sp = new URLSearchParams(location.search);
+  const k = sp.get('key_id');
   if (k && /^\d+$/.test(k)) params.set('key_id', k);
+  else if (sp.get('source') === 'web') params.set('source', 'web');
   return params.toString();
 }
 
@@ -67,7 +78,7 @@ function renderList(rows) {
       esc(r.path) + '</td><td class="mono">' +
       esc(r.client_ip || '-') + '</td><td>' + esc(r.model || '-') + '</td><td class="' + (r.status >= 400 ? 'bad' : 'ok') + '">' +
       r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + r.duration_ms + 'ms</td><td class="mono">' +
-      costText(r) + '</td><td>' + (keyTag(r) || '-') + '</td></tr>').join('') +
+      costText(r) + '</td><td>' + keyTag(r) + '</td></tr>').join('') +
     '</table>' +
     // 窄屏：一行只放时间/模型/状态，其余折叠，点 ⋯ 展开
     '<div class="recent-list">' + rows.map(r => {
@@ -84,7 +95,7 @@ function renderList(rows) {
         '<div class="rdetail"><div class="rinner">' +
           '<div><span>路径</span><code>' + esc(r.path) + '</code></div>' +
           '<div><span>IP</span><code>' + esc(r.client_ip || '-') + '</code></div>' +
-          '<div><span>密钥</span><code>' + (r.key_prefix ? esc(r.key_prefix) : '-') + '</code></div>' +
+          '<div><span>密钥</span><code>' + keyTag(r) + '</code></div>' +
           '<div><span>tokens</span><b>' + (r.total_tokens ?? '-') + '</b></div>' +
           '<div><span>耗时</span><b>' + r.duration_ms + 'ms</b></div>' +
           '<div><span>金额</span><b class="cost">' + costText(r) + '</b></div>' +

@@ -31,8 +31,23 @@ const keyId = () => {
   const n = Number(raw);
   return raw && Number.isFinite(n) && n > 0 ? String(n) : null;
 };
-/** 列表行要显示「是哪把密钥调的」时用的短标签 */
+/**
+ * 「只看网页版」：地址栏 ?source=web（KeyFilter 的「网页版（无密钥）」那一项）。
+ * 网页版记录 key_id 恒为 null，用 ?key_id= 是筛不出来的，后端把它翻译成 key_id is null。
+ * 与 key_id 互斥：两个都在时**只发 key_id**（老链接 / 手改地址栏的兜底），
+ * 免得把必然 400 的组合发出去、把整页统计打成失败态。
+ */
+const isWebSource = () => !keyId() && new URLSearchParams(location.search).get('source') === 'web';
+/**
+ * 列表行要显示「是哪把密钥调的」时用的短标签。
+ * key_prefix 为空 = 没带密钥的调用（网页版）。这里**返回空串**，由调用方显示空白占位，
+ * 真正的「网页版」标签在调用方按 key_prefix 为空判断后渲染（见 keyCell / keyName）。
+ */
 const keyTag = (r) => r.key_prefix ? '<span class="keytag" title="' + r.key_prefix + '">' + String(r.key_prefix).replace('sk-oly-', '') + '</span>' : '';
+/** 密钥列（表格）：没有前缀就是网页版，显示成标签而不是留白——白让人以为数据缺了 */
+const keyCell = (r) => keyTag(r) || '<span class="keytag web">网页版</span>';
+/** 密钥名（窄屏详情 / 展开行）：同理，空前缀显示「网页版」 */
+const keyName = (r) => (r.key_prefix ? esc(r.key_prefix) : '<span class="keytag web">网页版</span>');
 /** 单次调用金额：上游计价到 $0.000001，低于 1 分也照实显示 */
 const money = (n) => {
   if (n === null || n === undefined) return '—';
@@ -98,9 +113,13 @@ async function load(days) {
   // 记住当前周期，「刷新」按钮按这个周期重新拉
   currentDays = days;
   const k = keyId();
+  const params = new URLSearchParams();
+  params.set('days', String(days));
+  if (k) params.set('key_id', k);
+  else if (isWebSource()) params.set('source', 'web');
   let res;
   try {
-    res = await fetch('/api/stats?days=' + days + (k ? '&key_id=' + encodeURIComponent(k) : ''));
+    res = await fetch('/api/stats?' + params.toString());
   } catch {
     // 断网/服务没起来时 fetch 直接 reject。以前这里没人接，页面永远停在「加载中…」
     statsError('网络错误，请检查网络后重试');
@@ -137,7 +156,7 @@ async function load(days) {
   $('recent').innerHTML = s.recent.length
     ? '<table class="wide-only"><tr><th>时间</th><th>IP</th><th>模型</th><th>密钥</th><th>状态</th><th>tokens</th><th>耗时</th><th>金额</th></tr>' +
       s.recent.map(r => '<tr><td>' + new Date(r.created_at).toLocaleString('zh-CN') + '</td><td class="mono">' +
-        esc(r.client_ip || '-') + '</td><td>' + esc(r.model || '-') + '</td><td>' + (keyTag(r) || '-') + '</td><td class="' + (r.status >= 400 ? 'bad' : 'ok') + '">' +
+        esc(r.client_ip || '-') + '</td><td>' + esc(r.model || '-') + '</td><td>' + keyCell(r) + '</td><td class="' + (r.status >= 400 ? 'bad' : 'ok') + '">' +
         r.status + '</td><td>' + (r.total_tokens ?? '-') + '</td><td>' + dur(r.duration_ms) + '</td><td class="mono">' +
         costText(r) + '</td></tr>').join('') +
       '</table>' +
@@ -155,7 +174,7 @@ async function load(days) {
           '</div>' +
           '<div class="rdetail"><div class="rinner">' +
             '<div><span>IP</span><code>' + esc(r.client_ip || '-') + '</code></div>' +
-            '<div><span>密钥</span><code>' + (r.key_prefix ? esc(r.key_prefix) : '-') + '</code></div>' +
+            '<div><span>密钥</span><code>' + keyName(r) + '</code></div>' +
             '<div><span>tokens</span><b>' + (r.total_tokens ?? '-') + '</b></div>' +
             '<div><span>耗时</span><b>' + dur(r.duration_ms) + '</b></div>' +
             '<div><span>金额</span><b class="cost">' + costText(r) + '</b></div>' +

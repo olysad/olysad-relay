@@ -151,8 +151,27 @@ function lookupExactOrPrefix(table: Map<string, Price>, model: string): Price | 
  * 导出是为了让测试能直接喂纯函数表数据（不触库）；业务里请用 priceCost / estimateCostUsd。
  */
 export function lookup(table: Map<string, Price>, model: string): Price | null {
+  // 先按原样查；查不到再按 trim 后查一次。
+  //
+  // 为什么要 trim（2026-12-05，对抗复核抓到的漏钱路径）：模型名是**客户端可控的**，
+  // 而 `modelWhitelist.isModelAllowed` 判定前会 trim。于是
+  // `" deepseek-v4-flash "` 能**通过白名单**，但这里不 trim 就查不到单价
+  // → `estimateCostUsd` 返回 null → `rowCost` 按 0 算 → **这笔在限额上完全免费**。
+  // 加这一层是双保险：即使某个入口忘了归一化模型名，也不会因此白送一次调用。
+  //
+  // 注意顺序：**先查原样**再查 trim 版本，而不是一进来就 trim。
+  // 因为单价表里理论上可能存在带前后空格的条目（虽然不该有），
+  // 原样命中优先能保证「精确配置的第一优先」这个既有语义不变。
   const exact = table.get(model);
   if (exact) return exact;
+  const trimmed = model.trim();
+  if (trimmed !== model) {
+    const byTrimmed = table.get(trimmed);
+    if (byTrimmed) return byTrimmed;
+    // 下面几层（通配 / 前缀剥离）也用 trim 后的名字去试，
+    // 否则 `" google-vertex/x "` 这种既过不了原样、也过不了通配。
+    model = trimmed;
+  }
 
   // 通配行：越长越具体，取最长的那条
   let bestWild: { name: string; price: Price } | null = null;
