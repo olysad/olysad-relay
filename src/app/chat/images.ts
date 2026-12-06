@@ -205,3 +205,45 @@ export function buildContent(text: string, images: string[]): unknown {
   for (const url of images) blocks.push({ type: "image_url", image_url: { url } });
   return blocks;
 }
+
+/* ------------------------------------------------------------------ */
+/* 历史图片（R2，2026-12-06）                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 历史图片的读图地址：`/api/img/<key>`（契约 3.1）。
+ *
+ * ## 为什么走这个代理，而不是 R2 的地址
+ *
+ * 聊天图是私密内容。对象存储本身不做鉴权，直接把 R2 地址给前端等于
+ * 「拿到链接谁都能看」；走代理时服务端每次都校验 `key` 的 `u<userId>/` 前缀，
+ * 不属于自己的一律 404。代理多花的是我们自己的流量，换的是只有本人能看到自己的图。
+ *
+ * ## 为什么逐段 `encodeURIComponent`
+ *
+ * `key` 是 `u1/c7/<uuid>.jpg`，**斜杠要保留**（那是路径分隔符，整体是一个
+ * catch-all 路由段）；但每一段的其它字符都必须转义：
+ * 这不是为了「好看」，而是因为 `key` 来自服务端返回的 JSON，**它是不可信输入**。
+ * 直接拼进 URL 时，一个带 `?` / `#` / `../` 的脏值就能读到别的路径——
+ * 转义之后最坏也只是 404。
+ */
+export function historyImageUrl(key: string): string {
+  const segments = key.split("/").map((s) => encodeURIComponent(s));
+  return `/api/img/${segments.join("/")}`;
+}
+
+/**
+ * 响应头 `x-chat-images-degraded` 是不是「这一轮的图没存上」（契约 3.3 第 3 条）。
+ *
+ * 口径：头存在且值**不是空串 / `0` / `false` / `no`** 就算降级。
+ * 服务端写的是 `1` 或一个简短英文原因（`upload-failed`），两种都算；
+ * 反过来，任何代理 / 中间件顺手补一个空值不该被当成「图没存上」吓用户一跳。
+ *
+ * 值本身（原因 token）**不显示给用户**：它是英文内部标记，界面上只需要
+ * 「这一轮的图没存上，刷新后会看不到」这一句。
+ */
+export function isImagesDegraded(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") return false;
+  const v = raw.trim().toLowerCase();
+  return v !== "" && v !== "0" && v !== "false" && v !== "no";
+}

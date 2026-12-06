@@ -1,0 +1,68 @@
+-- ============================================================
+-- 20261218_chat_images.sql
+--
+-- 给 `relay_chat_messages` 加一列 `images jsonb`：网页对话的图片**引用**。
+--
+-- ## 为什么（2026-12-06）
+--
+-- 以前一张图只压成 `[N 张图片]` 写进 `content`，刷新页面后图就没了，
+-- 追问「我前面发的那张图是什么」模型也答不上来（因为它上下文里只有那行字）。
+-- 现在字节进 Cloudflare R2 私有桶，这里只存**引用和元数据**：
+--
+--   [
+--     { "key": "u1/c7/0193c1a2-3f4e-7a8b-9c0d-1e2f3a4b5c6d.jpg",
+--       "mime": "image/jpeg", "bytes": 182344 }
+--   ]
+--
+-- 不存字节的理由：一张 4MB 的图 base64 之后是 5MB+ 文本，几百条就能把
+-- Supabase 免费版的 500MB 拖死，备份和迁移也会跟着遭殃。
+-- 方案全文见 `docs/future/R2-CHAT-IMAGES.md`。
+--
+-- ## 三个刻意的决定（改之前先读）
+--
+-- ### 决定 1：`jsonb` 而不是 `text`
+--
+-- 以后按 key 反查「这张图属于哪条消息」、给清理任务算占用，都能直接在库里按 JSON 取，
+-- 不用把文本读出来在应用层解析。代价是没法在这一列上建普通的 B-tree 索引——
+-- 现在没有这个需求，真有了再单独加表达式索引。
+--
+-- ### 决定 2：**只加列、不回填**
+--
+-- 迁移之前的消息就是没有图（它们本来也从没存过图），`images` 为 null。
+-- 前端拿到 null 时继续显示 `content` 里的 `[N 张图片]`，行为和迁移前一模一样。
+-- 不要写任何 `update ... set images = '[]'`：空数组和 null 表达的是同一件事，
+-- 却会让「老数据」和「新数据」在库里长得不一样，查询和测试都要多认一种形态。
+--
+-- ### 决定 3：归属靠 key 前缀，不靠这一列做鉴权
+--
+-- 对象存储本身不做鉴权。`key` 的第一段固定是 `u<userId>/`，读图代理
+-- （`src/app/api/img/[...key]/route.ts`）只按这个前缀判断「这张图是不是你的」。
+-- 中间段 `c<chatId>/` 只是分组：新建会话的第一轮落库时 chatId 可能还不存在，
+-- 那条消息的 key 中间段写 `c0`（不是错误，清理按 `u<userId>/` 前缀扫）。
+--
+-- ## schema.sql 同步
+--
+-- 新库只跑 `schema.sql`，老库按迁移。**两处必须一起改**——
+-- 只改一处的结果是「新部署一开对话就 500」或者「老库里没有这一列」，
+-- 这个坑在 session_version / allocated_usd 上各踩过一次（见 docs/PITFALLS.md）。
+-- 本次 `supabase/schema.sql` 的 `relay_chat_messages` 已同步加上 `images jsonb`。
+--
+-- ## 安全
+--
+-- 只是给已有表加一列，**不改变任何权限**。那张表的 RLS 和
+-- `revoke ... from anon / authenticated` 由 20261215 管，这里不重复写——
+-- 重复写一份「看起来更安全的权限语句」反而会让以后改权限的人漏掉一处。
+-- 唯一需要记得的是：`content` 和 `images` 一样敏感（能推断出用户发过图），
+-- 任何新查询也必须带 `user_id`（见 chatStore.ts 文件头铁律 1）。
+--
+-- ## 可重复执行
+--
+-- `add column if not exists`，重复跑不报错。最后 `notify pgrst` 刷新 PostgREST 的
+-- schema 缓存——不刷的话，新列要等它自己重载，期间新建的查询会报「列不存在」。
+-- ============================================================
+
+alter table public.relay_chat_messages
+  add column if not exists images jsonb;
+
+-- 让 PostgREST 立刻看到新列（否则 select images 会 400「column does not exist」）
+notify pgrst, 'reload schema';

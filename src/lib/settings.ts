@@ -39,6 +39,24 @@ export const SETTING_KEYS = {
    * 漏登记不会报错，只会静悄悄地明文落库——那正是 PITFALLS 记过的坑。
    */
   webSearchKey: "web_search_key",
+  /**
+   * 图片存储（Cloudflare R2）的五个配置项，2026-12-06 新增。
+   *
+   * 用户明确要求「新增配置一律放管理面板，别逼着去 Vercel 改环境变量」，
+   * 所以它们的主来源是 relay_settings；环境变量 `R2_*` 只做兜底
+   * （读取优先级：面板值 → 环境变量 → 没有 = 整个图片存储关闭）。
+   *
+   * 前四个明码存（管理员要能看见自己配的是什么，access key id 本身也不是秘密）；
+   * **只有 secret 登记进 SECRET_KEYS**——漏登记不会报错，只会静悄悄地明文落库，
+   * 正是 PITFALLS 记过的坑。
+   */
+  r2AccountId: "r2_account_id",
+  r2Bucket: "r2_bucket",
+  /** 自定义 endpoint；没配时按 account id 拼默认值（见 lib/r2.ts） */
+  r2Endpoint: "r2_endpoint",
+  r2AccessKeyId: "r2_access_key_id",
+  /** S3 secret（加密存储，读取一律走 getSecret） */
+  r2SecretKey: "r2_secret_key",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -58,6 +76,10 @@ export const CUSTOM_HEADERS_KEY = "aihubmix_billing_header";
  * origin_verify_key 同理：它是一把「只有 CF 和本站知道」的共享密钥，
  * 谁能读到它谁就能伪造「我来自 CF」让 IP 桶信任伪造的 CF-Connecting-IP，
  * 所以必须密文落库 —— 漏登记不会报错，只会静悄悄地明文入库，正是 PITFALLS 记过的坑。
+ *
+ * r2_secret_key（2026-12-06）是 S3 签名的私钥：拿到它 + access key id 就能
+ * 任意读写整个桶（所有用户的聊天图）。它和 access key id 是一对，
+ * 但只有 secret 是秘密——登记这里，读的时候必须走 getSecret（getSetting 拿到的是密文）。
  */
 const SECRET_KEYS = new Set<string>([
   SETTING_KEYS.upstreamKey,
@@ -65,6 +87,7 @@ const SECRET_KEYS = new Set<string>([
   SETTING_KEYS.afdianToken,
   SETTING_KEYS.originVerifyKey,
   SETTING_KEYS.webSearchKey,
+  SETTING_KEYS.r2SecretKey,
 ]);
 
 /* ---------------- 加密 ---------------- */
@@ -504,6 +527,170 @@ export async function setOriginVerifyKey(value: string | null): Promise<void> {
   await setSetting(SETTING_KEYS.originVerifyKey, value);
 }
 
+/* ---------------- 图片存储（Cloudflare R2）配置 ---------------- */
+
+/**
+ * R2 的五个配置项合并后的结果（已解密、已应用「面板 → 环境变量」优先级）。
+ *
+ * **这是服务端内部类型**，`secretKey` 是明文：绝不能回给前端、
+ * 不能进日志、不能进审计 detail。后台要看「配没配」走 `r2SettingsSummary`。
+ */
+export interface R2Settings {
+  accountId: string;
+  bucket: string;
+  /** 已去掉结尾 `/` 的地址；`https://<account>.r2.cloudflarestorage.com` */
+  endpoint: string;
+  accessKeyId: string;
+  secretKey: string;
+  /** 每一项是「面板里配的」还是「读的环境变量」——后台提示用，不含值 */
+  source: {
+    accountId: R2SettingSource;
+    bucket: R2SettingSource;
+    endpoint: R2SettingSource;
+    accessKeyId: R2SettingSource;
+    secretKey: R2SettingSource;
+  };
+}
+
+/** 一项配置的来源。`none` = 面板和环境变量都没有 */
+export type R2SettingSource = "panel" | "env" | "none";
+
+/** 面板键 → 环境变量名。**优先级就是这里的顺序：先面板、后 env**（见 readR2Item） */
+const R2_ENV_NAMES: Readonly<Record<keyof Omit<R2Settings, "source">, string>> = {
+  accountId: "R2_ACCOUNT_ID",
+  bucket: "R2_BUCKET",
+  endpoint: "R2_ENDPOINT",
+  accessKeyId: "R2_ACCESS_KEY_ID",
+  secretKey: "R2_SECRET_ACCESS_KEY",
+};
+
+/**
+ * 读一项：**面板值 → 环境变量 → 空**。
+ *
+ * 为什么面板优先：用户明确要求新增配置放管理面板（改一次不用重新部署），
+ * 环境变量只是「没跑管理面板就先配着」的兜底。反过来优先环境变量的话，
+ * 面板上填了也不生效，管理员会以为是没保存。
+ *
+ * secret 必须用 `getSecret`：它才会解密。用 `getSetting` 拿到的是
+ * `v1:iv:tag:body` 那串密文，拿去签名会得到 403，而且看起来像「凭据错了」。
+ */
+async function readR2Item(
+  key: string,
+  envName: string,
+  secret = false,
+): Promise<{ value: string; source: R2SettingSource }> {
+  const panel = (secret ? await getSecret(key) : await getSetting(key))?.trim();
+  if (panel) return { value: panel, source: "panel" };
+  /*
+   * 环境变量要自己 trim：Vercel 上粘贴时常带换行，而签名的密钥里多一个 `\n`
+   * 就是另一个密钥——症状是恒定的 403，非常难查。
+   */
+  const env = (process.env[envName] ?? "").trim();
+  if (env) return { value: env, source: "env" };
+  return { value: "", source: "none" };
+}
+
+/**
+ * 读 R2 的全部配置（不判「配没配」，那个由 `getR2Configured` 决定）。
+ *
+ * endpoint 没配时按 account id 拼默认值——这是 Cloudflare 公开的固定规则，
+ * 不算猜（见 lib/r2.ts 文件头第 1 条）。account id 也没有就留空，交给配置判定。
+ */
+export async function getR2Settings(): Promise<R2Settings> {
+  const [accountId, bucket, endpointRaw, accessKeyId, secretKey] = await Promise.all([
+    readR2Item(SETTING_KEYS.r2AccountId, R2_ENV_NAMES.accountId),
+    readR2Item(SETTING_KEYS.r2Bucket, R2_ENV_NAMES.bucket),
+    readR2Item(SETTING_KEYS.r2Endpoint, R2_ENV_NAMES.endpoint),
+    readR2Item(SETTING_KEYS.r2AccessKeyId, R2_ENV_NAMES.accessKeyId),
+    readR2Item(SETTING_KEYS.r2SecretKey, R2_ENV_NAMES.secretKey, true),
+  ]);
+
+  const endpoint = (endpointRaw.value || (accountId.value ? `https://${accountId.value}.r2.cloudflarestorage.com` : ""))
+    .replace(/\/+$/, "");
+
+  return {
+    accountId: accountId.value,
+    bucket: bucket.value,
+    endpoint,
+    accessKeyId: accessKeyId.value,
+    secretKey: secretKey.value,
+    source: {
+      accountId: accountId.source,
+      bucket: bucket.source,
+      endpoint: endpointRaw.source,
+      accessKeyId: accessKeyId.source,
+      secretKey: secretKey.source,
+    },
+  };
+}
+
+/**
+ * 四项必填（account_id / bucket / access_key_id / secret_key）齐全才为 true。
+ *
+ * **缺一项就整体关闭**（fail-closed），和 `statsEnabled()` 同款：
+ * 配了一半去发请求，得到的是一个「看起来配好了、其实一直 403」的状态，
+ * 比明确「没配、历史图退回 `[N 张图片]`」难查得多。
+ *
+ * endpoint 不参与判定：没填会按 account id 拼默认值，填了才用填的。
+ */
+export async function getR2Configured(): Promise<boolean> {
+  const s = await getR2Settings();
+  return Boolean(s.accountId && s.bucket && s.accessKeyId && s.secretKey && s.endpoint);
+}
+
+/**
+ * 管理员改 R2 配置。字段不传 = 不动；传空串 = 清除这一项。
+ *
+ * `secretKey` 走 `setSetting` 即可：是否加密由 `SECRET_KEYS` 决定，
+ * 登记过就会自动加密，不在这里手动区分。
+ */
+export async function setR2Settings(input: {
+  accountId?: string | null;
+  bucket?: string | null;
+  endpoint?: string | null;
+  accessKeyId?: string | null;
+  secretKey?: string | null;
+}): Promise<void> {
+  if (input.accountId !== undefined) await setSetting(SETTING_KEYS.r2AccountId, input.accountId);
+  if (input.bucket !== undefined) await setSetting(SETTING_KEYS.r2Bucket, input.bucket);
+  if (input.endpoint !== undefined) await setSetting(SETTING_KEYS.r2Endpoint, input.endpoint);
+  if (input.accessKeyId !== undefined) await setSetting(SETTING_KEYS.r2AccessKeyId, input.accessKeyId);
+  if (input.secretKey !== undefined) await setSetting(SETTING_KEYS.r2SecretKey, input.secretKey);
+}
+
+/**
+ * 后台展示用的 R2 状态：**永远不含明文**，也不含 secret 的打码预览。
+ *
+ * 为什么 secret 连打码预览都不给：R2 的 secret 只有 32 个随机字符，
+ * 露头尾 8 个字符对暴力猜测是有意义的帮助；而这里「配没配」已经完全够用。
+ * （和上游密钥不同：那把是 `sk-` 开头的长串，打码预览能帮管理员认出是哪一把。）
+ */
+export interface R2SettingsView {
+  /** 四项必填齐全（和 `r2Configured()` 同一个判定） */
+  configured: boolean;
+  account_id: string | null;
+  bucket: string | null;
+  /** 生效的 endpoint（可能是按 account id 拼出来的默认值） */
+  endpoint: string | null;
+  access_key_id: string | null;
+  secret: { configured: boolean };
+  /** 每一项的值从哪来，后台据此提示「这是环境变量兜底的」 */
+  source: R2Settings["source"];
+}
+
+export async function r2SettingsView(): Promise<R2SettingsView> {
+  const s = await getR2Settings();
+  return {
+    configured: await getR2Configured(),
+    account_id: s.accountId || null,
+    bucket: s.bucket || null,
+    endpoint: s.endpoint || null,
+    access_key_id: s.accessKeyId || null,
+    secret: { configured: Boolean(s.secretKey) },
+    source: s.source,
+  };
+}
+
 /* ---------------- 给后台展示用 ---------------- */
 
 export interface SecretView {
@@ -555,6 +742,11 @@ export interface SettingsSummary {
     /** origin_verify_key 是否已配；只回布尔，不回明文也不回打码预览 */
     origin_key_configured: boolean;
   };
+  /**
+   * 图片存储（R2）状态。**只有布尔和明文的那几项**，secret 永远不出后端。
+   * 后台「图片存储」卡片用它回显。
+   */
+  r2: R2SettingsView;
 }
 
 /** 密钥打码：只露头尾，够辨认是哪把，又没法直接拿去用 */
@@ -600,6 +792,8 @@ export async function settingsSummary(): Promise<SettingsSummary> {
   const ipTrustModeRaw = (await getSetting(SETTING_KEYS.ipTrustMode))?.trim() || null;
   const originVerifyKey = await getOriginVerifyKey();
   const webSearchKey = await secretView(SETTING_KEYS.webSearchKey);
+  // R2 不用 secretView：它会给打码预览，而这里的 secret 连预览都不该给（理由见 r2SettingsView）
+  const r2 = await r2SettingsView();
   return {
     upstream_key: upstream,
     pricing_source: {
@@ -622,5 +816,6 @@ export async function settingsSummary(): Promise<SettingsSummary> {
       key: webSearchKey,
       configured: webSearchKey.configured,
     },
+    r2,
   };
 }

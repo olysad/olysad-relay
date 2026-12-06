@@ -473,13 +473,58 @@ describe("GET /api/me/chats/[id]：读取", () => {
     messages: [{ seq: 1, role: "user", content: "问", sent_payload: null, created_at: "t" }],
   };
 
+  /*
+   * 2026-12-06（R2 存图，契约 3.2）：`messages[]` 每项**多一个 `images` 字段**（或 null）。
+   * 这里的 `detail` 故意**不带** `images`（模拟老数据 / 数据层没给），
+   * 路由必须补成 `null`——前端靠「images 为 null」继续显示 `[N 张图片]` 那行占位。
+   */
+  const detailWithImages = {
+    ...detail,
+    messages: [{ ...detail.messages[0], images: null }],
+  };
+
   it("200 { chat: { ..., messages: [...] } }，chatId 解析成数字、userId 来自会话", async () => {
     ctl().store.getChat = { value: detail };
     const res = await idRoute.GET(req("/12", "GET"), ctx("12"));
 
     assert.equal(res.status, 200);
-    assert.deepEqual(await body(res), { chat: detail });
+    assert.deepEqual(await body(res), { chat: detailWithImages });
     assert.deepEqual(ctl().calls, [{ fn: "getChat", chatId: 12, userId: ALICE.id }]);
+  });
+
+  it("契约 3.2：messages[] 透传 images（只认 key / mime / bytes 三字段）", async () => {
+    const ref = { key: "u7/c12/0193c1a2.jpg", mime: "image/jpeg", bytes: 182344 };
+    ctl().store.getChat = {
+      value: {
+        ...detail,
+        messages: [
+          { ...detail.messages[0], images: [ref, { key: "u7/c12/x.png", mime: "image/png" }] },
+        ],
+      },
+    };
+    const res = await idRoute.GET(req("/12", "GET"), ctx("12"));
+    const out = (await body(res)) as { chat: { messages: { images: unknown }[] } };
+    assert.equal(res.status, 200);
+    // 第二项缺 bytes：仍然保留（bytes 只用于展示），补 0
+    assert.deepEqual(out.chat.messages[0]!.images, [ref, { key: "u7/c12/x.png", mime: "image/png", bytes: 0 }]);
+    // 多出来的字段被剥掉，契约 1.1 的字段集合是封闭的
+    const withExtra = { ...ref, w: 1600, evil: "x" };
+    ctl().store.getChat = { value: { ...detail, messages: [{ ...detail.messages[0], images: [withExtra] }] } };
+    const res2 = await idRoute.GET(req("/12", "GET"), ctx("12"));
+    const out2 = (await body(res2)) as { chat: { messages: { images: unknown }[] } };
+    assert.deepEqual(out2.chat.messages[0]!.images, [ref]);
+  });
+
+  it("images 形状认不出来 → null（不让脏数据把页面弄白屏）", async () => {
+    ctl().store.getChat = {
+      value: {
+        ...detail,
+        messages: [{ ...detail.messages[0], images: [{ noKey: 1 }, "x"] }],
+      },
+    };
+    const res = await idRoute.GET(req("/12", "GET"), ctx("12"));
+    const out = (await body(res)) as { chat: { messages: { images: unknown }[] } };
+    assert.equal(out.chat.messages[0]!.images, null);
   });
 
   it("**查询串里的 user_id 被无视**：?user_id=9 仍然按自己的 id 查", async () => {

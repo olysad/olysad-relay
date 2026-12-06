@@ -35,6 +35,8 @@ src/
 │   │                               #   ToastBridge / notFoundPage / styles / toastHelper /
 │   │                               #   session.ts / session.server.ts）
 │   └── api/
+│       ├── img/[...key]/                           # R2 读图代理（鉴权 + key 形状校验，越权与不存在同 404）
+│       ├── chat/{route,r2Images,guard}.ts          # 网页对话；r2Images 是图片上传/取回的纯逻辑（不抛）
 │       ├── auth/{login,logout,logout-all,register}/  # 登录 / 退出 / 退出所有设备 / 注册（恒 403）
 │       ├── me/{route,quota}        # 当前用户 / 我的额度
 │       ├── keys/                   # 密钥增删改查（keys/route.ts + keys/[id]/route.ts）
@@ -76,6 +78,9 @@ src/
     ├── budget.ts     # 剩余估算余额 + 分配限额的总额校核
     ├── quota.ts      # 用量限额：判定层（按 relay_usage.user_id 求和，删 key 不清零）
     ├── selfUsage.ts  # 用量限额：展示层（给 /dashboard 的余额和百分比）
+    ├── r2.ts         # Cloudflare R2（手写 SigV4）：putImage / getImage / deleteImages / headBucket
+    │                 #   r2Configured 直接转出 settings 的判定，「配没配」只有一处定义
+    ├── webSearchLog.ts # 联网搜索的用量记录（站长付钱，有硬上限）
     └── usage.ts      # 记录、聚合、分页查询、按密钥查用量
 supabase/schema.sql             # 建表语句（全量，新库一次建完）
 supabase/migrations/            # 增量迁移，已有项目按文件名顺序执行
@@ -278,6 +283,28 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
   `spentByUser` / `isOverLimit`），它**不 import `usage.ts`**：余额和用量是两件事，
   `/api/balance` 在路由层把两者的结果并起来，任意一边坏了不会拖垮另一边。
   不直接调 `selfUsage.ts` 是因为那边要传 `role`，而角色和额度无关，配一个假角色回去读太别扭。
+
+**网页对话的图片（云存储 R2，2026-12-06）**
+
+```
+/api/chat ──→ r2Images.ts（纯逻辑，不抛）──→ r2.ts ──→ settings.ts（r2_* 五项，secret 加密）
+                   │                              └─→ node:crypto（手写 SigV4）
+                   └──→ chatStore.ts（写 images 列、deleteChat 连带删对象）
+
+/api/img/[...key] ──→ 鉴权 ──→ key 前缀 + 完整形状校验 ──→ r2.ts.getImage()
+```
+
+- **依赖严格单向**：`settings ← r2 ← chatStore ← route`，**无环**。r2.ts 只认 settings 和
+  `node:crypto`，不 import 任何业务模块；反过来谁都不 import r2 的调用方。
+- **`r2.ts` 是 R2 的唯一出口**，且**绝不 export 给前端**——凭据和签名都在服务端。
+- **`r2Configured()` 是「配没配」的唯一判定**（直接转出 `settings.getR2Configured`），
+  和真正发请求用同一个判定，不会出现「说配置好了、一用就报缺项」。
+- **`r2Images.ts` 里对外函数全都不抛**：图存不上是体验问题，答不出来是功能问题，
+  不能用前者换后者。降级靠响应头 `x-chat-images-degraded` 告知前端。
+- **key 的两道校验缺一不可**：前缀 `u<userId>/` 判归属、完整形状正则判合法性。
+  只查前缀会被 `u1%2F..%2Fu12` 绕过（S3 的 URL 规范化会吃掉 `..`，实际落到 `u12`）。
+- ⚠️ **`/api/chat` 的 `imageRefs` 也必须校验归属**——它是同一份数据的另一个入口，
+  `/api/img` 有门不代表这里也有。漏了就是跨用户读图（评审实测复现过）。
 
 **爱发电充值（2026-12-03）**
 

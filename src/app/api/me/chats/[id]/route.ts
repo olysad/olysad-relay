@@ -9,6 +9,7 @@ export const dynamic = "force-dynamic";
  * 单个会话：读取 + **硬删**。
  *
  *   GET    /api/me/chats/<id> → 200 { chat: { id, title, model, created_at, updated_at, messages: [...] } }
+ *          （`messages[]` 每项含 `images: [{key,mime,bytes}] | null`，R2 存图 2026-12-06）
  *   DELETE /api/me/chats/<id> → 200 { ok: true }     并写一条审计 `chat.delete`
  *   401  → { error: "未登录" }（两个方法都是，requireApiUser 给）
  *   404  → { error: "会话不存在" }（两个方法都是：不存在 / 不是你的 / id 不合法，同一个响应）
@@ -75,6 +76,50 @@ function parseChatId(raw: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
+/* ------------------------------------------------------------------ */
+/* images 透传（2026-12-06，契约 3.2）                                  */
+/* ------------------------------------------------------------------ */
+
+/** 一条落库的图片引用（契约 1.1 的唯一形状：只有 key / mime / bytes） */
+interface StoredImageRef {
+  key: string;
+  mime: string;
+  bytes: number;
+}
+
+/**
+ * 把库里的 `images`（jsonb）洗成契约 1.1 的形状：**只认三字段，其它一律剥掉**。
+ *
+ * ## 为什么要洗而不是原样透传
+ *
+ * `images` 是 jsonb，写进去的时候是我们控制的，但读出来的东西**不该无条件信任**：
+ *   - 老数据 / 手改数据可能是任何形状（字符串、对象、缺字段）；
+ *   - 未来如果有人手滑多写了字段，前端就会跟着多一个「不知道谁在用」的字段。
+ *
+ * 这里只做**形状**过滤，**不做归属校验**——
+ * 数据层 `getChat(chatId, user.id)` 已经把 `user_id` 当查询条件筛过了（文件头红线 1），
+ * 所以读出来的消息必然是本人的。再加一道前缀校验只会让「两处逻辑迟早分叉」
+ * （PITFALLS 里同类查询写两遍的坑）。
+ *
+ * 无法识别的条目**丢掉**而不是塞一个空对象：前端拿着空 key 去请求 `/api/img/` 只会得 404。
+ *
+ * @returns 没有合法条目时返回 `null`（= 这条消息没有图，老数据全是这样）
+ */
+function normalizeImages(raw: unknown): StoredImageRef[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: StoredImageRef[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.key !== "string" || !o.key) continue;
+    if (typeof o.mime !== "string" || !o.mime) continue;
+    // bytes 只用于展示 / 配额，不是鉴权依据；不是数字就当 0，不让它把整条记录丢掉
+    const bytes = typeof o.bytes === "number" && Number.isFinite(o.bytes) && o.bytes > 0 ? o.bytes : 0;
+    out.push({ key: o.key, mime: o.mime, bytes });
+  }
+  return out.length > 0 ? out : null;
+}
+
 export async function GET(req: NextRequest, ctx: Ctx) {
   const { user, error } = await requireApiUser(req);
   if (error) return error;
@@ -88,7 +133,19 @@ export async function GET(req: NextRequest, ctx: Ctx) {
     const chat = await getChat(chatId, user.id);
     // 不存在 / 不是你的：同一个 404，不做任何区分
     if (!chat) return CHAT_NOT_FOUND();
-    return Response.json({ chat });
+    /*
+     * 契约 3.2：`messages[]` 每项多一个 `images`（或 `null`）。
+     *
+     * 数据层（`chatStore.ts`）读出来的 `StoredMessage` 形状由**它那边**负责，
+     * 以后加字段不用改这里；这里只保证 `images` 这一个字段的形状是契约 1.1。
+     * 用 `as` 而不是改数据层的类型：那个类型是别人的地盘（文件分工），
+     * 这边多认一个可选字段不会让两边的定义互相对不上。
+     */
+    const messages = chat.messages.map((m) => {
+      const src = m as unknown as { images?: unknown };
+      return { ...m, images: normalizeImages(src.images) };
+    });
+    return Response.json({ chat: { ...chat, messages } });
   } catch (e) {
     return serverError("读取会话失败", e);
   }

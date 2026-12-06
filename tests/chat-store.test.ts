@@ -112,7 +112,23 @@ const FAKE_SUPABASE = "chat-store-fake-supabase";
 /** 裸名 `@supabase/supabase-js` 也换掉：万一以后有模块直接 import 它，别真的建客户端 */
 const FAKE_SUPABASE_JS = "chat-store-fake-supabase-js";
 
+/**
+ * `./r2` 也换成假的（2026-12-06）。
+ *
+ * 为什么必须换：`deleteChat` 删完库要去清 R2 对象。真的 `lib/r2.ts` 会读
+ * `relay_settings` 再发 HTTP——测试里既没库也没网，而且**一个"删会话"的测试
+ * 不该真的去打 Cloudflare**。
+ *
+ * 换掉之后才能断言**结果**：删会话时到底有没有把那份 key 交出去。
+ * 不换就只能看着「`deleteImages` 函数本身有单测」而以为覆盖了——
+ * 那测的是工具，不是「删会话会不会用它」。
+ */
+const FAKE_R2 = "chat-store-fake-r2";
+
 const hooks = { active: false };
+
+/** 假 r2 收到的 deleteImages 调用（每次一个 key 数组）。`beforeEach` 清空 */
+const r2Deletes: string[][] = [];
 
 function registerFakeClient(): void {
   registerHooks({
@@ -123,6 +139,9 @@ function registerFakeClient(): void {
       }
       if (specifier === "@supabase/supabase-js") {
         return { url: FAKE_SUPABASE_JS, shortCircuit: true };
+      }
+      if (specifier === "./r2" || specifier === "@/lib/r2") {
+        return { url: FAKE_R2, shortCircuit: true };
       }
       return next(specifier, context);
     },
@@ -147,6 +166,22 @@ export function createClient() {
 }`,
         };
       }
+      if (hooks.active && url === FAKE_R2) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+export async function deleteImages(keys) {
+  globalThis.__chatStoreFakeR2.deletes.push([...keys]);
+}
+// chatStore 只用到 deleteImages；其余给个会炸的桩，
+// 万一以后 chatStore 开始用它，测试会立刻发现而不是静默假通过
+export function putImage() { throw new Error("chatStore 不该上传图片"); }
+export function getImage() { throw new Error("chatStore 不该读图片"); }
+export function r2Configured() { throw new Error("chatStore 不该判配置"); }
+export function headBucket() { throw new Error("chatStore 不该探测桶"); }`,
+        };
+      }
       return next(url, context);
     },
   });
@@ -169,6 +204,9 @@ before(async () => {
       from: (table: string) => fakeQuery(table),
     }),
   };
+  (globalThis as unknown as { __chatStoreFakeR2: unknown }).__chatStoreFakeR2 = {
+    deletes: r2Deletes,
+  };
   registerFakeClient();
   hooks.active = true;
   store = await import("../src/lib/chatStore");
@@ -176,6 +214,7 @@ before(async () => {
 
 beforeEach(() => {
   resetState();
+  r2Deletes.length = 0;
 });
 
 /* ------------------------------------------------------------------ */
@@ -367,6 +406,87 @@ describe("deleteChat：硬删，先删消息再删会话", () => {
     await assert.rejects(() => store.deleteChat(12, ALICE), /permission denied/);
     const chatDelete = callsTo("relay_chats").find((c) => c.ops.includes("delete"));
     assert.equal(chatDelete, undefined, "第一步失败就不能往下删会话");
+  });
+
+  /*
+   * R2 连带删除（2026-12-06 补）。
+   *
+   * 为什么单独一组：项目铁律是**硬删**（用户删 = 真的没了）。只删数据库行、
+   * 不删 R2 对象的话，图还躺在桶里——用户以为删干净了，其实没有。
+   *
+   * 为什么以前没测到：`tests/r2.test.ts` 只测了 `deleteImages()` 这个函数本身
+   * 「失败不抛」「去重」「拒绝空 key」，**没测 `deleteChat` 到底会不会调它**。
+   * 那测的是工具，不是接线——把 `deleteChat` 里那三行删掉，旧测试照样全绿。
+   */
+  it("**删会话必须连带删 R2 对象**，把这条消息的 images key 交出去", async () => {
+    state.results = [
+      { data: chatRow(), error: null }, // getOwnedChat
+      // listChatImageKeys：两条消息各带一张图（含重复 key，验去重）
+      {
+        data: [
+          { images: [{ key: "u7/c12/aaa.jpg", mime: "image/jpeg", bytes: 10 }] },
+          { images: [{ key: "u7/c12/bbb.png", mime: "image/png", bytes: 20 }] },
+          { images: [{ key: "u7/c12/aaa.jpg", mime: "image/jpeg", bytes: 10 }] },
+          { images: null }, // 老数据：没有图
+        ],
+        error: null,
+      },
+      { data: null, error: null }, // delete messages
+      { data: null, error: null }, // delete chat
+    ];
+
+    const r = await store.deleteChat(12, ALICE);
+    assert.deepEqual(r, { deleted: true });
+
+    assert.equal(r2Deletes.length, 1, "必须调一次 deleteImages");
+    assert.deepEqual(
+      [...r2Deletes[0]!].sort(),
+      ["u7/c12/aaa.jpg", "u7/c12/bbb.png"],
+      "交出去的必须是这条会话里全部图 key，且去重",
+    );
+  });
+
+  it("**先删库、再删对象**：删消息失败时一个对象都不许删（否则就是「记录在、图没了」的裂图）", async () => {
+    state.results = [
+      { data: chatRow(), error: null },
+      { data: [{ images: [{ key: "u7/c12/aaa.jpg", mime: "image/jpeg", bytes: 10 }] }], error: null },
+      { data: null, error: { message: "permission denied" } }, // 删消息失败
+    ];
+    await assert.rejects(() => store.deleteChat(12, ALICE), /permission denied/);
+
+    assert.equal(r2Deletes.length, 0, "库还没删干净，绝不能先去删对象");
+  });
+
+  it("没图的会话（老数据）→ 不调 deleteImages（不制造空批量删除）", async () => {
+    state.results = [
+      { data: chatRow(), error: null },
+      { data: [{ images: null }], error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+    ];
+    await store.deleteChat(12, ALICE);
+    assert.equal(r2Deletes.length, 0);
+  });
+
+  it("删对象在**数据库两步都成功之后**才发生（顺序：读 key → 删消息 → 删会话 → 删对象）", async () => {
+    state.results = [
+      { data: chatRow(), error: null },
+      { data: [{ images: [{ key: "u7/c12/aaa.jpg", mime: "image/jpeg", bytes: 10 }] }], error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+    ];
+    await store.deleteChat(12, ALICE);
+
+    // 用调用顺序证明：key 是在库删之前读的，对象是在库删之后删的
+    const tableOrder = state.calls.map((c) => `${c.table}:${c.ops[0]}`);
+    const selectImages = tableOrder.indexOf("relay_chat_messages:select");
+    const msgDelete = state.calls.findIndex((c) => c.table === "relay_chat_messages" && c.ops.includes("delete"));
+    const chatDelete = state.calls.findIndex((c) => c.table === "relay_chats" && c.ops.includes("delete"));
+
+    assert.ok(selectImages >= 0, "必须先读出图 key");
+    assert.ok(selectImages < msgDelete, "读 key 在删消息之前");
+    assert.ok(msgDelete < chatDelete, "先删消息再删会话");
+    assert.equal(r2Deletes.length, 1, "库删干净了才删对象");
   });
 });
 
@@ -580,7 +700,9 @@ describe("返回形状", () => {
     ]);
   });
 
-  it("getChat 带上按 seq 升序的消息，每条只有契约 3.3 那五个字段", async () => {
+  // 2026-12-06（R2 存图）：消息多一列 `images`（契约 1.1），所以是**六个**字段了。
+  // 这条守卫的用意不变：字段集合是封闭的，多一个少一个都要在这里显式改。
+  it("getChat 带上按 seq 升序的消息，每条只有六个字段（原五个 + images）", async () => {
     state.results = [
       { data: chatRow({ title: "标题" }), error: null },
       {
@@ -601,6 +723,7 @@ describe("返回形状", () => {
     assert.deepEqual(Object.keys(r.messages[0]!).sort(), [
       "content",
       "created_at",
+      "images",
       "role",
       "sent_payload",
       "seq",

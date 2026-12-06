@@ -92,10 +92,17 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 - **Vercel Hobby 函数上限 5 分钟**：转发路由 `maxDuration = 300`（`vercel.json` 和
   `src/app/[...path]/route.ts` 两处都写了），内部 `fetch` 上游的超时是 290 秒——
   留 10 秒给记账和回包。正常 LLM 调用远到不了，接特别慢的模型要留意。
-- **网页对话 `/chat` 的图片不落库**：用户发的图只在当前页面内存里，落库的只有
-  `[N 张图片]` 一行字。重新打开会话看不到图，模型也看不到（追问历史图片它答不上来）。
-  方案见 [docs/future/R2-CHAT-IMAGES.md](docs/future/R2-CHAT-IMAGES.md)，
-  技术债见 [docs/TECH-DEBT.md 的 H0](docs/TECH-DEBT.md#h0)。
+- **网页对话 `/chat` 的图片存 R2 私有桶**（2026-12-06 起）：字节进 Cloudflare R2，
+  `relay_chat_messages.images` 只存 `{key, mime, bytes}` 引用。重新打开会话能看到图，
+  追问历史图片模型也答得上来（**全量携带，不设张数上限**，只配一道真实字节预算
+  `HISTORY_IMAGE_BYTES_BUDGET = 24MB` 防顶穿 30MB 体积闸门）。
+  - 读图走 `GET /api/img/[...key]` **鉴权代理**，只有本人能看自己的图；桶本身不公开。
+  - **R2 没配时自动降级**：图只存 `[N 张图片]`，行为和以前一样，不报错不白屏。
+  - 配置在 `/admin` →「网站设置」→「图片存储」；也认环境变量 `R2_ACCOUNT_ID` /
+    `R2_BUCKET` / `R2_ENDPOINT` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`（面板优先）。
+  - 迁移 `20261218_chat_images.sql` 已在生产库执行。设计见
+    [docs/future/R2-CHAT-IMAGES.md](docs/future/R2-CHAT-IMAGES.md)，
+    遗留问题见 [docs/TECH-DEBT.md 的 K1 / K2](docs/TECH-DEBT.md#k1)。
 
 ## 调用方式
 
@@ -241,6 +248,8 @@ curl https://你的域名/v1/chat/completions \
 | `20261214_revoke_public_all_tables.sql` | **收回 `anon` / `authenticated` 对 public schema 全部表 + 全部 SECURITY DEFINER 函数的权限**（遍历 pg_tables，将来新表也自动覆盖） | **所有人**（20261213 只救了订单表，其余 9 张是同一个洞——`relay_users` 的密码哈希、`relay_keys` 的密钥哈希、`relay_settings` 里加密的上游密钥都只靠 RLS 单层兜底。**生产库 2026-12-05 已执行并做了反证**：关掉 RLS 后 authenticated 仍是 permission denied） |
 | `20261215_relay_chats.sql` | 新建 `relay_chats`（会话）+ `relay_chat_messages`（消息），RLS 开启 + 零 policy + 显式 revoke `anon` / `authenticated` | **所有人**（不跑的话 `/chat` 的会话列表 / 新建 / 读取 / 删除四个接口全部 500，对话无法落库；旧 localStorage 历史已按决定直接丢弃，**不迁移**） |
 | `20261216_usage_upstream_error.sql` | `relay_usage` 加 `error_body`（上游 4xx / 5xx 响应正文截断快照，2048 字节）+ 只收非空行的部分索引 | **所有人**（不跑的话 `error_body` 那列不存在，写库会静默失败、下次再出 400 仍然只能猜原因——见 TECH-DEBT.md 的 A5） |
+| `20261217_web_search_log.sql` | 新建联网搜索的用量记录表（站长付钱，必须有硬上限） | **所有人**（不跑的话联网搜索的额度统计写不进去） |
+| `20261218_chat_images.sql` | `relay_chat_messages` 加 `images jsonb`（图片的 R2 引用，**不回填**） | **所有人**（不跑的话 `getChat` 的 `select ... images` 直接报「列不存在」：打开任意会话 500、发消息静默不落库） |
 
 > ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
 > 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。

@@ -477,6 +477,9 @@ create table if not exists public.relay_chat_messages (
   content      text    not null,
   -- 发送时快照：只有 user 行有意义（assistant 行写 null，见 lib/chatStore.ts 文件头）
   sent_payload jsonb,
+  -- 图片引用（2026-12-06，迁移 20261218）：[{key, mime, bytes}]，字节存在 R2 里。
+  -- null = 没有图（老数据全是 null，不回填）。只有这三个字段，别加 w/h。
+  images       jsonb,
   created_at   timestamptz not null default now()
 );
 

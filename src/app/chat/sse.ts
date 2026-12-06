@@ -36,6 +36,24 @@ import { chatTitleFrom, MESSAGE_MAX_CHARS } from "../../lib/chatLimits";
 /* ------------------------------------------------------------------ */
 
 /**
+ * 一条**历史**图片的引用（2026-12-06，R2 落库）。
+ *
+ * 只描述「服务端 R2 里存着哪个对象」，**不含字节**：库里 `relay_chat_messages.images`
+ * 一列就是这么存的（契约 1.1，只有 `key` / `mime` / `bytes` 三个字段）。
+ * 界面要显示时走 `GET /api/img/<key>` 让服务端鉴权代理，前端永远拿不到 R2 的地址和凭据。
+ *
+ * 和 `ChatMessage.images`（data URI）的分工见那个字段的注释。
+ */
+export interface ImageRef {
+  /** 对象 key，形如 `u1/c7/<uuid>.jpg`。**前缀 `u<userId>/` 是服务端的鉴权依据** */
+  key: string;
+  /** 原始 MIME（`image/jpeg` 等），落库时按它决定扩展名 */
+  mime: string;
+  /** 实际字节数，用于展示和配额，不参与渲染 */
+  bytes: number;
+}
+
+/**
  * 一条消息。`role` 与后端 `guard.ts` 的 `ALLOWED_ROLES` 一致。
  *
  * `content` **永远是 string**，不存在联合类型、不存在数组形式。
@@ -46,15 +64,34 @@ export interface ChatMessage {
   role: "user" | "assistant" | "system";
   content: string;
   /**
-   * 这条消息带的图片（2026-12-06）。
+   * 这条消息带的图片（2026-12-06），**`data:image/...;base64,...` 形式的完整 URI**。
    *
-   * 存的是 `data:image/...;base64,...` 形式的完整 URI——**和发给上游的完全一样**，
-   * 不另外做缩略图缓存：一张图在内存里两三种形态，迟早会有一处忘了同步。
-   * 气泡渲染直接用它当 `<img src>`（data URI 不需要额外请求）。
+   * 语义是「**这个页面内存里此刻有的字节**」：选图时产生、发出去时原样带上上游、
+   * 刷新之前一直留在页面上。所以它只可能出现在「当前页面发过的消息」上。
+   *
+   * 为什么保留它而不用 key 统一：当前页面刚发的图**已经在内存里**，用它当 `<img src>`
+   * 是零网络请求、零等待。改成先上传再回读只会让「刚发的图」变慢，没有任何收益。
+   *
+   * ⚠️ **刷新 / 从侧边栏重新打开后它是没有的**（`normalizeStoredMessages` 洗的是库里的行，
+   * 库里没有 data URI）。那时候图片走下面的 `imageRefs`。
    *
    * 只有用户消息会有；assistant 永远不带。
    */
   images?: string[];
+  /**
+   * 这条消息的图片引用（2026-12-06，R2 落库之后才有）——**只给历史消息用**。
+   *
+   * 和 `images` 的区别只在于「字节在哪」：
+   *   - `images`：字节在页面内存里（刚发的），`<img src>` 直接用，零请求；
+   *   - `imageRefs`：字节在服务端 R2 里（重新打开会话时读回来的），要 `GET /api/img/<key>`。
+   *
+   * **两者不会同时有值**（契约 1.3）：正常流程下前端自己发过的消息只有 `images`，
+   * 从库里读回来的只有 `imageRefs`。万一同时出现，渲染时 `images` 优先——
+   * 那份字节已经在手上了，多打一次请求只是白等。
+   *
+   * 迁移前的旧消息和老库里的行这里是空的，界面上仍是 `[N 张图片]` 那行字。
+   */
+  imageRefs?: ImageRef[];
 }
 
 /**
@@ -921,6 +958,18 @@ export function parseTruncatedHeader(raw: string | null | undefined): number {
  *
  * 不做条数截断：**显示的是全部历史，发给上游的才是裁过的**。
  * 裁多少由服务端按 `chatLimits` 决定，并通过 `x-chat-truncated` 告诉前端。
+ *
+ * ## 图片（2026-12-06，R2）
+ *
+ * 库里每行现在可能带 `images`（契约 1.1 的形状：`[{key,mime,bytes}]`，老数据是 null）。
+ * 这里把它洗成 `ChatMessage.imageRefs`——**不能原样透传成 `images`**：那个字段的语义是
+ * data URI（见 `ChatMessage.images`），把 key 混进去等于让 `<img src="u1/c7/x.jpg">`
+ * 去请求一个相对路径，页面上只会是一张裂图。
+ *
+ * 洗的规则是**宁可少显示，也不能让不可信数据拼进 URL**：
+ *   - `key` 必须是非空字符串（它是 `/api/img/` 后面那一段，脏值就是拿脏数据拼路径）；
+ *   - `mime` / `bytes` 类型不对时给安全默认值（`""` / `0`）而不是丢掉整张图：
+ *     这两个字段只用于展示，拿不到不影响显示，没必要为此少一张图。
  */
 export function normalizeStoredMessages(raw: unknown): ChatMessage[] {
   if (!Array.isArray(raw)) return [];
@@ -932,7 +981,38 @@ export function normalizeStoredMessages(raw: unknown): ChatMessage[] {
     const content = m.content;
     if (role !== "user" && role !== "assistant") continue;
     if (typeof content !== "string" || content === "") continue;
-    out.push({ role, content });
+    const msg: ChatMessage = { role, content };
+    // 图片只可能挂在用户消息上（契约 1.3）；assistant 行即使带着也一律忽略
+    if (role === "user") {
+      const refs = normalizeImageRefs(m.images);
+      if (refs.length > 0) msg.imageRefs = refs;
+    }
+    out.push(msg);
+  }
+  return out;
+}
+
+/**
+ * 把库里的 `images` 列洗成 `ImageRef[]`。
+ *
+ * 不是数组 / 全都不合法 → 空数组（调用方据此决定 `imageRefs` 挂不挂），
+ * **不抛异常**：一条脏数据不该让整个会话打不开。
+ *
+ * 单个坏项**逐项丢**：4 张图里坏 1 张，剩下 3 张照显示——
+ * 这和契约第四节「取回历史图失败跳过那张」是同一个口径。
+ */
+function normalizeImageRefs(raw: unknown): ImageRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ImageRef[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.key !== "string" || o.key.trim() === "") continue;
+    out.push({
+      key: o.key,
+      mime: typeof o.mime === "string" ? o.mime : "",
+      bytes: typeof o.bytes === "number" && Number.isFinite(o.bytes) && o.bytes > 0 ? o.bytes : 0,
+    });
   }
   return out;
 }
@@ -958,20 +1038,42 @@ export function normalizeStoredMessages(raw: unknown): ChatMessage[] {
  *
  * 单条超过 `MAX_CONTENT_CHARS` 的**保留**（那是用户真发出去的东西，
  * 截了会让这一轮的上下文和账单对不上；长度在输入框那里先拦）。
+ *
+ * ## 历史图片（2026-12-06 更正）
+ *
+ * 历史消息上的两种图片字段**都原样带出去**，但**只有 `images` 会被拼成真的
+ * `image_url` 块**（在 `api.ts` 的 sendMessage 里做）：
+ *
+ *   - `images`（data URI）：**只在「同一个页面会话」里成立**。用户上一轮在**当前页面**
+ *     发了图、紧接着追问「这张图里还有什么」时，上游必须还能看到那张图，
+ *     否则会答非所问——这一半是这里保住的。
+ *   - `imageRefs`（R2 key）：**刷新 / 从侧边栏重新打开之后**，页面手里的历史只有 key，
+ *     没有字节。前端**不自己去取**（那等于把「取哪张、取几张」的上下文逻辑搬到浏览器），
+ *     只管把 key 带给服务端，由 `/api/chat` 在 `forward()` 之前从 R2 取回、重新拼成
+ *     `image_url`（契约 3.3 第 4 条）。
+ *
+ * ⚠️ **以前这里写着「历史里的图片要一起带上」——那句只在当前页面内存里成立**：
+ * 重新打开后 `images` 早被 `normalizeStoredMessages` 洗成 `imageRefs` 了
+ * （库里根本没有 data URI）。看着像全量带上、实际一张都没带，正是
+ * 「追问历史图片模型一问三不知」的根因（TECH-DEBT H0）。
  */
 export function buildOutgoing(history: ChatMessage[], text: string): ChatMessage[] {
   const out: ChatMessage[] = [];
   for (const m of history) {
     if (m.role === "system") continue;
     if (typeof m.content !== "string" || m.content === "") continue;
-    /*
-     * 历史里的图片要一起带上（2026-12-06）：用户上一轮发了图，下一轮追问
-     * 「这张图里还有什么」时，上游必须还能看到那张图，否则它会答非所问。
-     * 只把 images 挂回消息对象，真正拼成 `[{type:"text"},{type:"image_url"}]`
-     * 在 `api.ts` 的 sendMessage 里做（那里才需要形状）。
-     */
     const item: ChatMessage = { role: m.role, content: m.content };
-    if (m.images && m.images.length > 0 && m.role === "user") item.images = m.images;
+    if (m.role === "user") {
+      /*
+       * 「只发一张图不写字」是合法用法：后端 `content` 写成 `[N 张图片]`，
+       * 前端显示的也是这行字，所以这里的 `content` 不会是空串。
+       * 真遇到空串（脏数据）时下面的 `continue` 会把整条消息连同图一起丢掉——
+       * 一条没有文字也没有图的空气泡本来就不该出现在上下文里。
+       */
+      // images 优先（契约 1.3「万一同时有值，images 优先」）
+      if (m.images && m.images.length > 0) item.images = m.images;
+      else if (m.imageRefs && m.imageRefs.length > 0) item.imageRefs = m.imageRefs;
+    }
     out.push(item);
   }
   out.push({ role: "user", content: text });

@@ -1,8 +1,18 @@
 import { NextRequest } from "next/server";
 import { after } from "next/server";
 import { jsonError, serverError } from "@/lib/apiAuth";
-import { injectDefaultSystemPrompt, trimHistory } from "@/lib/chatLimits";
-import { createChat, saveTurn } from "@/lib/chatStore";
+import {
+  appendSystemNote,
+  appendSystemNoteInPlace,
+  dataUriBytesOf,
+  historyImagesMissingNote,
+  injectDefaultSystemPrompt,
+  planHistoryImages,
+  trimHistory,
+  trimHistoryNote,
+  type HistoryImageRef,
+} from "@/lib/chatLimits";
+import { createChat, saveTurn, type ImageRef } from "@/lib/chatStore";
 import { forward } from "@/lib/forward";
 import { getWebModelWhitelist } from "@/lib/modelWhitelist";
 import { requireUser } from "@/lib/session";
@@ -24,6 +34,14 @@ import { findUserById, isBanned } from "@/lib/users";
 import { SETTING_KEYS, getSecret } from "@/lib/settings";
 import type { ChatRole } from "@/lib/chatStore";
 import { checkOrigin, chatSegs, validateChatBody } from "./guard";
+import {
+  countDataUris,
+  dataUrisOf,
+  isOwnImageKey,
+  restoreHistoryImages,
+  uploadTurnImages,
+  type UploadTurnImagesResult,
+} from "./r2Images";
 
 // 跟 /[...path] 一样：Vercel Hobby 上限 5 分钟。流式对话可能聊很久，
 // 不声明就会用默认超时（10 秒级），长回答直接断流。
@@ -44,10 +62,14 @@ export const dynamic = "force-dynamic";
  *    → requireUser()          未登录 401
  *    → getWebModelWhitelist() 空 = 503
  *    → 体积闸门 / validateChatBody()  文本+图片形状 / 禁止自带 tools / chatId / webSearch
+ *    → planHistoryImages()    历史图片保险丝：全量携带，超预算才从最旧的丢图
+ *    → restoreHistoryImages() 把「只有 key 没有字节」的历史图从 R2 取回来（取不到就跳过）
  *    → injectDefaultSystemPrompt()  没给 system 就插一条默认的（前端不拼）
+ *    → appendSystemNote()     图没带全时把原因写进 system（丢了几张 / 几张取不到）
  *    → trimHistory()          超预算从最老的裁（system 不动）
+ *    → uploadTurnImages()     这一轮的图存进 R2（失败只降级，不阻断回答）
  *    → forward({segs:写死, keyId:null, userId}, req, {rateKey, allowedModels})
- *    → 响应原样透传（含 SSE）+ 两个响应头：x-chat-id / x-chat-truncated
+ *    → 响应原样透传（含 SSE）+ 响应头：x-chat-id / x-chat-truncated / x-chat-images-degraded
  *    → after()：把这一轮（user + assistant）写进 relay_chats / relay_chat_messages
  * ```
  *
@@ -78,6 +100,10 @@ export const dynamic = "force-dynamic";
  * 已开放：
  *   - **图片**：`content` 可以是 `[{type:"text"}, {type:"image_url"}]` 数组，
  *     严格白名单（格式 / 单张 4MB / 每条 4 张 / 每次 6 张 / **只收 data URI**）。
+ *     **2026-12-06 起图片还会存进 R2**（`lib/r2.ts` + `./r2Images.ts`）：
+ *     历史消息多了 `imageRefs?: [{key,mime,bytes}]`，追问时按 key 从 R2 取回重新拼成
+ *     `image_url` 发给上游，这样「重新打开会话后追问图」也能答上来。
+ *     **存图失败只是降级**（响应头 `x-chat-images-degraded`），回答照常。
  *   - **联网搜索**：前端传 `webSearch:true`，工具定义与搜索执行**全在服务端**
  *     （`lib/webSearch.ts`），有每日次数闸门，搜索费由站长承担、不进用户额度。
  *
@@ -491,9 +517,195 @@ export async function POST(req: NextRequest): Promise<Response> {
   // 不静默覆盖。默认文案是**服务端的唯一来源**，前端不拼（见 guard.ts 的
   // 「messages 里 role 只允许 user / assistant / system」——前端拼 system 也能过，
   // 但那样文案就散在两处了）。
-  const withSystem = injectDefaultSystemPrompt((checked.body.messages as unknown[]).slice());
+  //
+  // ── ⑤.1 历史图片：真实字节预算 → 从 R2 取回（2026-12-06）────────────
+  //
+  // 重新打开的会话，前端手里只有 `imageRefs` 的 **key**、没有字节。不取回来的话，
+  // 模型上下文里只有「[N 张图片]」那行占位文字，追问图就答不上来（这次要修的核心）。
+  //
+  // **全量携带，不设张数上限**（用户 2026-12-06 拍板）：
+  // 「历史当中用户上传了几张图片，我们就要全量提交几张图片」。
+  // 不要在这里加「只带最近 K 张」之类的省钱逻辑。
+  //
+  // ## 唯一的限制：真实字节预算（评审 B / C 抓到的 P0）
+  //
+  // 三处闸门原来**全部**按「2000 字符/张」算，没有一处看真实体积：
+  //   - 第一版本保险丝 600_000 字符 → 300 张才动手；
+  //   - `trimHistory` 的 40_000 字符 → `contentWeight` 对图片也是常量 2000，能装 20 张；
+  //   - `guard.ts` 的 `IMAGE_MAX_TOTAL`（6 张）只看请求体，**看不到这里服务端自己拼进去的历史图**。
+  // 而一张 4MB 的图 base64 后是 5.33MB。结果是「什么都拦不住」，图全取回来 →
+  // `forward()` 的 30MB 闸门 **6 张就顶穿** → 413 → **这一轮彻底答不出来**。
+  //
+  // 现在这里按真实字节算，并且**在 `trimHistory` 之前**就把图砍到能发的大小，
+  // 让这道预算成为**实际生效的那道闸门**（见下面的顺序说明）。
+  //
+  // ## 顺序（不能换）
+  //
+  //   1. **第一轮**（取图之前）：用 refs 里的 `bytes` 预估 → 砍掉最旧的消息的图。
+  //      **连字节都不取**，省掉白取一次的开销，也不会出现「取回来一百张再扔掉」。
+  //   2. `restoreHistoryImages()`：只取第一轮挑剩下的。
+  //   3. **第二轮**（取图之后）：拼好的 content 里是真实 data URI，按**实际字符数**再兜一刀，
+  //      防 `bytes` 字段写错 / 手改库 / 老数据缺字段。
+  //   4. `trimHistory()`：这时图已经砍到 24MB 以内了。
+  //
+  // 两轮调的是同一个 `planHistoryImages()`，规则只有一处。
+  //
+  // ## 为什么必须在 trimHistory **之前**砍（关键）
+  //
+  // `trimHistory` 是「从最旧的整条消息砍起」的老规则（40 条 / 40_000 字符），
+  // 我们的字节预算是「只摘图、保留文字」。两步的粒度不同，**必须先按字节砍图**：
+  //   - 先砍图：老消息还在，只是图不发，模型仍然看得到上下文；
+  //   - 反过来（先 trimHistory）：40 条上限会先把整条老消息连图带字一起切掉，
+  //     我们的保险丝就永远轮不到，而且被切掉的图**没有任何 system 说明**。
+  // ## 哪道闸门先到（**不是「必然」，要按图的体积分档**）
+  //
+  // 评审 B 复验时拿真实 `trimHistory` 纠正过这一点，别把结论写宽：
+  //
+  //   - **大图（~4MB）**：24MB 预算只装 4 张，而 `trimHistory` 的 40_000 字符
+  //     （每张图按 `IMAGE_CHAR_WEIGHT`=2000 记）能装 20 张 → **字节预算先撞，早约 5 倍**；
+  //   - **小图（~4KB）**：24MB 能装约 **4600 张**，`trimHistory` 20 张就裁 →
+  //     **反过来是 `trimHistory` 先撞**。
+  //
+  // 所以本段真正的保证只有一条：**图的总体积不会顶穿 30MB 闸门**，
+  // 这和「谁先撞」无关——trimHistory 先撞时，那是既有的条数/字符规则在起作用
+  // （对所有长对话都一样，非图片也一样），不是这次引入的行为。
+  //
+  // 为什么在 system 注入**之前**做：丢了几张 / 几张取不到这几句说明要写进 system，
+  // 而 system 一旦进了 `trimHistory` 就成了「无条件保留」的那条，顺序反了说明会丢。
+  //
+  // ⚠️ 历史图有没有 `imageRefs` 是前端「这次怎么发的」决定的，不是请求体形状的一部分，
+  // `guard.ts` 不校验它（guard 只认 content，见那里的 strict 白名单）。所以这里要
+  // **宽松地**把 `imageRefs` 挑出来：不是数组就当没有（老前端 / 被改过的请求），
+  // 不能因为一个额外字段把整轮对话 400 掉——那正是「用体验问题换功能问题」。
+  const requestMessages = checked.body.messages as unknown[];
+  const imageRefsOf = (m: unknown): HistoryImageRef[] | undefined => {
+    if (typeof m !== "object" || m === null) return undefined;
+    const refs = (m as Record<string, unknown>).imageRefs;
+    if (!Array.isArray(refs)) return undefined;
+    const clean: HistoryImageRef[] = [];
+    for (const r of refs) {
+      if (typeof r !== "object" || r === null) continue;
+      const o = r as Record<string, unknown>;
+      if (typeof o.key !== "string" || !o.key) continue;
+      /*
+       * 🚨 归属 + 形状校验（2026-12-06 评审 A 的 🔴-1 / 🟡-3）。
+       *
+       * 请求体里的 `imageRefs[].key` 是**用户可控的**。不校验的话，登录用户 1 只要塞
+       * `{key:"u12/c5/xxx.jpg"}`，别人的图就会被取回来拼进他自己的上游上下文——
+       * `/api/img` 的归属防线在追问这条路上完全失效，还能当 key 存在性探测器。
+       *
+       * `restoreHistoryImages()` 内部**也**判了一次（那道才是兜底，防止将来多一个调用点），
+       * 这里再判一次是为了让**预算统计**从一开始就不把别人的图算进去
+       * （否则「丢了几张」的数字会被别人的 key 污染）。两道都调同一个 `isOwnImageKey()`。
+       */
+      if (!isOwnImageKey(o.key, user.id)) {
+        console.warn("[chat] 请求体里有不属于当前用户的 imageRefs key，已忽略");
+        continue;
+      }
+      // bytes 认不出就当 0（第一轮按 0 估最保守：不因为一条脏数据把图全丢掉；
+      // 第二轮会按 data URI 的真实长度兜住）
+      const bytes = typeof o.bytes === "number" && Number.isFinite(o.bytes) && o.bytes > 0 ? o.bytes : 0;
+      clean.push({ key: o.key, bytes });
+    }
+    // 摘掉认不出的条目后为空 = 没有图（空的 imageRefs 数组不该走进保险丝）
+    return clean.length > 0 ? clean : undefined;
+  };
+
+  // ── 第一轮：按 refs 的真实字节预估，砍掉最旧的消息的图（不取字节）──
+  const historyPlan = planHistoryImages(
+    requestMessages as Array<{ role: string }>,
+    imageRefsOf,
+  );
+  // ── 取图：只取第一轮挑剩下的 ──────────────────────────────────
+  const restoredImages = await restoreHistoryImages(
+    historyPlan.kept,
+    (m) => dataUrisOf(m.content).length,
+    // 归属校验在 restoreHistoryImages 内部（🔴-1）：请求体里的 key 是用户可控的，
+    // 这里只传「我是谁」，不传「要取哪些」——取哪些由那边按 `u<userId>/` 自己判
+    user.id,
+  );
+  // ── 第二轮：取回的 data URI 已占真实字节，超出剩余预算的再砍一轮（防脏 bytes）──
+  /** 取回前后的图张数差 = 第二轮额外砍掉的张数（第二轮的 `droppedImages` 是相对取回后的） */
+  const restoredImageCount = countDataUris(restoredImages.messages);
+  const afterRestorePlan = planHistoryImages(
+    restoredImages.messages as Array<{ role: string; content?: unknown }>,
+    (m) => dataUriBytesOf(m.content),
+    /*
+     * ⚠️ 传**原始总预算**，不是 `historyPlan.budgetBytes`（剩余额度）。
+     *
+     * 第二轮的输入 `restoredImages.messages` 已经是**第一轮砍过的结果**：
+     * 里面只剩「第一轮判定装得下」的那些图。再拿「剩余额度」当绝对额度，
+     * 等于把第一轮已占的体积扣了两次 —— 实测 12 张 4MB 会只带出 1 张（应为 4 张）。
+     */
+    undefined,
+    /*
+     * ⚠️ **这两项必须和上面的 `imageRefsOf` 配对**（评审 B 复验抓到的 🔴）：
+     *   - 这一轮的图**在 `content` 的 image_url 块里**，不在 `imageRefs` 上 →
+     *     `strip: "content"` 才是真删（默认的 `"refs"` 等于什么都没删，
+     *     账面 `droppedImages` 有数、实际照发，端到端照样 413）；
+     *   - `dataUriBytesOf` 给的是 data URI 的**实际字符数**，已经是 body 字节 →
+     *     `bytesAreFinal: true` 不再乘 4/3（否则高估 33%，多丢约 25% 的图，
+     *     和「全量携带」的拍板冲突）。
+     */
+    { strip: "content", bytesAreFinal: true },
+  );
+  const afterRestoreImageCount = countDataUris(afterRestorePlan.kept);
+  /** 第二轮额外砍掉的张数（取回后、再按真实体积砍掉的） */
+  const secondRoundDropped = Math.max(0, restoredImageCount - afterRestoreImageCount);
+
+  /*
+   * 三条说明分开写、一起并进 system：原因是不同的，合并成一句会说不清
+   * 「到底是保险丝主动丢的、还是 R2 取不到、还是体积兜底丢的」。
+   * **没有触发的那条必须是 null**——「什么都没丢」却告诉模型「有图没带上」会误导它。
+   */
+  const imageNotes = [
+    historyPlan.note,
+    secondRoundDropped > 0
+      ? `另有 ${secondRoundDropped} 张图因请求体积超出上限，没有随本次请求发送。`
+      : null,
+    // 「取不到」的口径 = 想带的 N 张里有 M 张最终没带上（R2 取失败 + 第二轮回体积删减）
+    historyImagesMissingNote(
+      restoredImages.attempted,
+      restoredImages.missing + secondRoundDropped,
+    ),
+  ]
+    .filter((n): n is string => typeof n === "string" && n.length > 0)
+    .join("\n");
+
+  const withSystem = appendSystemNote(
+    injectDefaultSystemPrompt(afterRestorePlan.kept as unknown[]),
+    imageNotes,
+  );
   const trimmed = trimHistory(withSystem);
   const droppedCount = trimmed.dropped;
+
+  /*
+   * ── ⑤.3 裁掉的消息要告诉**模型**（2026-12-06 用户拍板）──────────────
+   *
+   * `droppedCount` 原来只进响应头 `x-chat-truncated`（告诉用户），模型完全不知道
+   * 前面还有内容——它会把「用户就说了这些」当成事实，于是可能对更早的内容胡编。
+   *
+   * ## 为什么放在 `trimHistory()` **之后**，而且必须「替换」不是「追加」
+   *
+   * 说明的文本要的正是 `trimHistory` 的结果（`dropped`），所以只能在它之后。
+   * 而 `trimHistory` 的规则是「system 无条件保留且排在最前」，返回的
+   * `messages[0]` **一定是**那条唯一的 system（`withSystem` 已经被
+   * `injectDefaultSystemPrompt()` 注入过一条了），所以**在它之后改 system 是安全的**：
+   *   - 不会被裁掉（它已经在保留名单里，裁剪已经结束了）；
+   *   - 但**必须替换索引 0，不能追加**——追加会让上游收到两条 system，
+   *     有的模型只取第一条、有的拼接，行为不可控；而且后面联网分支的
+   *     `withWebSearchPrompt()` 还会再动一次 system，这里保持「只有一条」它才能正常工作。
+   *
+   * ## 为什么不就地改 `trimmed.messages[0]`
+   *
+   * `trimHistory` 的注释明写「返回的是原对象的引用（不复制、不改造）」——
+   * 那条 system 是 `withSystem` 里的同一个对象，就地改会污染调用方手里的原数组
+   * （`sent_payload` 快照拿的就是它）。所以 `appendSystemNoteInPlace()` 返回
+   * **新数组 + 新 system 对象**，其余消息保持原引用。
+   *
+   * `dropped === 0` 时什么都不做（原样返回同一个数组）——不给正常对话加噪音。
+   */
+  const afterTrim = appendSystemNoteInPlace(trimmed.messages, trimHistoryNote(droppedCount));
 
   // 传给 forward 的请求体：用裁剪后的 messages **替换原值**。
   //
@@ -520,8 +732,30 @@ export async function POST(req: NextRequest): Promise<Response> {
   // 同步建会话的代码填好了，所以闭包读到的必然是最终值。
   let savedChatId: number | null = checked.chatId;
 
-  /** 这一轮用户说了什么（落库用）。`null` = 不落库（这一轮没有 user 消息） */
-  const lastUser = trimmed.messages
+  /**
+   * 这一轮图片上传的结果（⑤.2 里启动、⑦ 之前落地）。
+   *
+   * 声明在这里而不是上传那一行：**联网分支**下 `forward` 在工具循环里被调用多次，
+   * 上传结果要到循环结束时才等得到；两处（联网 / 普通）都要把结果交给同一个变量，
+   * 后面落库和响应头都读它。初值取「没图」的形状，保证任何分支都不会读到 undefined。
+   */
+  let uploadedImages: UploadTurnImagesResult = {
+    refs: [],
+    failed: 0,
+    degraded: null,
+    intended: 0,
+  };
+
+  /**
+   * 这一轮用户说了什么（落库用）。`null` = 不落库（这一轮没有 user 消息）。
+   *
+   * 2026-12-06（R2 存图）从 `trimmed.messages` 改成 `withSystem`：取回的图要在这一轮
+   * **上传进 R2**，而上传的正是 `lastUser.content` 里的 data URI。裁剪只可能**从最旧的**
+   * 砍起，但代码不该依赖这一点——真裁到最新那条时，用 `trimmed` 会拿到一条更早的
+   * user 消息去落库，把「用户刚说的那句」和「哪张图属于它」同时弄错。
+   * `withSystem` 里最后一条 user 消息才是这一轮的那句（和 `trimHistory` 至少保留一条的规矩一致）。
+   */
+  const lastUser = withSystem
     .slice()
     .reverse()
     .find((m) => (m as { role?: string }).role === "user") as
@@ -533,7 +767,11 @@ export async function POST(req: NextRequest): Promise<Response> {
    *
    * 带图片时 content 是数组，数据库那一列是 `text`——**不能把 base64 塞进去**
    * （一张 4MB 的图就是 5MB 文本，表会被撑爆）。所以只存文本部分，
-   * 图片记得一张都没存，用一句占位说明代替，免得用户回看时以为没发过图。
+   * 图片本身用一句占位说明代替，免得用户回看时以为没发过图。
+   *
+   * **占位文字保留不动**（R2 存图 2026-12-06）：图片字节现在存 R2、引用写 `images` 列，
+   * 但 `content` 仍然要有这行字——界面上没图可渲染时得有话说，
+   * 而且 `sent_payload` 重放 / 旧数据（`images` 为 null）全靠它。
    */
   const userTextForDb = (): string => {
     const c = lastUser?.content;
@@ -552,11 +790,55 @@ export async function POST(req: NextRequest): Promise<Response> {
     return [joined, note].filter(Boolean).join(" ") || note;
   };
 
+  /*
+   * ── ⑤.2 这一轮的图存进 R2（2026-12-06）──────────────────────────
+   *
+   * 放在 `forward()` 之前、落库之前：回答照常流式返回，上传和它**并行**——
+   * 下面的 `forward()` 是异步的，`Promise.all` 让「等上游首字节」和「等 R2 收图」
+   * 同时进行，正常情况下不增加用户感知的等待。
+   *
+   * ## 为什么不用 `after()` 丢到响应之后
+   *
+   * `x-chat-images-degraded` 是**响应头**，必须在返回响应**之前**就决定。
+   * 丢到 `after()` 里就只能事后写库或者寄希望于前端轮询，两条都不成立。
+   *
+   * ## 失败口径（硬要求）
+   *
+   * `uploadTurnImages()` **从不抛错**：R2 没配置就返回空、单张失败就跳过那张。
+   * 这里拿到结果后只做两件事：把 refs 塞进落库的那条 user 消息、
+   * 需要时打上降级标记。**图存不上绝不能让消息发不出去**——图是体验，
+   * 回答是功能，不能用体验问题换功能问题。
+   *
+   * ## 为什么 chatId 可能传 0
+   *
+   * 新会话第一轮此时还没有 id（会话要等回答出来才建）。契约 1.2 允许中间段写 `c0`，
+   * 清理按 `u<userId>/` 前缀扫，不受影响。**不为拿 id 提前建会话**：
+   * 回答失败时那会留下一个空会话，比 c0 分组更糟。
+   */
+  const turnImageUris = dataUrisOf(lastUser?.content);
+  /*
+   * **不 await**：先拿到 Promise，和下面的 `forward()` 一起 `Promise.all` 等。
+   * `uploadTurnImages()` 从不 reject，所以这里不会有「未处理的拒绝」。
+   *
+   * 为什么值得并行：一段回答的首字节要等上游思考，通常 1 秒以上；
+   * 而 R2 一次 PUT 在手机网络上几百毫秒。串行等于把 R2 这段时间**整个加在首字节前面**，
+   * 并行之后只要「上游不比 R2 快」，用户就完全感觉不到存图这一步。
+   */
+  const uploadImagesPromise = uploadTurnImages(user.id, savedChatId ?? 0, turnImageUris);
+
   // 这一轮要落库的内容。`null` = 不落库（本轮没有 user 消息）。
+  //
+  // ⚠️ `images` 在这里**还不知道**：key 要等 ⑤.2 的上传落地才有。所以先占个位，
+  // 真正写进库是在 `persistTurn()` 里——那时上传结果已经等到了（每条分支都 `await` 过）。
   const userIdMessage = lastUser
     ? {
         content: userTextForDb(),
-        sentPayload: snapshotOf(checked.model, trimmed.messages),
+        // 用 `afterTrim`：快照要能重放出「上游实际收到的上下文」，其中 system 已经带了裁剪说明
+        sentPayload: snapshotOf(checked.model, afterTrim),
+        // R2 存图（2026-12-06）：`saveTurn` 里只有非空数组才写库，`undefined` = 这条消息没有图。
+        // **这里固定是 undefined**：key 要等 ⑤.2 的上传落地才有，
+        // 真正填进去的地方是 `persistTurn()`（那里上传一定已经完成了）。
+        images: undefined as ImageRef[] | undefined,
       }
     : null;
 
@@ -578,9 +860,28 @@ export async function POST(req: NextRequest): Promise<Response> {
       return;
     }
     try {
+      /*
+       * R2 存图（2026-12-06）：user 消息的 `images` 只在**成功存进 R2 之后**才有值。
+       *
+       * 为什么这里是读 `uploadedImages` 而不是构造 `userIdMessage` 时就填好：
+       * 上传和 `forward` 是并行的（⑤.2），构造那一刻 key 还不存在。
+       * 到这里（⑦ 落库）上传已经落地（每条分支都等过 `uploadImagesPromise`），
+       * 读到的一定是最终结果。
+       *
+       * 为什么用**副本**而不是改 `userIdMessage` 本身：`sent_payload` 之类别的字段
+       * 不该被顺手影响，而且这个对象可能在被别处引用。
+       *
+       * 全部失败 / 没配置时 `uploadedImages.refs` 是空数组 → 传 `undefined`，
+       * `saveTurn` / `appendMessage` 就不会写这一列（保持老行为：没有图）。
+       * 存不上的那几张没有 key，硬写进去只会在界面留一个裂图。
+       */
+      const userTurn = {
+        ...userIdMessage,
+        images: uploadedImages.refs.length > 0 ? uploadedImages.refs : undefined,
+      };
       await saveTurn(user.id, {
         chatId,
-        turn: { userIdMessage, assistantMessage: { content: answer } },
+        turn: { userIdMessage: userTurn, assistantMessage: { content: answer } },
       });
     } catch (e) {
       console.error("[chat] 保存对话轮次失败:", (e as Error).message);
@@ -648,7 +949,8 @@ export async function POST(req: NextRequest): Promise<Response> {
    * 这样才能在服务端稳定地读出 `tool_calls` 并执行。
    */
   const wantsStream = checked.body.stream !== false;
-  let loopMessages = trimmed.messages;
+  // 用 `afterTrim`：它才是「system 里已经带上裁剪说明」的那份，也是真正发上游的
+  let loopMessages = afterTrim;
   let res: Response;
   let toolRounds = 0;
   /**
@@ -777,6 +1079,8 @@ export async function POST(req: NextRequest): Promise<Response> {
         // 上游报错（额度 402 / 400 / 5xx）：**直接把这一轮的响应交出去**，
         // 不再循环。错误体是 forward 造给用户看的，照原样返回最诚实。
         res = r;
+        // 循环结束了：R2 上传也要落地（否则 `Promise.all` 那处永远等不到）
+        uploadedImages = await uploadImagesPromise;
         break;
       }
 
@@ -786,6 +1090,7 @@ export async function POST(req: NextRequest): Promise<Response> {
       } catch {
         // 中间轮次读不出 JSON：交给用户一个明确的错误，而不是静默返回半截
         res = jsonError(502, "upstream error", "上游返回的内容无法解析");
+        uploadedImages = await uploadImagesPromise;
         break;
       }
 
@@ -816,6 +1121,12 @@ export async function POST(req: NextRequest): Promise<Response> {
          */
         /* 记下这一轮的正文：sseFromJson 不走 forward，落库钩子不会被触发，得自己交出去 */
         localAnswer = assistantTextFromJson(parsed);
+        /*
+         * 这一支就是联网分支的终点（后面 `break`）。R2 上传在这里落地：
+         * 它可能已经完成了，也可能还在跑——`await` 等的只是「落地」，
+         * 不是重新发起。不在这里等的话，后面落库和响应头会读到一个空结果。
+         */
+        uploadedImages = await uploadImagesPromise;
         if (wantsStream) {
           // 进度帧排在正文前面，前端先显示「正在联网搜索中」再开始播字
           res = sseFromJson(parsed, progressFrames);
@@ -865,20 +1176,21 @@ export async function POST(req: NextRequest): Promise<Response> {
               `这个调用没有执行（本次对话的搜索次数也已到上限）。请基于已有结果作答。`,
           })),
         ];
-        if (wantsStream) {
-          res = await forward(
+        /*
+         * 这是联网分支的**最后一次**上游调用，后面不再循环 —— 所以在这里把 R2 上传
+         * 一起等到（和普通分支同一个口径，见 ⑤.2）。之前那些中间轮次不用等：
+         * 它们的结果用户看不到，等上传只会拖慢轮次之间的循环。
+         */
+        const [fwdRes, uploadRes] = await Promise.all([
+          forward(
             { segs: chatSegs(), keyId: null, userId: user.id },
-            buildForwardReq(capped, { ...baseBody, stream: true }),
+            buildForwardReq(capped, { ...baseBody, stream: wantsStream }),
             forwardOpts,
-          );
-        } else {
-          const r = await forward(
-            { segs: chatSegs(), keyId: null, userId: user.id },
-            buildForwardReq(capped, { ...baseBody, stream: false }),
-            forwardOpts,
-          );
-          res = r;
-        }
+          ),
+          uploadImagesPromise,
+        ]);
+        res = fwdRes;
+        uploadedImages = uploadRes;
         break;
       }
 
@@ -955,11 +1267,20 @@ export async function POST(req: NextRequest): Promise<Response> {
       ];
     }
   } else {
-    res = await forward(
-      { segs: chatSegs(), keyId: null, userId: user.id },
-      buildForwardReq(loopMessages, { ...baseBody, stream: checked.body.stream as boolean | undefined }),
-      forwardOpts,
-    );
+    /*
+     * 和 R2 上传**并行**（见 ⑤.2 的注释）：`Promise.all` 只负责「两个都等到」，
+     * `forward` 的返回值就是这里的 `res`，上传的结果交给下面的 ⑦ 用。
+     */
+    const [fwdRes, uploadRes] = await Promise.all([
+      forward(
+        { segs: chatSegs(), keyId: null, userId: user.id },
+        buildForwardReq(loopMessages, { ...baseBody, stream: checked.body.stream as boolean | undefined }),
+        forwardOpts,
+      ),
+      uploadImagesPromise,
+    ]);
+    res = fwdRes;
+    uploadedImages = uploadRes;
   }
 
   // ── ⑦ 落库：这一轮写进服务端会话 ──────────────────────────────────
@@ -1055,6 +1376,18 @@ export async function POST(req: NextRequest): Promise<Response> {
   // 裁剪了多少条：**只有当 x-chat-id 存在时才告诉前端**？不——裁了就要说，
   // 和存没存上无关（用户该知道上下文被裁了，否则会以为 AI 失忆）。
   if (droppedCount > 0) outHeaders.set("x-chat-truncated", String(droppedCount));
+  /*
+   * 图片降级（2026-12-06，契约 3.3 第 3 点）：这一轮的图**没存上**，但回答照常。
+   *
+   * 值是可读的简短英文 token（现在是 `upload-failed`；只有「至少一张存失败」时才出现，
+   * 全部成功 / R2 没配置都不带）。前端只判断「这个头在不在」，值留给排查用。
+   *
+   * 只在 `res.ok` 时带：上游报错时这一轮本来就没落库（没有 `x-chat-id`），
+   * 前端会走错误提示，再叠一句「图没存上」只是噪音。
+   */
+  if (res.ok && uploadedImages.degraded) {
+    outHeaders.set("x-chat-images-degraded", uploadedImages.degraded);
+  }
 
   return new Response(res.body, { status: res.status, headers: outHeaders });
 }

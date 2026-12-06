@@ -20,9 +20,10 @@ import {
   rememberModel,
   type ChatFailure,
   type ChatMessage,
+  type ImageRef,
 } from "./sse";
 import { Markdown } from "./Markdown";
-import { IMAGE_ACCEPT, IMAGE_MAX_PER_MESSAGE, fileToDataUri } from "./images";
+import { IMAGE_ACCEPT, IMAGE_MAX_PER_MESSAGE, fileToDataUri, historyImageUrl } from "./images";
 import { MESSAGE_MAX_CHARS } from "../../lib/chatLimits";
 
 /**
@@ -107,6 +108,40 @@ interface Props {
 }
 
 type Phase = "loading" | "closed" | "ready" | "failed";
+
+/**
+ * 把这一轮的响应头告警排成提示列表（纯函数，顺序即优先级）。
+ *
+ * 顶部只有**一条**提示的位置（`setNotice(warnings[0])`），所以这里的顺序就是
+ * 「同时出问题时先说哪一句」：
+ *   1. **历史被裁**：影响模型这一轮看到什么，最需要用户知道；
+ *   2. **这一轮没存上**：影响刷新后还在不在；
+ *   3. **这一轮的图没存上**：同样的「刷新后没了」，但只波及图片。
+ *
+ * 为什么图和「没存上」是两条而不是合并：它们**独立发生**——图上传失败时这一轮
+ * 照样落库（契约第四节：不能让体验问题换功能问题），用户会看到消息在、图不见。
+ * 说清楚是哪一样丢了，比笼统一句「没存上」更接近事实。
+ */
+function collectWarnings(w: {
+  truncated: number;
+  notSaved: boolean;
+  imagesDegraded: boolean;
+}): SendNotice[] {
+  const out: SendNotice[] = [];
+  if (w.truncated > 0) {
+    out.push({
+      kind: "warn",
+      text: `前面的对话被裁掉了 ${w.truncated} 条，模型只看到了最近的部分`,
+    });
+  }
+  if (w.notSaved) {
+    out.push({ kind: "warn", text: "这一轮没存上，刷新后会消失（回答本身不受影响）" });
+  }
+  if (w.imagesDegraded) {
+    out.push({ kind: "warn", text: "这一轮的图没存上，刷新后会看不到（聊天本身不受影响）" });
+  }
+  return out;
+}
 
 /**
  * 正在流式的那一条。
@@ -722,6 +757,7 @@ export default function ChatClient({ username }: Props) {
     let landedChatId: number | null = null;
     let truncated = 0;
     let notSaved = false;
+    let imagesDegraded = false;
 
     try {
       const result = await sendMessage({
@@ -767,6 +803,7 @@ export default function ChatClient({ username }: Props) {
       landedChatId = result.chatId;
       truncated = result.warnings.truncated;
       notSaved = result.warnings.notSaved;
+      imagesDegraded = result.warnings.imagesDegraded;
       if (!result.ok) failed = result.failure;
     } catch (e) {
       // 只有 AbortError 会走到这里（点「停止」）
@@ -794,16 +831,7 @@ export default function ChatClient({ username }: Props) {
       replaceUrl(landedChatId);
     }
 
-    const warnings: SendNotice[] = [];
-    if (truncated > 0) {
-      warnings.push({
-        kind: "warn",
-        text: `前面的对话被裁掉了 ${truncated} 条，模型只看到了最近的部分`,
-      });
-    }
-    if (notSaved) {
-      warnings.push({ kind: "warn", text: "这一轮没存上，刷新后会消失（回答本身不受影响）" });
-    }
+    const warnings = collectWarnings({ truncated, notSaved, imagesDegraded });
 
     /** 有会话落库了就叫抽屉刷新一下（标题 / 排序 / 新会话都变了） */
     const notify = (title?: string) => {
@@ -950,7 +978,13 @@ export default function ChatClient({ username }: Props) {
 
   /** 消息列表渲染用的小对象：只把真正会变的字段传下去，便于 `memo` 生效 */
   const rendered = useMemo(
-    () => messages.map((m) => ({ role: m.role, content: m.content, images: m.images })),
+    () =>
+      messages.map((m) => ({
+        role: m.role,
+        content: m.content,
+        images: m.images,
+        imageRefs: m.imageRefs,
+      })),
     [messages],
   );
 
@@ -1068,6 +1102,7 @@ export default function ChatClient({ username }: Props) {
                 role={m.role}
                 content={m.content}
                 images={m.images}
+                imageRefs={m.imageRefs}
                 note={errHere}
                 streaming={false}
               />
@@ -1409,8 +1444,17 @@ function countRounds(list: { role: string }[]): number {
 interface BubbleProps {
   role: ChatMessage["role"];
   content: string;
-  /** 用户消息带的图片（data URI）。assistant 永远没有 */
+  /**
+   * 用户消息的图片，**data URI 形式**（当前页面刚发的那些）。
+   * 有值就渲染它，零网络请求（见 `ChatMessage.images`）。
+   */
   images?: string[];
+  /**
+   * 历史消息的图片引用（R2 key，`ChatMessage.imageRefs`）。
+   * **只有在 `images` 为空时才用**：它是「重新打开会话后手上唯一有的东西」，
+   * 每张要 `GET /api/img/<key>` 才看得到。
+   */
+  imageRefs?: ImageRef[];
   /** 这一条要显示的错误（只在最后一条 assistant 上可能出现） */
   note: ErrorNote | null;
   /** 是不是「正在生成」的那一条（显示光标） */
@@ -1422,10 +1466,24 @@ interface BubbleProps {
   progress?: string;
 }
 
-function MessageBubbleImpl({ role, content, note, streaming, images, progress }: BubbleProps) {
+function MessageBubbleImpl({
+  role,
+  content,
+  note,
+  streaming,
+  images,
+  imageRefs,
+  progress,
+}: BubbleProps) {
   const isAssistant = role === "assistant";
   // 失败且没有内容：气泡里直接显示错误；有内容就只在下面加一句
   const showErrorBubble = Boolean(note) && !content;
+  /*
+   * memo 比较通过后才会走到这里；但流式期间这条气泡也可能因为父级重新渲染
+   * 而重算（`note` / `progress` 变了）。数组重算本身很便宜，这里缓存是为了
+   * 让 `<img>` 的 props 引用稳定——否则 React 每次都要重新 diff 一遍图片节点。
+   */
+  const bubbleImages = useMemo(() => bubbleImageItems(images, imageRefs), [images, imageRefs]);
 
   return (
     <div
@@ -1439,16 +1497,37 @@ function MessageBubbleImpl({ role, content, note, streaming, images, progress }:
       ) : (
         <>
           {/*
-            用户消息的图片（2026-12-06）。
-            用 data URI 直接当 img src：不需要额外请求、不需要对象 URL，
-            也就没有「URL 什么时候 revoke」这类泄漏点。
+            用户消息的图片（2026-12-06）。**两条渲染路径，`images` 优先**：
+
+            ① `images`（data URI）：**当前页面刚发的图**。字节已经在内存里，
+               直接当 `src`，零网络请求、零等待；也不需要对象 URL，
+               也就没有「URL 什么时候 revoke」这类泄漏点。
+
+            ② `imageRefs`（R2 key，契约 1.3）：**刷新 / 重新打开会话后的历史图**。
+               这时页面手里只有 key，必须走服务端代理 `/api/img/<key>`
+               （服务端校验 key 前缀属于当前用户；前端永远拿不到 R2 地址和凭据）。
+
+               ⚠️ **用浏览器原生的 `loading="lazy"`，不要自己写预取队列 / 并发池**：
+               一条几千条的老会话可能有几百张图，全量开始下载会拖慢页面、
+               白烧用户流量和后端出口。`lazy` 的行为就是「快滚到哪加载哪」，
+               浏览器自己按网络状况定优先级，比手写调度器更懂怎么排。
+               配上 `/api/img` 的 `cache-control: immutable`，同一张图滚回来 /
+               次日再打开都是直接命中浏览器缓存，**第二次不再请求**。
+
             `alt` 写成「第 N 张图片」而不是空串——读屏用户也要知道这里有图。
           */}
-          {images && images.length > 0 && (
+          {bubbleImages.length > 0 && (
             <div className="ch-bubble-imgs">
-              {images.map((src, i) => (
+              {bubbleImages.map((img, i) => (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img key={i} src={src} alt={`图片 ${i + 1}`} className="ch-bubble-img" />
+                <img
+                  key={img.key}
+                  src={img.src}
+                  alt={`图片 ${i + 1}`}
+                  className="ch-bubble-img"
+                  loading={img.lazy ? "lazy" : undefined}
+                  decoding="async"
+                />
               ))}
             </div>
           )}
@@ -1516,9 +1595,69 @@ const MessageBubble = memo(
      * images 也要比（2026-12-06）。漏了它 = 带图的消息永远停在旧图
      * 或一直不显示——memo 会认为 props 没变。数组内容浅比即可：
      * data URI 是不可变字符串，同一张图永远同一个值。
+     *
+     * imageRefs 同理（R2 历史图）：漏了它，重新打开另一个会话时如果新会话
+     * 某条消息的 content 恰好和旧的相同，`memo` 会认为「没变」——
+     * 表现出来的就是显示**上一个会话的图**。比 key 就够（key 全局唯一）。
      */
-    sameImages(a.images, b.images),
+    sameImages(a.images, b.images) &&
+    sameImageRefs(a.imageRefs, b.imageRefs),
 );
+
+/**
+ * 两个引用数组是不是同一批：**按 key 比**（key 全局唯一，`mime` / `bytes` 变了不影响显示）。
+ * 都空也算相同。
+ *
+ * 注意这里**不做 `a ?? []`**：每次新建一个空数组只是浪费，
+ * 而且掩盖了「undefined 和空数组在语义上等价」这件事——两者都表示没有图。
+ */
+function sameImageRefs(a?: ImageRef[], b?: ImageRef[]): boolean {
+  if (a === b) return true;
+  const x = a ?? [];
+  const y = b ?? [];
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) if (x[i]!.key !== y[i]!.key) return false;
+  return true;
+}
+
+/** 气泡里要画的一张图：`src` + 要不要懒加载 + 稳定的 key */
+interface BubbleImage {
+  /** 直接给 `<img src>`：data URI 或 `/api/img/...` 代理地址 */
+  src: string;
+  /**
+   * 是不是历史图（走网络）。`images`（内存里的 data URI）**不用懒加载**：
+   * 它们已经在内存里，`loading="lazy"` 只会让它们晚一帧出现，白白闪一下空白。
+   */
+  lazy: boolean;
+  /** React key：data URI 太长，历史图用 key，两种都不能用下标（换图时会错位重绘） */
+  key: string;
+}
+
+/**
+ * 把两种图片字段合成一份渲染清单。**`images` 优先**（契约 1.3）：
+ * 字节已经在手上时，再按 key 去打一次网络请求只是让图变慢。
+ *
+ * assistant 消息不渲染图片（`guard.ts` 的保证：模型回复没有图），
+ * 但这里不做 role 判断——调用方只给 user 传，函数保持纯粹、只看数据。
+ */
+function bubbleImageItems(images?: string[], imageRefs?: ImageRef[]): BubbleImage[] {
+  if (images && images.length > 0) {
+    /*
+     * data URI 当 key 是安全的：它是不可变字符串，同一张图永远同一个值。
+     * 不用下标做 key——删掉中间一张时，下标会让后面每张的 key 整体前移，
+     * React 会把「图 A 的节点」复用成「图 B」，动图会重头播。
+     */
+    return images.map((src) => ({ src, lazy: false, key: src }));
+  }
+  if (imageRefs && imageRefs.length > 0) {
+    return imageRefs.map((ref, i) => ({
+      src: historyImageUrl(ref.key),
+      lazy: true,
+      key: `r${i}:${ref.key}`,
+    }));
+  }
+  return [];
+}
 
 /** 两个图片数组是不是同一批（都空也算相同） */
 function sameImages(a?: string[], b?: string[]): boolean {

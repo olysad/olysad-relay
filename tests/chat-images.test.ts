@@ -1,13 +1,19 @@
 /**
- * 前端图片处理的测试（`src/app/chat/images.ts`）。
+ * 前端图片处理的测试：选图（`src/app/chat/images.ts`）+ 历史图（R2，2026-12-06）。
  *
  * ## 能测什么、不能测什么
  *
- * 被测的是**纯逻辑**：体积换算、类型白名单、内容拼装。
+ * 被测的是**纯逻辑**：体积换算、类型白名单、内容拼装；以及历史图的
+ * **读图地址**、**降级头判定**、**库里 `images` 列洗成 `imageRefs`**、
+ * **`images` 与 `imageRefs` 的优先级**。
+ *
  * `fileToDataUri` 里的 canvas 压缩需要真实浏览器环境（`document` / `createImageBitmap`），
  * 纯 Node 里没有，所以**这里不测压缩**，只测它前面的分支——
  * 类型不对、空文件、GIF 超限这些**不碰 canvas 就能给出结论**的路径。
  * 压缩本身要靠手工验（真机选一张大图）。
+ *
+ * `ChatClient.tsx` 的渲染 / memo 比较也**不在这里测**：项目没有 jsdom，
+ * 那部分由 `tsc --noEmit` 保证类型，行为靠人工点验（见 `tests/chat-sse.test.ts` 文件头同样的口径）。
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -19,8 +25,11 @@ import {
   base64Bytes,
   buildContent,
   fileToDataUri,
+  historyImageUrl,
   isAllowedImage,
+  isImagesDegraded,
 } from "../src/app/chat/images";
+import { buildOutgoing, normalizeStoredMessages, type ImageRef } from "../src/app/chat/sse";
 
 describe("base64Bytes：字符数换算成原始字节", () => {
   it("标准 base64（带填充）算得准", () => {
@@ -134,5 +143,194 @@ describe("buildContent：拼成上游要的形状", () => {
   it("文字里有前后空格也不丢内容（不 trim 正文）", () => {
     const c = buildContent("  hi  ", ["u1"]) as Array<Record<string, unknown>>;
     assert.equal(c[0]!.text, "  hi  ");
+  });
+});
+
+/* ================================================================== */
+/* 历史图片（R2，2026-12-06，契约 1.3 / 3.1 / 3.3）                    */
+/* ================================================================== */
+
+/** 一张典型的落库引用（形状取自契约 1.1） */
+const ref = (key: string, bytes = 182344): ImageRef => ({ key, mime: "image/jpeg", bytes });
+
+describe("historyImageUrl：历史图走服务端代理", () => {
+  it("拼成 /api/img/<key>，斜杠保留（它是 catch-all 路由的路径分隔符）", () => {
+    assert.equal(
+      historyImageUrl("u1/c7/0193c1a2-3f4e-7a8b-9c0d-1e2f3a4b5c6d.jpg"),
+      "/api/img/u1/c7/0193c1a2-3f4e-7a8b-9c0d-1e2f3a4b5c6d.jpg",
+    );
+  });
+
+  it("key 是**不可信输入**：每段都转义，`?` / `#` 不能改变请求的路径和查询串", () => {
+    // 不转义的话 `?` 之后的部分会被浏览器当成查询串，`#` 之后整段被丢掉，
+    // 后端实际收到的 key 和库里存的不是同一个。
+    assert.equal(historyImageUrl("u1/a?b.jpg"), "/api/img/u1/a%3Fb.jpg");
+    assert.equal(historyImageUrl("u1/a#b.jpg"), "/api/img/u1/a%23b.jpg");
+    assert.equal(historyImageUrl("u1/a b.jpg"), "/api/img/u1/a%20b.jpg");
+  });
+
+  it("中文 / 特殊字符同样转义（key 里本来不该有，但绝不能让它原样进 URL）", () => {
+    assert.equal(historyImageUrl("u1/图片.jpg"), "/api/img/u1/%E5%9B%BE%E7%89%87.jpg");
+    assert.equal(historyImageUrl("u1/a&b=c.jpg"), "/api/img/u1/a%26b%3Dc.jpg");
+  });
+
+  it("**段数不会被 key 里的 `/` 改变**：key 自带几个斜杠就拼几个，多出来的都是数据", () => {
+    // 真实 key 恒为 `u<id>/c<id>/<uuid>.<ext>` 三段（契约 1.2）。这里用四段验证
+    // 实现是「按 `/` 切、逐段转义、再拼回去」——不多不少，不受脏值影响。
+    assert.equal(historyImageUrl("u1/c7/x/y.jpg"), "/api/img/u1/c7/x/y.jpg");
+    // 首尾空段同样被转义成空串，整体仍是 `/api/img/` 前缀下的一个 key
+    assert.equal(historyImageUrl("u1//a.jpg"), "/api/img/u1//a.jpg");
+  });
+});
+
+describe("isImagesDegraded：响应头 x-chat-images-degraded", () => {
+  it("没有这个头 → 不算降级", () => {
+    assert.equal(isImagesDegraded(null), false);
+    assert.equal(isImagesDegraded(undefined), false);
+  });
+
+  it("`1` 和原因 token 都算降级（契约 3.3：值可以写简短英文 token）", () => {
+    assert.equal(isImagesDegraded("1"), true);
+    assert.equal(isImagesDegraded("upload-failed"), true);
+    assert.equal(isImagesDegraded(" 1 "), true);
+  });
+
+  it("空串 / `0` / `false` / `no` 不算（中间件顺手补的空值不能吓用户一跳）", () => {
+    for (const v of ["", "  ", "0", "false", "no", "FALSE"]) {
+      assert.equal(isImagesDegraded(v), false, `"${v}" 不该算降级`);
+    }
+  });
+});
+
+describe("normalizeStoredMessages：库里的 images 列洗成 imageRefs", () => {
+  it("库里带 images → 消息上出现 imageRefs，字段完整保留", () => {
+    const raw = [
+      {
+        seq: 1,
+        role: "user",
+        content: "[1 张图片]",
+        images: [{ key: "u1/c7/a.jpg", mime: "image/jpeg", bytes: 1234 }],
+      },
+      { seq: 2, role: "assistant", content: "看到了" },
+    ];
+    assert.deepEqual(normalizeStoredMessages(raw), [
+      {
+        role: "user",
+        content: "[1 张图片]",
+        imageRefs: [{ key: "u1/c7/a.jpg", mime: "image/jpeg", bytes: 1234 }],
+      },
+      { role: "assistant", content: "看到了" },
+    ]);
+  });
+
+  it("老数据（images 为 null / 缺省）→ 没有 imageRefs 这个键，界面还是 [N 张图片]", () => {
+    const raw = [
+      { role: "user", content: "[2 张图片]", images: null },
+      { role: "user", content: "纯文字" },
+    ];
+    const out = normalizeStoredMessages(raw);
+    assert.deepEqual(out, [
+      { role: "user", content: "[2 张图片]" },
+      { role: "user", content: "纯文字" },
+    ]);
+    // 键不存在而不是 undefined：`"imageRefs" in msg` 为 false，和「没有图」一致
+    assert.equal("imageRefs" in out[0]!, false);
+  });
+
+  it("**不能**把 key 洗进 images**（那个字段是 data URI，混进去就是裂图）", () => {
+    const out = normalizeStoredMessages([
+      { role: "user", content: "[1 张图片]", images: [{ key: "u1/c7/a.jpg", mime: "image/jpeg", bytes: 1 }] },
+    ]);
+    assert.equal(out[0]!.images, undefined);
+  });
+
+  it("单个坏项逐项丢，其余照显示（和契约第四节「取回失败跳过那张」同口径）", () => {
+    const raw = [
+      {
+        role: "user",
+        content: "[3 张图片]",
+        images: [
+          { key: "u1/c7/a.jpg", mime: "image/jpeg", bytes: 1 },
+          { key: "", mime: "image/jpeg", bytes: 2 }, // key 空 → 丢
+          { mime: "image/jpeg", bytes: 3 }, // 没有 key → 丢
+          null,
+          "字符串",
+          { key: "u1/c7/d.jpg", mime: 42, bytes: "很多" }, // 类型不对 → mime/bytes 给默认值，图保留
+        ],
+      },
+    ];
+    const out = normalizeStoredMessages(raw);
+    assert.deepEqual(out[0]!.imageRefs, [
+      { key: "u1/c7/a.jpg", mime: "image/jpeg", bytes: 1 },
+      { key: "u1/c7/d.jpg", mime: "", bytes: 0 },
+    ]);
+  });
+
+  it("images 不是数组 / 全部不合法 → 没有 imageRefs（不抛错，一条脏数据不能弄挂整个会话）", () => {
+    for (const bad of ["x", 42, {}, [], [null, 1, "s"]]) {
+      const out = normalizeStoredMessages([{ role: "user", content: "[1 张图片]", images: bad }]);
+      assert.equal(out.length, 1);
+      assert.equal("imageRefs" in out[0]!, false, `images=${JSON.stringify(bad)} 不该产出 imageRefs`);
+    }
+  });
+
+  it("assistant 行即使带着 images 也不认（图片只可能挂在用户消息上）", () => {
+    const out = normalizeStoredMessages([
+      { role: "assistant", content: "回答", images: [{ key: "u1/c7/a.jpg", mime: "image/jpeg", bytes: 1 }] },
+    ]);
+    assert.equal("imageRefs" in out[0]!, false);
+  });
+});
+
+describe("buildOutgoing：历史图带出去，但只有 data URI 由前端拼块", () => {
+  it("历史消息的 imageRefs 原样带上（服务端据此去 R2 取回，契约 3.3 第 4 条）", () => {
+    const out = buildOutgoing(
+      [{ role: "user", content: "[1 张图片]", imageRefs: [ref("u1/c7/a.jpg")] }],
+      "这张图里是什么",
+    );
+    assert.deepEqual(out[0]!.imageRefs, [ref("u1/c7/a.jpg")]);
+    assert.equal(out[0]!.images, undefined);
+    // 用户这句本身不带图
+    assert.equal(out[1]!.images, undefined);
+    assert.equal(out[1]!.imageRefs, undefined);
+  });
+
+  it("images 优先：两种字段同时有值时只带 images（字节已经在手上，不必再请求）", () => {
+    const out = buildOutgoing(
+      [
+        {
+          role: "user",
+          content: "看图",
+          images: ["data:image/png;base64,AAA"],
+          imageRefs: [ref("u1/c7/a.jpg")],
+        },
+      ],
+      "继续",
+    );
+    assert.deepEqual(out[0]!.images, ["data:image/png;base64,AAA"]);
+    assert.equal(out[0]!.imageRefs, undefined);
+  });
+
+  it("assistant 上的图片字段一律不带到发出去的上下文里", () => {
+    // 防御性：后端 guard 的 assistant 消息没有图，但历史里万一混进脏数据，
+    // 不能让它变成「模型自己的回答里带了一张图」这种上游不认的形状。
+    const out = buildOutgoing(
+      [{ role: "assistant", content: "回答", imageRefs: [ref("u1/c7/a.jpg")] }],
+      "继续",
+    );
+    assert.equal(out[0]!.imageRefs, undefined);
+    assert.equal(out[0]!.images, undefined);
+  });
+
+  it("空 imageRefs 数组不挂字段（免得每次比较都造一个空数组引用）", () => {
+    const out = buildOutgoing([{ role: "user", content: "文字", imageRefs: [] }], "继续");
+    assert.equal("imageRefs" in out[0]!, false);
+  });
+
+  it("不改动入参（纯函数）", () => {
+    const hist = [{ role: "user" as const, content: "[1 张图片]", imageRefs: [ref("u1/c7/a.jpg")] }];
+    const before = JSON.stringify(hist);
+    buildOutgoing(hist, "继续");
+    assert.equal(JSON.stringify(hist), before);
   });
 });

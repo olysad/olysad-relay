@@ -30,7 +30,7 @@
  * - `messages` 不再是「全量重发」：现在是**这一轮**的消息（用户刚说的那句 + 需要的上下文由
  *   服务端按 `chatId` 自己拼），前端只负责把「用户这一句」和「界面上已有的对话」发出去。
  */
-import { buildContent } from "./images";
+import { buildContent, isImagesDegraded } from "./images";
 import {
   SSELineParser,
   progressText,
@@ -444,6 +444,16 @@ export interface SendWarnings {
   notSaved: boolean;
   /** `x-chat-truncated` > 0：被裁掉的历史条数。界面显示「前面的对话被裁掉了 N 条」 */
   truncated: number;
+  /**
+   * 响应头 `x-chat-images-degraded` 有值（契约 3.3 第 3 条）：**这一轮的图没存上**。
+   *
+   * 图片上传到 R2 失败时服务端**照常回答**，只挂这个头（不能让体验问题换功能问题）。
+   * 界面要提示「这一轮的图没存上，刷新后会看不到」——不说的话用户会以为
+   * 「刷新后还在」，下次回来看见 `[N 张图片]` 又以为坏了。
+   *
+   * 只表示「这次请求的图没存上」；与 `notSaved`（整轮没落库）互相独立。
+   */
+  imagesDegraded: boolean;
 }
 
 /** 生成过程中回调：`onDelta` 每来一段增量调一次（**回调频率由 ChatClient 的帧合并决定**） */
@@ -513,7 +523,11 @@ function readChatHeaders(res: Response): { chatId: number | null; warnings: Send
   const chatId = parseChatIdHeader(res.headers.get("x-chat-id"));
   return {
     chatId,
-    warnings: { notSaved: chatId === null, truncated: parseTruncatedHeader(res.headers.get("x-chat-truncated")) },
+    warnings: {
+      notSaved: chatId === null,
+      truncated: parseTruncatedHeader(res.headers.get("x-chat-truncated")),
+      imagesDegraded: isImagesDegraded(res.headers.get("x-chat-images-degraded")),
+    },
   };
 }
 
@@ -521,6 +535,21 @@ function readChatHeaders(res: Response): { chatId: number | null; warnings: Send
 function clampContent(s: string): string {
   if (s.length <= MESSAGE_MAX_CHARS) return s;
   return s.slice(0, MESSAGE_MAX_CHARS);
+}
+
+/**
+ * 「只发图不写字」的消息在 `content` 里存的是**占位文字**（`[N 张图片]`）。
+ *
+ * 为什么需要它：`sendMessage` 的最后一步是「清理后一条都不剩 → 没有可发送的内容」。
+ * 历史图消息走到最后只剩 `content` 是空串时（脏数据 / 未来某天占位文案被去掉），
+ * 这条消息会被静默丢掉——**带着它的图一起**，模型就少看一张用户明明发过的图。
+ * 所以这里先给它补回占位文字，让接口契约（`content` 必须是 string 且非空）成立。
+ *
+ * 文案和后端 `userTextForDb()` 写进库里的那行保持一致（`[N 张图片]`），
+ * 界面上看起来是同一句话。
+ */
+function imagePlaceholder(count: number): string {
+  return `[${count} 张图片]`;
 }
 
 /**
@@ -541,6 +570,17 @@ function clampContent(s: string): string {
  * 历史来自服务端，但经过网络 / 编辑器 / 未来的插件，谁也不知道会不会混进
  * 非 string 的 content。后端对类型很严（非 string 就 400），所以在**发出去之前**
  * 再按同一套规则过一遍，比让后端回一个「当前只支持纯文本输入」让用户莫名其妙要好。
+ *
+ * ## 历史图片：两种字段走出去，只有一种在这里拼成块（2026-12-06）
+ *
+ *   - `images`（data URI，当前页面刚发的）→ 在这里拼成 `[{type:"text"},{type:"image_url"}]`；
+ *   - `imageRefs`（R2 key，刷新后从库里读回来的）→ **原样透传**，不含字节。
+ *     取回是服务端行为（契约 3.3 第 4 条）：`/api/chat` 在 `forward()` 之前按 key
+ *     去 R2 取字节、自己拼成 `image_url`。前端**绝不在浏览器里取图**——
+ *     取哪张、取几张、超预算丢哪张全是上下文策略，属于服务端。
+ *
+ * 一条消息只会带其中一种（`buildOutgoing` 保证）；两者都带时以 `images` 为准，
+ * 理由见契约 1.3「万一有值，images 优先」。
  *
  * ## 流式 / 非流式
  *
@@ -573,6 +613,23 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
       continue;
     }
     /*
+     * 历史图（R2）：**只带 key，不带字节**（2026-12-06）。
+     *
+     * 走到这里说明这条消息手上没有 data URI（刷新后从库里读回来的）。
+     * `content` 仍是库里存的 `[N 张图片]` 那行文字，原样发出去；`imageRefs`
+     * 挂上去让服务端取回。`clampContent` 照旧对文字生效——那行占位很短，
+     * 但同一条消息**文字部分**可能很长，长度上限对文字仍然要管。
+     */
+    if (m.role === "user" && m.imageRefs && m.imageRefs.length > 0) {
+      const text = typeof m.content === "string" ? m.content : "";
+      cleaned.push({
+        role: "user",
+        content: clampContent(text || imagePlaceholder(m.imageRefs.length)),
+        imageRefs: m.imageRefs,
+      });
+      continue;
+    }
+    /*
      * ⚠️ 2026-12-06：**数组 content（带图片）不能再被静默丢弃**。
      *
      * 以前这里是 `typeof m.content !== "string" continue`——图片功能一开，
@@ -594,12 +651,12 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
       failure: { kind: "error", text: "没有可发送的内容" },
       text: "",
       chatId: null,
-      warnings: { notSaved: true, truncated: 0 },
+      warnings: { notSaved: true, truncated: 0, imagesDegraded: false },
     };
   }
 
   /** 请求都没发出去 / 没拿到响应时的空告警 */
-  const noHeaders: SendWarnings = { notSaved: true, truncated: 0 };
+  const noHeaders: SendWarnings = { notSaved: true, truncated: 0, imagesDegraded: false };
 
   // chatId 也校验一遍：只允许正整数，其它一律当「没有」
   const safeChatId = typeof chatId === "number" && Number.isSafeInteger(chatId) && chatId > 0 ? chatId : null;

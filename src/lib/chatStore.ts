@@ -50,9 +50,26 @@
  */
 import { adminClient } from "./supabase";
 import { trimSentPayload, chatTitleFrom } from "./chatLimits";
+import { deleteImages } from "./r2";
 
 /** 一条消息的角色。与 `api/chat/guard.ts` 的 `ALLOWED_ROLES` 必须一致 */
 export type ChatRole = "user" | "assistant" | "system";
+
+/**
+ * 一条历史图片引用（服务端 R2 里的对象）。
+ *
+ * 形状是契约（docs/future/R2-CHAT-IMAGES.md 1.1 + /tmp 契约 1.1）定死的：
+ * **只有** `key` / `mime` / `bytes` 三个字段。不要加 `w` / `h`——
+ * 落库前不说解码，加了就得为一个展示细节引一个图像库。
+ */
+export interface ImageRef {
+  /** R2 对象 key，形如 `u<userId>/c<chatId>/<uuid>.<ext>`。前缀是鉴权依据，别改格式 */
+  key: string;
+  /** 支持的四类：image/jpeg、image/png、image/webp、image/gif */
+  mime: string;
+  /** 实际字节数，给配额 / 展示用 */
+  bytes: number;
+}
 
 /** 存进库的一条消息（读出来的形状） */
 export interface StoredMessage {
@@ -61,6 +78,13 @@ export interface StoredMessage {
   content: string;
   sent_payload: unknown;
   created_at: string;
+  /**
+   * 这条消息带的图（R2 引用）。`null` = 没有图。
+   *
+   * **老数据全是 null，不回填**：迁移只加列不补数据（方案文档 §四第 4 条）。
+   * 前端拿到 null 时继续显示 `content` 里的 `[N 张图片]`。
+   */
+  images: ImageRef[] | null;
 }
 
 /** 会话列表里的一个会话 */
@@ -106,6 +130,7 @@ interface MessageRow {
   content: string;
   sent_payload: unknown;
   created_at: string;
+  images: unknown;
 }
 
 function toSummary(r: ChatRow): ChatSummary {
@@ -154,9 +179,39 @@ async function getOwnedChat(chatId: number, userId: number): Promise<ChatRow | n
 }
 
 /**
+ * 把库里的 `images` 列（jsonb，形状未受信任）清洗成 `ImageRef[] | null`。
+ *
+ * 为什么要在读出侧清洗，而不是直接 `as ImageRef[]`：
+ *   - 这一列是**老库新建的**，历史值为 null；也有人在 Supabase 表格页手工改过它；
+ *   - 前端会直接拿 `key` 拼 `<img src="/api/img/<key>">`，一个形状不对的 key
+ *     会变成 404 裂图甚至打到别的路径。
+ *
+ * 只认三个字段都合法的项，其余丢弃；全被丢掉就退化成 `null`（= 这条消息没图），
+ * 而不是空数组——前端判断「有没有图」只看 null 一种形态，少一个分支。
+ */
+function normalizeImageRefs(raw: unknown): ImageRef[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: ImageRef[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.key !== "string" || !r.key) continue;
+    if (typeof r.mime !== "string" || !r.mime) continue;
+    // 字节数只用于展示 / 配额，缺失或不是数字时记 0，不值得为它丢掉整张图的引用
+    const bytes = typeof r.bytes === "number" && Number.isFinite(r.bytes) && r.bytes >= 0 ? r.bytes : 0;
+    out.push({ key: r.key, mime: r.mime, bytes });
+  }
+  return out.length > 0 ? out : null;
+}
+
+/**
  * 打开一个会话：会话信息 + 全部消息（按 seq 升序）。
  *
  * 返回 null 表示「不存在或不属于你」——调用方一律翻译成 404，不要区分。
+ *
+ * `images` 是 2026-12-06 加的列（图片落 R2 之后，消息上只存引用）。
+ * **这里只透传 key，不取字节**：打开会话不该等 N 次 R2 往返，
+ * 图片由前端逐个走 `/api/img/<key>` 懒加载。
  */
 export async function getChat(chatId: number, userId: number): Promise<ChatDetail | null> {
   const chat = await getOwnedChat(chatId, userId);
@@ -164,7 +219,7 @@ export async function getChat(chatId: number, userId: number): Promise<ChatDetai
 
   const { data, error } = await adminClient()
     .from(TABLE_MESSAGES)
-    .select("seq,role,content,sent_payload,created_at")
+    .select("seq,role,content,sent_payload,created_at,images")
     .eq("chat_id", chat.id)
     .order("seq", { ascending: true });
   if (error) throw new Error(error.message);
@@ -177,6 +232,7 @@ export async function getChat(chatId: number, userId: number): Promise<ChatDetai
       content: m.content,
       sent_payload: m.sent_payload,
       created_at: m.created_at,
+      images: normalizeImageRefs(m.images),
     })),
   };
 }
@@ -220,11 +276,13 @@ export async function createChat(
  *   - 会话没有标题时，用这条消息生成标题（**只在第一条 user 消息时**）。
  *
  * @param sentPayload user 消息传「发送时快照」；assistant 传 null（见文件头）
+ * @param images 这条消息带的图（R2 引用）。不传 / 空数组 = 没有图，列写 null
+ *   （**不要写空数组**：前端判断「有没有图」只看 null，两种「没图」会多一个分支）
  */
 export async function appendMessage(
   chatId: number,
   userId: number,
-  msg: { role: ChatRole; content: string; sentPayload?: unknown },
+  msg: { role: ChatRole; content: string; sentPayload?: unknown; images?: ImageRef[] | null },
 ): Promise<void> {
   const chat = await getOwnedChat(chatId, userId);
   if (!chat) return; // 不是你的会话：静默不做，调用方那边表现为这一条没存上
@@ -260,6 +318,16 @@ export async function appendMessage(
       ? trimSentPayload(msg.sentPayload)
       : null;
 
+  /*
+   * 图片引用只保留三个契约字段（见 ImageRef）。这里再挑一遍不是多此一举：
+   * 调用方（`/api/chat`）拿到的对象是从上传结果拼出来的，多带一个字段
+   * （比如上传时的临时错误信息）就会永久写进 jsonb，落库形状就漂移了。
+   */
+  const images =
+    msg.images && msg.images.length > 0
+      ? msg.images.map((r) => ({ key: r.key, mime: r.mime, bytes: r.bytes }))
+      : null;
+
   const { error: e2 } = await adminClient()
     .from(TABLE_MESSAGES)
     .insert({
@@ -268,6 +336,7 @@ export async function appendMessage(
       role: msg.role,
       content: msg.content,
       sent_payload: payload,
+      images,
     });
   if (e2) throw new Error(e2.message);
 
@@ -286,7 +355,11 @@ export async function appendMessage(
 
 /** 一次「这轮请求」要追加的消息：一个 user + 一个 assistant（assistant 可能为空串） */
 export interface TurnMessages {
-  userIdMessage: { content: string; sentPayload: unknown };
+  /**
+   * `images` 是这一轮用户消息带的图（已落 R2 的引用）。
+   * 一张都没传上去 = 不传这个字段（列写 null），**不要传空数组**。
+   */
+  userIdMessage: { content: string; sentPayload: unknown; images?: ImageRef[] | null };
   assistantMessage: { content: string };
   /** 前端没传 chatId：这一轮顺便把会话建出来 */
   newChatModel?: string | null;
@@ -324,6 +397,7 @@ export async function saveTurn(
     role: "user",
     content: input.turn.userIdMessage.content,
     sentPayload: input.turn.userIdMessage.sentPayload,
+    images: input.turn.userIdMessage.images ?? null,
   });
   await appendMessage(chatId, userId, {
     role: "assistant",
@@ -334,7 +408,34 @@ export async function saveTurn(
 }
 
 /**
- * **硬删**一个会话（连同它的全部消息）。删了就是真的没了，没有回收站。
+ * 查出这个会话里所有消息的图片 key（删除对象之前用）。
+ *
+ * 读失败**抛错**：拿不到 key 就去删数据库，会让对象全部变成再也找不到谁的孤儿。
+ * 宁可让用户重试一次删除，也不要静默漏掉一批图。
+ *
+ * `images` 形状未受信任（老数据 null / 手工改过），所以只从中挑出字符串 key；
+ * 用 `Set` 去重——同一条 key 理论上不会重复，但重复的 key 会让批量删多带一份。
+ */
+async function listChatImageKeys(chatId: number): Promise<string[]> {
+  const { data, error } = await adminClient()
+    .from(TABLE_MESSAGES)
+    .select("images")
+    .eq("chat_id", chatId);
+  if (error) throw new Error(error.message);
+
+  const keys = new Set<string>();
+  for (const row of (data ?? []) as { images: unknown }[]) {
+    if (!Array.isArray(row.images)) continue;
+    for (const item of row.images) {
+      const key = (item as { key?: unknown } | null)?.key;
+      if (typeof key === "string" && key) keys.add(key);
+    }
+  }
+  return [...keys];
+}
+
+/**
+ * **硬删**一个会话（连同它的全部消息和 R2 里的图）。删了就是真的没了，没有回收站。
  *
  * 返回 `{ deleted: true }` 表示真的删掉了一个；`{ deleted: false }` 表示
  * 「不存在或不属于你」——调用方一律翻译成 404，**不要区分**。
@@ -343,6 +444,23 @@ export async function saveTurn(
  * 两步各自检查返回值：第一步失败就别往下走了（会话还在、消息也在，用户重试即可）；
  * 第二步失败会抛错——那种情况消息已删、会话还在（空会话），
  * 比「会话没了消息还在」好收拾得多（空会话下次点进去只是空的）。
+ *
+ * ## 图片对象的删除顺序（2026-12-06 加，**顺序不能反**）
+ *
+ * ```
+ * 1. 先查出这个会话所有消息的 images key
+ * 2. 删数据库消息 + 会话（原逻辑，失败照原样抛）
+ * 3. 再删 R2 对象 —— 失败只记日志，不回滚数据库删除
+ * ```
+ *
+ * - **第 3 步必须排在第 2 步之后**：先删对象再删记录，如果第 2 步失败，就成了
+ *   「记录在、对象没了」，用户点开会话看到一排裂图；反过来最坏是
+ *   「记录没了、对象还在」，那是一份**用户已经看不到的孤儿数据**，
+ *   按 `u<userId>/` 前缀清理的任务能处理掉。
+ * - **删除对象失败不影响返回值**：`deleteImages` 本身就不抛（见 lib/r2.ts），
+ *   这里也不做「删不干净就报错」——用户看到的已经是删掉了，告诉他失败只会让他重试，
+ *   而重试拿到的是 404。孤儿对象的费用问题归清理任务，不归用户。
+ * - 第 1 步读失败会抛：那样一条都没删，用户重试即可，不会留下没人认领的图。
  */
 export async function deleteChat(
   chatId: number,
@@ -350,6 +468,9 @@ export async function deleteChat(
 ): Promise<{ deleted: boolean }> {
   const chat = await getOwnedChat(chatId, userId);
   if (!chat) return { deleted: false };
+
+  // ① 先拿到图，才谈得上删。失败就整单放弃（数据库还什么都没动）
+  const imageKeys = await listChatImageKeys(chat.id);
 
   const { error: e1 } = await adminClient()
     .from(TABLE_MESSAGES)
@@ -363,6 +484,11 @@ export async function deleteChat(
     .eq("id", chat.id)
     .eq("user_id", userId);
   if (e2) throw new Error(e2.message);
+
+  // ② 数据库这边已经删干净了，再去清对象。这一句不能挪到上面两步之前
+  if (imageKeys.length > 0) {
+    await deleteImages(imageKeys);
+  }
 
   return { deleted: true };
 }
