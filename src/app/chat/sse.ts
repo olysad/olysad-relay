@@ -89,7 +89,8 @@ export interface ChatMessage {
    * 从库里读回来的只有 `imageRefs`。万一同时出现，渲染时 `images` 优先——
    * 那份字节已经在手上了，多打一次请求只是白等。
    *
-   * 迁移前的旧消息和老库里的行这里是空的，界面上仍是 `[N 张图片]` 那行字。
+   * 迁移前的旧消息（`images` 为 null）这里就是空的，界面上只剩用户当时打的字——
+   * 那些图从来没存过，还原不了。**不再显示「[N 张图片]」占位**（2026-12-06 删）。
    */
   imageRefs?: ImageRef[];
 }
@@ -1065,10 +1066,11 @@ export function buildOutgoing(history: ChatMessage[], text: string): ChatMessage
     const item: ChatMessage = { role: m.role, content: m.content };
     if (m.role === "user") {
       /*
-       * 「只发一张图不写字」是合法用法：后端 `content` 写成 `[N 张图片]`，
-       * 前端显示的也是这行字，所以这里的 `content` 不会是空串。
-       * 真遇到空串（脏数据）时下面的 `continue` 会把整条消息连同图一起丢掉——
-       * 一条没有文字也没有图的空气泡本来就不该出现在上下文里。
+       * 「只发一张图不写字」是合法用法：后端 `userTextForDb()` 会写一个空格
+       * （2026-12-06 起不再写「[N 张图片]」，那行字已经不在界面上显示了）。
+       * 所以这里的 `content` 不会是空串。
+       * 真遇到空串（老数据 / 脏数据）时上面的 `continue` 会把整条消息连同图一起丢掉——
+       * 那条路径现在走不到了，保留判断是因为「空 content」本身仍然不合法。
        */
       // images 优先（契约 1.3「万一同时有值，images 优先」）
       if (m.images && m.images.length > 0) item.images = m.images;

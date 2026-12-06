@@ -278,7 +278,7 @@ alter table public.relay_chat_messages
 | `r2.dev` 公共开发域名 | **已关闭**（访问返回 401） |
 | S3 凭据 | 已验证：列出对象 / PUT / DELETE 全通（SigV4） |
 | 已知行为 | 路径不带桶名；非浏览器 UA 会被 CF 拦成 `error 1010` |
-| 凭据存放 | 工作区 `secrets/cloudflare-r2.key`（**不进仓库**） |
+| 凭据存放 | 工作区 `secrets/cloudflare-r2.ini`（**不进仓库**） |
 
 ---
 

@@ -766,28 +766,38 @@ export async function POST(req: NextRequest): Promise<Response> {
    * 用户消息**存进库的文本**。
    *
    * 带图片时 content 是数组，数据库那一列是 `text`——**不能把 base64 塞进去**
-   * （一张 4MB 的图就是 5MB 文本，表会被撑爆）。所以只存文本部分，
-   * 图片本身用一句占位说明代替，免得用户回看时以为没发过图。
+   * （一张 4MB 的图就是 5MB 文本，表会被撑爆）。所以只存文字部分，
+   * 图片的字节进 R2、引用写 `images` 列。
    *
-   * **占位文字保留不动**（R2 存图 2026-12-06）：图片字节现在存 R2、引用写 `images` 列，
-   * 但 `content` 仍然要有这行字——界面上没图可渲染时得有话说，
-   * 而且 `sent_payload` 重放 / 旧数据（`images` 为 null）全靠它。
+   * ## 为什么不再拼「[N 张图片]」占位（2026-12-06 删）
+   *
+   * 那行字是**图还存不进库的年代**留下的补丁：当时图只能活在页面内存里，
+   * 回看时总得有句话交代「这里本来有图」。现在图存进 R2 了，界面上直接渲染真图，
+   * 再挂一行 `[1 张图片]` 就成了「文字气泡里莫名其妙多一句机器话」——
+   * 用户明确要求删掉。
+   *
+   * 代价（有意接受）：迁移前的老消息 `images` 为 null，界面上就只剩用户当时打的字。
+   * 那些图本来也从没存过，没有任何办法还原，留一句占位反而让人以为能找回来。
+   *
+   * ## 只发图不写字怎么落库
+   *
+   * `content` 是 `not null`，而且前端会把空串消息当空气泡丢掉。
+   * 所以这种情况下写一个**空格**（不是空串）：语义上「这条消息没有文字」，
+   * 但既满足列约束、又不会被当成空消息过滤掉。
    */
   const userTextForDb = (): string => {
     const c = lastUser?.content;
     if (typeof c === "string") return c;
     if (!Array.isArray(c)) return "";
     const texts: string[] = [];
-    let images = 0;
     for (const b of c) {
       if (typeof b !== "object" || b === null) continue;
       const bb = b as Record<string, unknown>;
       if (bb.type === "text" && typeof bb.text === "string") texts.push(bb.text);
-      else if (bb.type === "image_url") images++;
     }
     const joined = texts.join("\n").trim();
-    const note = images > 0 ? `[${images} 张图片]` : "";
-    return [joined, note].filter(Boolean).join(" ") || note;
+    // 只发了图没写字 → 存一个空格占位（见上面「只发图不写字」）
+    return joined || " ";
   };
 
   /*

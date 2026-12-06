@@ -496,7 +496,7 @@ create table public.relay_afdian_orders (
 > 2026-12-02 完成 L1–L3（只读探测：签名 / 接口结构 / 付款页预填）；
 > 2026-12-03 完成 L4 真金实付（真实付款 → 查单 → 入账，端到端闭环）。
 
-凭据：`/root/workspace/secrets/afdian.ini`（`user_id`）+ `ifd.token.key`（API Token）。
+凭据：`/root/workspace/secrets/afdian.ini`（`user_id`）+ `ifd.token.toml`（API Token）。
 探测脚本 `/tmp/afdian_probe.py`，**只读查单，不写任何数据**。
 
 ### L1 签名与凭据 ✅

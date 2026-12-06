@@ -17,6 +17,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   IMAGE_ALLOWED_MIME,
@@ -143,6 +144,50 @@ describe("buildContent：拼成上游要的形状", () => {
   it("文字里有前后空格也不丢内容（不 trim 正文）", () => {
     const c = buildContent("  hi  ", ["u1"]) as Array<Record<string, unknown>>;
     assert.equal(c[0]!.text, "  hi  ");
+  });
+});
+
+/* ================================================================== */
+/* 占位文字已经删除（2026-12-06）                                      */
+/* ================================================================== */
+
+describe("「[N 张图片]」占位已经去掉", () => {
+  /*
+   * 为什么用**源码契约**而不是行为测试：
+   * 生成占位的两个函数（后端 `userTextForDb`、前端 `imagePlaceholder`）都不导出，
+   * 纯行为测试碰不到它们——我第一版测试写成了「buildOutgoing 不产生占位」，
+   * 实测把 `imagePlaceholder` 改回占位后测试**仍然绿**（buildOutgoing 根本不走那条路），
+   * 那样的测试是摆设。这里改成直接读源码断言，变异一次就能抓到。
+   */
+  const read = (rel: string): string =>
+    readFileSync(new URL(`../src/${rel}`, import.meta.url), "utf8");
+  /** 去掉注释行，只看真正会执行的代码 */
+  const codeOnly = (src: string): string =>
+    src
+      .split("\n")
+      .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
+      .join("\n");
+
+  it("后端 userTextForDb 不再拼「[N 张图片]」（只发图时写空格）", () => {
+    const code = codeOnly(read("app/api/chat/route.ts"));
+    assert.doesNotMatch(code, /张图片/, "后端不能再生成「[N 张图片]」占位");
+  });
+
+  it("前端 imagePlaceholder 返回空白，不是「[N 张图片]」", () => {
+    const code = codeOnly(read("app/chat/api.ts"));
+    assert.doesNotMatch(code, /张图片/, "前端不许再拼「[N 张图片]」占位");
+    assert.match(code, /function imagePlaceholder/, "兜底函数还在（接口契约要求 content 非空）");
+  });
+
+  it("历史图消息发送时 content 里不出现「[N 张图片]」", async () => {
+    const { buildOutgoing } = await import("../src/app/chat/sse");
+    const out = buildOutgoing(
+      [{ role: "user", content: " ", imageRefs: [ref("u1/c7/0193c1a2-3f4e-7a8b-9c0d-1e2f3a4b5c6d.jpg")] }],
+      "继续",
+    );
+    for (const m of out) {
+      assert.doesNotMatch(String(m.content), /\[\d+ 张图片\]/, "不能再出现「[N 张图片]」");
+    }
   });
 });
 

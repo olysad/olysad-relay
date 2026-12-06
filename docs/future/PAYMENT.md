@@ -5,13 +5,13 @@
 > 见 [../AFDIAN.md](../AFDIAN.md)。
 >
 > 下面保留的是当时的设计与实测记录，**不要照着它当「待实施」用**；
-> 密钥文件 `secrets/pay.ssl.key` / `secrets/pay.open.key` / `secrets/pay.set.ini`
+> 密钥文件 `secrets/pay.toml`（2026-12-06 起三个合并成一个，格式改成 toml）
 > 可以留着备查，但已无代码引用。
 >
 > 渠道当时定的是**天一支付**（`ty.waf0.cn`），文档已通读，接入要点见
 > 「[渠道：天一支付](#渠道天一支付)」。
-> **密钥三件套已齐**（2026-12-02）：商户私钥 `secrets/pay.ssl.key`、
-> 平台公钥 `secrets/pay.open.key`、商户号 `pid=1251`（`secrets/pay.set.ini`），
+> **密钥三件套已齐**（2026-12-02）：商户私钥 `[pay.merchant] private_key`、
+> 平台公钥 `[pay.platform] public_key`、商户号 `pid=1251`（都在 `secrets/pay.toml`），
 > 都已本地验证可解析。代码本可以写，但审核没过就放弃了。
 >
 > **当时的卡点**：商户后台的「支付域名授权」**审核中**——
@@ -237,11 +237,11 @@ M = P + F = $11.00
 
 | 东西 | 从哪来 | 现状 |
 | --- | --- | --- |
-| 商户私钥 | 商户后台 → 个人资料 → API 信息 →「生成商户 RSA 密钥对」 | ✅ `secrets/pay.ssl.key`（PKCS#8 裸 base64，已验证可解析） |
-| 平台公钥 | 同一页面 | ✅ `secrets/pay.open.key`（SPKI 裸 base64，已验证可解析） |
-| 商户 ID `pid` | 同一页面 | ✅ `pid=1251`（`secrets/pay.set.ini`） |
+| 商户私钥 | 商户后台 → 个人资料 → API 信息 →「生成商户 RSA 密钥对」 | ✅ `secrets/pay.toml` 的 `[pay.merchant] private_key`（PKCS#8 裸 base64，已验证可解析） |
+| 平台公钥 | 同一页面 | ✅ `secrets/pay.toml` 的 `[pay.platform] public_key`（SPKI 裸 base64，已验证可解析） |
+| 商户 ID `pid` | 同一页面 | ✅ `pid=1251`（`secrets/pay.toml` 的 `[pay]`） |
 
-`pay.ssl.key` 是**裸 base64 的 PKCS#8 私钥**（1625 字节，无 PEM 头）。Node 里两种用法：
+私钥（`pay.toml` 里 `[pay.merchant] private_key`）是**裸 base64 的 PKCS#8**（1624 字符，无 PEM 头）。Node 里两种用法：
 
 ```js
 // 直接喂 DER
@@ -257,8 +257,8 @@ sign = crypto.sign("sha256", data, pem).toString("base64"); // 默认 PKCS#1 v1.
 > `createPublicKey({ key: Buffer.from(b64, "base64"), format: "der", type: "spki" })`。
 >
 > ✅ **2026-12-02 本地验证过**：
-> - `pay.ssl.key` → RSA 2048 PKCS#8，Node 可解析，SHA256WithRSA 签名/验签通过；
-> - `pay.open.key` → SPKI 公钥，Node 可解析；
+> - 私钥 → RSA 2048 PKCS#8，Node 可解析，SHA256WithRSA 签名/验签通过；
+> - 公钥 → SPKI 公钥，Node 可解析；
 > - **两者不配对**：平台公钥验商户私钥签名会 `false`，商户公钥验才 `true`。
 >   这正好证明两个文件用途没搞反——**私钥签请求、平台公钥验回调**。
 
@@ -446,9 +446,10 @@ end $$ language plpgsql security definer;
 | 幂等 | 订单号唯一 + 状态条件更新 + 数据库函数行锁 |
 | 限流 | 下单接口按用户限（例如 5 次/分钟），防止刷单 |
 | 登录 | 下单、查单必须登录（Cookie 会话），回调不需要登录但要验签 |
-| 私钥泄露 | 只存 Vercel env + `secrets/pay.ssl.key` 本地；**不进 git**（`secrets/` 不在仓库里） |
+| 私钥泄露 | 只存 Vercel env + `secrets/pay.toml` 本地；**不进 git**（`secrets/` 不在仓库里） |
 
-> `pay.ssl.key` 的名字容易误会：它**不是** SSL 证书私钥，是 RSA 签名私钥。
+> 私钥是 **RSA 签名私钥，不是 SSL 证书私钥**——旧文件名曾叫 `pay.ssl.key`，很容易误会，
+> 2026-12-06 合并进 `pay.toml` 时一并改了名。
 > 如果渠道说配套还有证书/公钥文件，一定要一起拿到，否则没法验签。
 
 ## 接口草案

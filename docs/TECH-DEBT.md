@@ -759,7 +759,7 @@
 - 代码从 `relay_settings.web_search_key` 读（加密存储）。
   **没配时用户点联网会明确看到「暂未开放」**（fail-closed，不是 bug）。
 - 配法：`/admin` →「网站设置」→「联网搜索」填 Key → 保存。
-  本地那份在 `secrets/websearch.key`，**不要把内容贴进聊天或提交进仓库**。
+  本地那份在 `secrets/websearch.toml`，**不要把内容贴进聊天或提交进仓库**。
 
 ---
 
