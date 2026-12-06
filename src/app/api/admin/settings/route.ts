@@ -15,6 +15,7 @@ import {
 } from "@/lib/settings";
 import { getCustomHeaders, normalizeHeaders, publicHeaders, setCustomHeaders } from "@/lib/headers";
 import { checkSourceUrl } from "@/lib/priceSync";
+import { webSearchSpendSince } from "@/lib/webSearchLog";
 import { parseTiers, serializeTiers } from "@/lib/serviceFee";
 import {
   getWebModelWhitelistState,
@@ -132,6 +133,13 @@ export async function GET(req: NextRequest) {
       // 那个对象是 settings.ts 的职责（站点密钥 / 单价 / 服务费 / 爱发电 / 可信 IP），
       // 白名单属于 modelWhitelist.ts，硬塞进去会把依赖方向搞反（settings → modelWhitelist）。
       web_models: await webModelsView(),
+      /*
+       * 搜索花费（2026-12-06）：站长自己出的钱，必须能看见。
+       *
+       * 统计口径跟供应商一致：只有 `billable` 的行算钱（失败 / 无结果不计费）。
+       * 统计失败返回全 0 而不是报错——「看不到今日花费」不该让整个设置页打不开。
+       */
+      web_search_spend: await webSearchSpendView(),
     });
   } catch (e) {
     return serverError("读取设置失败", e);
@@ -162,6 +170,23 @@ async function webModelsView() {
   };
 }
 
+/**
+ * 「今日搜索花费」视图。
+ *
+ * 时间按**本地自然日**算（从今天 0 点起），因为管理员问的是「今天花了多少」，
+ * 而不是「最近 24 小时」。注意这和限流桶的固定窗口不是一回事——
+ * 那个只管「能不能搜」，这里只管「花了多少」。
+ */
+async function webSearchSpendView() {
+  const now = new Date();
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const spend = await webSearchSpendSince(dayStart.toISOString());
+  return {
+    ...spend,
+    since: dayStart.toISOString(),
+  };
+}
+
 export async function POST(req: NextRequest) {
   if (!statsEnabled()) return statsDisabled();
   const { user: actor, error } = await requireApiAdmin(req);
@@ -178,6 +203,8 @@ export async function POST(req: NextRequest) {
     ip_trust_mode?: unknown;
     origin_verify_key?: unknown;
     web_models?: unknown;
+    /** 联网搜索 API Key（DeepSeek Search）。null / 空串 = 清除；加密落库 */
+    web_search_key?: unknown;
   };
   try {
     body = await req.json();
@@ -339,6 +366,30 @@ export async function POST(req: NextRequest) {
         if (patch.originKey !== undefined) await setOriginVerifyKey(patch.originKey);
       })(),
     );
+  }
+
+  /*
+   * ── 联网搜索凭据（2026-12-06）───────────────────────────────────────
+   *
+   * 单独一段处理，写法照抄爱发电 token：
+   *   - `null` / 空串 = 清除（`/api/chat` 的联网随后 503，不会静默失败）；
+   *   - 自动加密落库（`webSearchKey` 已登记在 SECRET_KEYS），这里不用管加密；
+   *   - **只做形状粗检**（非空、无空白、长度合理），不校验「这个 key 能不能用」——
+   *     那要发一次真实请求，属于额外开销和副作用，不该发生在「保存」按钮里。
+   *     配错了的表现是「联网返回 401」，日志里能看到，比保存时联网探测更可预期。
+   */
+  if (body.web_search_key !== undefined) {
+    const raw = body.web_search_key;
+    if (raw !== null && typeof raw !== "string") {
+      return badRequest("web_search_key 必须是字符串");
+    }
+    const v = raw === null ? "" : raw.trim();
+    if (v) {
+      if (/\s/.test(v)) return badRequest("web_search_key 不能包含空白字符");
+      if (v.length < 16) return badRequest("web_search_key 看起来太短，请检查是否粘贴完整");
+    }
+    tasks.push(setSetting(SETTING_KEYS.webSearchKey, v || null));
+    changedFields.push("web_search_key");
   }
 
   // 网页对话的模型白名单：**整份覆盖**。

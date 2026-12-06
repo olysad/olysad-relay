@@ -63,6 +63,28 @@ export interface SSEUsage {
    * 拿不到就是空串。上限见 `MAX_SNIFF_TEXT_CHARS`。
    */
   text?: string;
+  /**
+   * 从流里拼出来的**工具调用**（2026-12-06 新增，联网搜索用）。
+   *
+   * 为什么需要：联网走「本地 tools」——模型先回一个 `tool_calls`（正文通常是空的），
+   * 由我们自己执行搜索、再带着结果请求一次。流式下 `tool_calls` 的
+   * `function.arguments` 是**按分片累加**的（每片只有一小段 JSON 字符串），
+   * 必须在这里拼完整，到结束时才知道要搜什么。
+   *
+   * 只有 `choices[0].delta.tool_calls` 一种形状；没有就是 `undefined`。
+   * 每个元素的 `arguments` 已是**拼接后的完整字符串**（调用方再 `JSON.parse`）。
+   */
+  toolCalls?: SniffedToolCall[];
+  /** 流是不是以 `finish_reason: "tool_calls"` 结束的。用于区分「模型要调工具」和「只是聊完了」 */
+  finishReason?: string;
+}
+
+/** 嗅探到的工具调用（已拼完分片） */
+export interface SniffedToolCall {
+  id: string;
+  name: string;
+  /** 原始参数字符串（JSON）。调用方自己 parse，拼不起来就说明是坏数据 */
+  arguments: string;
 }
 
 /**
@@ -143,6 +165,13 @@ async function sniffSSE(stream: ReadableStream<Uint8Array>): Promise<SSEUsage> {
   const found: SSEUsage = { seen: false };
   // 正文收集器的累加器（见 SSEUsage.text）。和 usage 共用同一次解析
   let text = "";
+  /**
+   * 工具调用的累加器（见 SSEUsage.toolCalls）。
+   * 按 `index` 归位：流式分片里每个 tool_call 只带 index 和一小段 arguments，
+   * 用 index 而不是 id 做键——**首片才有 id**，后续分片没有。
+   */
+  const toolAcc = new Map<number, { id: string; name: string; arguments: string }>();
+  let finishReason: string | undefined;
 
   try {
     for (;;) {
@@ -166,6 +195,19 @@ async function sniffSSE(stream: ReadableStream<Uint8Array>): Promise<SSEUsage> {
           if (text.length < MAX_SNIFF_TEXT_CHARS) {
             text += deltaTextFrom(obj);
           }
+          // 顺手收工具调用：和正文共用同一次解析，零额外 IO
+          const tc = toolCallsFrom(obj);
+          if (tc) {
+            for (const piece of tc) {
+              const cur = toolAcc.get(piece.index) ?? { id: "", name: "", arguments: "" };
+              if (piece.id) cur.id = piece.id;
+              if (piece.name) cur.name = piece.name;
+              cur.arguments += piece.args;
+              toolAcc.set(piece.index, cur);
+            }
+          }
+          const fr = finishReasonFrom(obj);
+          if (fr) finishReason = fr;
         } catch { /* 单个分片解析失败不影响整体 */ }
       }
     }
@@ -185,7 +227,97 @@ async function sniffSSE(stream: ReadableStream<Uint8Array>): Promise<SSEUsage> {
   found.bytes = bytes;
   // 正文按字符上限截一下，写库方不用再判断长度
   found.text = text.length > MAX_SNIFF_TEXT_CHARS ? text.slice(0, MAX_SNIFF_TEXT_CHARS) : text;
+  // 工具调用：按 index 排序（多个工具可能并行发起），id 空的那条直接丢掉——
+  // 没有 id 就没法在下一轮回传结果，留着只会让调用方困惑
+  if (toolAcc.size > 0) {
+    const list = [...toolAcc.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v]) => v)
+      .filter((v) => v.id && v.name);
+    if (list.length > 0) found.toolCalls = list;
+  }
+  if (finishReason) found.finishReason = finishReason;
   return found;
+}
+
+/**
+ * 从一个 SSE 分片里取**工具调用分片**。
+ *
+ * 只认 OpenAI 流式形状：
+ * `choices[0].delta.tool_calls[{ index, id?, function: { name?, arguments? } }]`
+ *
+ * `arguments` 在流式里是**逐片累加的字符串片段**（常常是不完整的 JSON 前缀），
+ * 所以这里只负责原样收集，语义上的「拼好」由调用方用 index 累加完成。
+ */
+function toolCallsFrom(
+  obj: unknown,
+): Array<{ index: number; id: string; name: string; args: string }> | null {
+  if (typeof obj !== "object" || obj === null) return null;
+  const choices = (obj as Record<string, unknown>).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return null;
+  const first = choices[0];
+  if (typeof first !== "object" || first === null) return null;
+  const delta = (first as Record<string, unknown>).delta;
+  if (typeof delta !== "object" || delta === null) return null;
+  const raw = (delta as Record<string, unknown>).tool_calls;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+
+  /** 最近一次见到的 index，给「没有 index 也没有 id」的后续分片兜底用 */
+  let lastIndex: number | null = null;
+  const out: Array<{ index: number; id: string; name: string; args: string }> = [];
+  for (let pos = 0; pos < raw.length; pos++) {
+    const t = raw[pos];
+    if (typeof t !== "object" || t === null) continue;
+    const tt = t as Record<string, unknown>;
+    /*
+     * index 的取法（2026-12-06 审查修）：
+     *
+     * 规范要求每个分片都带 index，但第三方兼容上游**不保证**。
+     * 以前 `?? 0` 兜底，缺 index 时**两个并行调用会塌成一条**，参数拼成
+     * `{"query":{"query":"A"}"B"}` 这种坏 JSON。
+     *
+     * 现在的策略：
+     *   1. 数字 index → 用（含 0）。也接受字符串数字（有些上游会这么传）；
+     *   2. 缺 index 但有 id（说明是**新调用**的首片）→ 用「本帧出现位置」推断，
+     *      这样同帧的两个新调用不会撞同一个槽位；
+     *   3. 缺 index 也没 id（后续参数分片）→ 归到最近一次见到的 index。
+     *      没有任何已知 index 时丢弃该分片：拼错参数比少一个参数更糟。
+     */
+    let idx: number | null = null;
+    if (typeof tt.index === "number" && Number.isInteger(tt.index) && tt.index >= 0) {
+      idx = tt.index;
+    } else if (typeof tt.index === "string" && /^\d+$/.test(tt.index)) {
+      idx = Number(tt.index);
+    }
+    const id = typeof tt.id === "string" ? tt.id : "";
+    if (idx === null) {
+      if (id) idx = pos; // 新调用首片：按出现位置推断
+      else if (lastIndex !== null) idx = lastIndex; // 后续分片：跟上一个
+      else continue; // 无从判断，丢弃
+    }
+    lastIndex = idx;
+    const fn = tt.function;
+    let name = "";
+    let args = "";
+    if (typeof fn === "object" && fn !== null) {
+      const f = fn as Record<string, unknown>;
+      if (typeof f.name === "string") name = f.name;
+      if (typeof f.arguments === "string") args = f.arguments;
+    }
+    out.push({ index: idx, id, name, args });
+  }
+  return out.length ? out : null;
+}
+
+/** 取 `choices[0].finish_reason`（工具轮是 `"tool_calls"`，正常结束是 `"stop"`） */
+function finishReasonFrom(obj: unknown): string | null {
+  if (typeof obj !== "object" || obj === null) return null;
+  const choices = (obj as Record<string, unknown>).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return null;
+  const first = choices[0];
+  if (typeof first !== "object" || first === null) return null;
+  const fr = (first as Record<string, unknown>).finish_reason;
+  return typeof fr === "string" && fr ? fr : null;
 }
 
 /**

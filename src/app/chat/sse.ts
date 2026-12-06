@@ -683,11 +683,22 @@ export function describeFailure(status: number, body: ApiErrorBody | null): Chat
   if (code === "model not allowed") {
     return { kind: "error", text: "该模型不在试点范围内" };
   }
+  /*
+   * 2026-12-06 更新：图片和联网都已经开了，这两句老文案会**对用户说谎**。
+   *
+   * 现在 `unsupported content` 只会在**图片形状 / 格式 / 张数 / 体积**不合格时出现
+   * （guard.ts 的 checkContent），所以文案要说清是图片的问题；
+   * `unsupported feature` 只会在**调用方自带 tools / search 字段**时出现
+   * （联网走的是服务端注入，前端不该带这些字段），属于请求被篡改。
+   *
+   * 后端的 `detail` 里已经有更具体的中文（例如「单张图片不能超过 4 MB」），
+   * **优先照抄 detail**，这里的文字只做兜底。
+   */
   if (code === "unsupported content") {
-    return { kind: "error", text: "当前只支持纯文本输入" };
+    return { kind: "error", text: detail || "图片格式不支持，请换一张（支持 PNG / JPEG / WebP / GIF，单张不超过 4 MB）" };
   }
   if (code === "unsupported feature") {
-    return { kind: "error", text: "当前不支持联网搜索等功能" };
+    return { kind: "error", text: detail || "请求里有不被接受的字段，请刷新页面后重试" };
   }
   if (code === "unsupported role") {
     return { kind: "error", text: "消息格式异常" };

@@ -25,6 +25,7 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { requireUser } from "@/lib/session";
+import { WEB_SEARCH_DAILY_LIMIT as WS_DAILY_LIMIT } from "@/lib/webSearch";
 import { css } from "../dashboard/styles";
 import { BODY as ADMIN_SCRIPT } from "./pageScript";
 import { AdminBoot } from "./AdminBoot";
@@ -530,6 +531,51 @@ function AdminView({ username }: { username: string }) {
           （清空 = 删配置 = 回退默认名单 = 对话重新打开，跟「关掉」正好相反）。
           「恢复默认」也不是删配置，而是把 defaults 填进文本框再保存——语义等价、不用手打接口。
         */}
+        <section>
+          <div className="billhead">
+            <h2>联网搜索</h2>
+          </div>
+          <p className="hint" style={{ margin: "0 0 12px" }}>
+            网页对话的「联网搜索」靠它：用户在 <code>/chat</code> 里打开联网后，
+            <b>服务端</b>用这里配的 Key 调 DeepSeek Search（每 1000 次成功请求 5 元，
+            失败 / 无结果不计费）。工具调用和搜索全在服务器执行，前端拿不到 Key。
+          </p>
+          <p className="hint" style={{ margin: "0 0 12px" }}>
+            ⚠️ <b>这笔钱是站长自己承担</b>，不进用户额度。所以有硬性每日上限
+            （每人每 24 小时 <b>{WS_DAILY_LIMIT}</b> 次，见 <code>webSearch.ts</code> 的
+            <code>WEB_SEARCH_DAILY_LIMIT</code>）。<b>没配 Key 时</b>，用户点联网会明确看到
+            「暂未开放」，不会静默搜不到。
+          </p>
+
+          <div className="staterow">
+            <span className="slbl">当前状态</span>
+            <span id="ws-state"><span className="dim">加载中…</span></span>
+          </div>
+
+          <div className="adjust">
+            <span className="dim">API Key</span>
+            <input
+              id="ws-key"
+              className="field"
+              type="password"
+              autoComplete="new-password"
+              spellCheck={false}
+              placeholder="留空 = 不修改"
+              style={{ width: 360 }}
+            />
+          </div>
+
+          <div className="adjust">
+            <button id="ws-save" className="primary" type="button">保存</button>
+            <button id="ws-clear" className="ghost danger" type="button">清除 Key</button>
+          </div>
+
+          <p className="hint" id="ws-note">
+            Key <b>加密存库</b>，后台只回打码预览，明文永不返回。
+            <b>清除后</b>网页对话的联网入口会回 503，用户看到「暂未开放」。
+          </p>
+        </section>
+
         <section>
           <div className="billhead">
             <h2>网页对话模型白名单</h2>

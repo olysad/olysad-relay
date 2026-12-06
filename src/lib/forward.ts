@@ -100,7 +100,10 @@ export interface ForwardOptions {
    * - **只读通知**：这个回调抛错会被吞掉（记一行日志），不影响记账、不影响响应。
    * - 不传就什么都不做（API 入口保持老行为）。
    */
-  onStreamText?: (text: string) => void | Promise<void>;
+  onStreamText?: (
+    text: string,
+    toolCalls?: import("./stream").SniffedToolCall[],
+  ) => void | Promise<void>;
 }
 
 /**
@@ -687,7 +690,9 @@ export async function forward(
       // 钩子自己抛错只记一行日志，不往上报（after() 里抛也没人接）。
       if (opts?.onStreamText) {
         try {
-          await opts.onStreamText(u.text ?? "");
+          // 第二个参数是工具调用（联网搜索用）。老调用方只接一个参数，
+          // 多传不会影响它们——JS 忽略多余实参，类型上是可选的。
+          await opts.onStreamText(u.text ?? "", u.toolCalls);
         } catch (e) {
           console.error("[relay] 流式正文回调失败（不影响记账）:", (e as Error).message);
         }

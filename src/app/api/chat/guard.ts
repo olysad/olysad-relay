@@ -11,16 +11,20 @@
  * 所以：`route.ts` 只做「取 → 判 → 转发」，判断本身全在这里，`tests/api-chat-guard.test.ts`
  * 逐个分支钉住。**改这里的任何一条拒绝规则，都必须同时加测试。**
  *
- * ## 第一阶段范围（2026-12-05 用户明确）
+ * ## 能力范围（2026-12-06 起；原来的「只做纯文本」已作废）
  *
- * **只做纯文本聊天。不做联网搜索、不做图片 / 多模态。**
+ * **图片和联网都开了**，但**形状仍然由本文件的严格白名单决定**：
+ *   - 图片：只认 `{type:"text"}` + `{type:"image_url"}`，只收 `data:` base64，
+ *     格式 / 张数 / 体积都有硬上限（见 `checkContent` / `checkDataImage`）；
+ *   - 联网：调用方只能传 `webSearch: boolean`，**工具定义由服务端注入**，
+ *     所以 `tools` / `tool_choice` / `search` 仍然**出现即拒**（见 `FORBIDDEN_TOP_LEVEL_FIELDS`）。
  *
- * 关键约定：**主动拒绝，不透传给上游让它自己报错。**
- * 「透传给上游」看起来省事，实际上是三个问题：
+ * 关键约定没变：**主动拒绝，不透传给上游让它自己报错。**
+ * 透传看起来省事，实际上是三个问题：
  *   1. 上游的错误文案对普通用户不友好（`invalid content type` 之类）；
  *   2. 这类请求在**上游报错之前**就已经进了 `forward()` 的记账路径，
  *      等于用户每试一次就多一条调用记录、多一次读库；
- *   3. 联网工具会带来**额外上游计费和不可控延迟**，试点期成本必须可控。
+ *   3. 联网工具会带来**额外上游计费**，形状不对的请求不该被计费。
  *
  * ## 依赖方向
  *
@@ -186,31 +190,152 @@ export type ChatBodyCheck =
        *     「凭空多出一个新会话」，用户会以为历史丢了。
        */
       chatId: number | null;
+      /**
+       * 这一轮要不要联网（2026-12-06 新增）。
+       *
+       * `true` 时由 `route.ts` 注入**服务端自己的** `web_search` 工具并跑工具循环；
+       * 调用方永远不能自带 `tools`（那个字段在 `FORBIDDEN_TOP_LEVEL_FIELDS` 里）。
+       */
+      webSearch: boolean;
     }
   | ChatBodyError;
 
-/** 第一阶段允许的角色。`tool` / `function` 说明前端在发工具调用，本阶段不支持 */
+/** 允许的角色。`tool` / `function` 说明调用方在伪造工具调用历史，**一律拒绝** */
 export const ALLOWED_ROLES = ["user", "assistant", "system"] as const;
 
 /**
- * 顶层**出现就拒**的字段：第一阶段不做联网搜索。
+ * 顶层**出现即拒**的字段：联网 / 工具由**服务端自己决定**，调用方不许插手。
+ *
+ * 2026-12-06 变更：联网功能开了，但走的是**本地 tools**——工具定义、工具名、
+ * 工具结果全由服务端掌握。所以仍然**禁止调用方自带这些字段**：
+ * 否则用户可以用自己的 `tools` 让上游去调任意函数，等于把「上游行为旋钮」
+ * 交给了免密钥的网页入口（SECURITY.md 明确要挡的就是这个）。
+ *
+ * 调用方表达「我要联网」的唯一方式是自己的 `webSearch: true`（见下面）。
  *
  * 为什么是「出现就拒」而不是「值为真才拒」：
  * `tools: []` / `search: false` 看起来无害，但只要以后有人加了「看这个字段就开功能」
  * 的 code path，这些「空值」就是现成的绕过口子。宁可严格：
- * **字段在场 = 前端以为这里有这个功能 = 拒绝**，让前端尽早发现不对劲。
- *
- * 用 `in` 而不是 `body[k] !== undefined`：JSON 里 `"tools": undefined`
- * 不可能出现（`JSON.parse` 会报错），但 `"tools": null` 会出现，
- * `in` 对 `null` 也返回 true，正好是我们要的「在场即拒」。
+ * **字段在场 = 前端以为这里有这个功能 = 拒绝**。
  */
 export const FORBIDDEN_TOP_LEVEL_FIELDS = [
   "tools",
+  "tool_choice",
   "search",
   "web_search",
   "enable_search",
   "extra_body",
 ] as const;
+
+/**
+ * 图片的硬限制（2026-12-06 新增）。
+ *
+ * 为什么要单独限：文本请求的体积上限是 30MB，而 base64 会把二进制放大 **4/3**，
+ * 一张 5MB 的图就是 6.7MB 的 JSON。不单独卡的话，两张图就能顶满整个 30MB 闸门，
+ * 而且 `await req.clone().json()` 会先把整条流读进内存——这正是当初加体积闸门的原因。
+ *
+ * 数值是**保守的试点值**：够发手机截图、够发文档照片，不够塞原图照片。
+ */
+export const IMAGE_MAX_BYTES = 4 * 1024 * 1024;
+/** 一条消息里最多几张图 */
+export const IMAGE_MAX_PER_MESSAGE = 4;
+/** 一次请求里最多几张图（跨消息合计） */
+export const IMAGE_MAX_TOTAL = 6;
+/**
+ * 允许的图片 MIME。**白名单**，不收任意 `data:` 类型：
+ * `data:image/svg+xml` 里可以带脚本，`data:text/html` 更是直接是网页。
+ */
+export const IMAGE_ALLOWED_MIME = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+
+/**
+ * 校验一条消息的内容。**纯文本或「文本 + 图片」**，其余一律拒。
+ *
+ * 允许的形状（2026-12-06）：
+ *   - `string` —— 原样放行（空串也放行，「只发一张图不写字」是合法的）；
+ *   - 数组 —— **只许** `{type:"text", text:string}` 和
+ *     `{type:"image_url", image_url:{url:"data:image/(png|jpeg|webp|gif);base64,..."}}`。
+ *
+ * 刻意**不做**的事：
+ *   - 不收远程 http(s) 图片 URL：那等于让服务端替用户去 fetch 任意地址（SSRF），
+ *     而且上游抓取失败时用户看到的错误毫无意义。**只收 data URI**；
+ *   - 不收 `image_url` 以外的块类型：`input_image` / `image` / `file` / `tool_use` …
+ *     一律拒，理由同上——不是我们亲手构造的形状就不放行。
+ *
+ * @returns 出错时返回中文说明；通过返回 null
+ */
+function checkContent(
+  content: unknown,
+  where: string,
+  counter: { images: number },
+): string | null {
+  if (typeof content === "string") return null;
+
+  if (!Array.isArray(content)) {
+    return "当前只支持纯文本和图片输入";
+  }
+  if (content.length === 0) return `${where}.content 不能是空数组`;
+
+  let imagesHere = 0;
+  for (let j = 0; j < content.length; j++) {
+    const block: unknown = content[j];
+    if (typeof block !== "object" || block === null || Array.isArray(block)) {
+      return `${where}.content[${j}] 必须是一个对象`;
+    }
+    const b = block as Record<string, unknown>;
+
+    if (b.type === "text") {
+      if (typeof b.text !== "string") return `${where}.content[${j}].text 必须是字符串`;
+      continue;
+    }
+
+    if (b.type === "image_url") {
+      const img = b.image_url;
+      if (typeof img !== "object" || img === null) {
+        return `${where}.content[${j}].image_url 必须是对象`;
+      }
+      const url = (img as Record<string, unknown>).url;
+      if (typeof url !== "string" || !url) {
+        return `${where}.content[${j}].image_url.url 必须是非空字符串`;
+      }
+      const bad = checkDataImage(url);
+      if (bad) return `${where}.content[${j}]：${bad}`;
+      imagesHere++;
+      counter.images++;
+      if (imagesHere > IMAGE_MAX_PER_MESSAGE) {
+        return `一条消息最多 ${IMAGE_MAX_PER_MESSAGE} 张图`;
+      }
+      if (counter.images > IMAGE_MAX_TOTAL) {
+        return `一次请求最多 ${IMAGE_MAX_TOTAL} 张图`;
+      }
+      continue;
+    }
+
+    return `${where}.content[${j}] 的类型 ${JSON.stringify(b.type)} 不支持，只支持 text 和 image_url`;
+  }
+  return null;
+}
+
+/** 校验一个 `data:image/...;base64,...` 地址；有问题返回中文说明，没问题返回 null */
+function checkDataImage(url: string): string | null {
+  if (!url.startsWith("data:")) {
+    return "图片只接受 data: 开头的 base64 内联地址（不支持远程 URL）";
+  }
+  const comma = url.indexOf(",");
+  if (comma === -1) return "图片 data 地址格式不正确";
+  const meta = url.slice(5, comma).toLowerCase();
+  if (!meta.endsWith(";base64")) return "图片 data 地址必须是 base64 编码";
+  const mime = meta.slice(0, -";base64".length);
+  if (!(IMAGE_ALLOWED_MIME as readonly string[]).includes(mime)) {
+    return `不支持的图片格式 ${mime}，只支持 ${IMAGE_ALLOWED_MIME.join(" / ")}`;
+  }
+  // base64 的字节数 = 字符数 * 3/4（忽略填充）；这里按字符数快速判断，不必真解码
+  const payloadChars = url.length - comma - 1;
+  const bytes = Math.floor((payloadChars * 3) / 4);
+  if (bytes > IMAGE_MAX_BYTES) {
+    return `单张图片不能超过 ${Math.floor(IMAGE_MAX_BYTES / 1024 / 1024)} MB`;
+  }
+  return null;
+}
 
 function fail(error: string, detail: string): ChatBodyError {
   return { ok: false, status: 400, error, detail };
@@ -275,6 +400,9 @@ export function validateChatBody(input: unknown): ChatBodyCheck {
     return fail("invalid messages", "messages 必须是非空数组");
   }
 
+  /** 跨消息累计图片张数（见 IMAGE_MAX_TOTAL） */
+  const imgCounter = { images: 0 };
+
   for (let i = 0; i < messages.length; i++) {
     const m: unknown = messages[i];
     if (typeof m !== "object" || m === null || Array.isArray(m)) {
@@ -291,14 +419,31 @@ export function validateChatBody(input: unknown): ChatBodyCheck {
       );
     }
 
-    // 6. content 必须是纯文本
+    // 6. content：纯文本 或「文本 + 图片」（见 checkContent）
     //
-    // 注意用 `typeof !== "string"` 而不是「是数组才拒」：对象 / 数字 / null / 缺失
-    // 同样拒。缺失（`content` 是 undefined）也走这条——一条既没有 role 之外内容、
-    // 又没有 content 的消息，上游也解释不出什么，不如在入口说清楚。
-    if (typeof msg.content !== "string") {
-      return fail("unsupported content", "当前只支持纯文本输入");
+    // 原来是 `typeof !== "string"` 全拒；2026-12-06 开了图片，改成形状白名单。
+    // 仍然拒一切不是我们亲手构造的形状（对象 / 数字 / null / 缺失 / 别的块类型）。
+    const badContent = checkContent(msg.content, `messages[${i}]`, imgCounter);
+    if (badContent) {
+      return fail("unsupported content", badContent);
     }
+  }
+
+  // ── 7. 联网开关（2026-12-06 新增）────────────────────────────────
+  //
+  // `webSearch: true` 只是「这一轮希望联网」，**不代表调用方可以自带工具**：
+  // 工具定义由服务端在 forward 前注入（本地 tools），调用方给的 `tools` 字段
+  // 早就在第 2 步被拒了。
+  //
+  // 形状严格：只接受布尔。字符串 "true" / 数字 1 一律 400——
+  // 这里的宽容只会让「前端以为开了、实际没开」这种问题更难查。
+  let webSearch = false;
+  const rawSearch = body.webSearch;
+  if (rawSearch !== undefined) {
+    if (typeof rawSearch !== "boolean") {
+      return fail("invalid webSearch", `webSearch 必须是布尔值，收到 ${JSON.stringify(rawSearch)}`);
+    }
+    webSearch = rawSearch;
   }
 
   // ── 7. chatId（2026-12-05 新增）──────────────────────────────────
@@ -325,7 +470,7 @@ export function validateChatBody(input: unknown): ChatBodyCheck {
     chatId = rawChatId;
   }
 
-  return { ok: true, body, model: model.trim(), chatId };
+  return { ok: true, body, model: model.trim(), chatId, webSearch };
 }
 
 /**

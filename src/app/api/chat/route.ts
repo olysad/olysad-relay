@@ -6,6 +6,22 @@ import { createChat, saveTurn } from "@/lib/chatStore";
 import { forward } from "@/lib/forward";
 import { getWebModelWhitelist } from "@/lib/modelWhitelist";
 import { requireUser } from "@/lib/session";
+import {
+  MAX_TOOL_ROUNDS,
+  WEB_SEARCH_MAX_CALLS_PER_ROUND,
+  WEB_SEARCH_DAILY_LIMIT,
+  WEB_SEARCH_DAILY_WINDOW_MS,
+  WEB_SEARCH_TOOL_NAME,
+  deepseekSearch,
+  formatSearchResults,
+  webSearchTool,
+  withWebSearchPrompt,
+  type SearchOutcome,
+} from "@/lib/webSearch";
+import { hitRateLimitShared } from "@/lib/ratelimit";
+import { recordWebSearch } from "@/lib/webSearchLog";
+import { findUserById, isBanned } from "@/lib/users";
+import { SETTING_KEYS, getSecret } from "@/lib/settings";
 import type { ChatRole } from "@/lib/chatStore";
 import { checkOrigin, chatSegs, validateChatBody } from "./guard";
 
@@ -27,7 +43,7 @@ export const dynamic = "force-dynamic";
  *    → CSRF（Origin 必须本站）
  *    → requireUser()          未登录 401
  *    → getWebModelWhitelist() 空 = 503
- *    → 体积闸门 / validateChatBody()  纯文本 / 反多模态 / 反联网 / chatId 形状
+ *    → 体积闸门 / validateChatBody()  文本+图片形状 / 禁止自带 tools / chatId / webSearch
  *    → injectDefaultSystemPrompt()  没给 system 就插一条默认的（前端不拼）
  *    → trimHistory()          超预算从最老的裁（system 不动）
  *    → forward({segs:写死, keyId:null, userId}, req, {rateKey, allowedModels})
@@ -41,8 +57,13 @@ export const dynamic = "force-dynamic";
  *    （记账里 `key_id = null` 就是「网页版」，见 docs/CHAT-UI.md）。
  * 2. **不走 HTTP。** `forward()` 是普通函数调用，没有「后端 fetch 自己的域名」
  *    那一环，也就没有 Host 匹配、超时、多实例一致性这些问题。
- * 3. **不解析成功响应。** 流式 SSE 原样透传——`teeForUsage` 已经在 `forward()` 里
- *    嗅探 usage 了，这里再包一层只会破坏流。
+ * 3. **不解析成功响应，但有一处例外。** 普通请求的流式 SSE 原样透传——
+ *    `teeForUsage` 已经在 `forward()` 里嗅探 usage 了，这里再包一层只会破坏流。
+ *    **例外是联网路径的最后一轮**（2026-12-06）：工具循环用非流式跑完拿到 JSON，
+ *    再由 `sseFromJson()` **本地合成**成 SSE 交给浏览器。这样不必为了「要流式」
+ *    再向上游发一次请求（那会双倍计费）。合成帧的形状就是上游那三帧
+ *    （`delta.content` → `finish_reason` → `[DONE]`），`chat/sse.ts` 照常解析。
+ *    ⚠️ 合成出来的那一帧里的 `usage` 只作展示，**对账请看 `relay_usage`**。
  *
  * ## 这一版的两个新增（2026-12-05，docs/CHAT-V2-CONTRACT.md 3.5）
  *
@@ -52,13 +73,20 @@ export const dynamic = "force-dynamic";
  *   就从**最老的**开始裁，`system` 永远保留。**裁了要告诉前端**
  *   （响应头 `x-chat-truncated`），否则用户会以为 AI 失忆。
  *
- * ## 第一阶段范围（2026-12-05 用户明确）
+ * ## 能力范围（2026-12-06 起；原来的「只做纯文本」已经作废，别再照旧读）
  *
- * **只做纯文本聊天**：不联网搜索、不图片 / 多模态。
- * 这些请求在**入口直接 400 拒绝**，不透传给上游让它自己报错——
- * 上游报错之前 `forward()` 会先记一笔调用（读库 + 写库），
- * 而联网还会带来额外上游计费和不可控延迟，试点期成本必须可控。
- * 完整拒绝清单见 `./guard.ts`。
+ * 已开放：
+ *   - **图片**：`content` 可以是 `[{type:"text"}, {type:"image_url"}]` 数组，
+ *     严格白名单（格式 / 单张 4MB / 每条 4 张 / 每次 6 张 / **只收 data URI**）。
+ *   - **联网搜索**：前端传 `webSearch:true`，工具定义与搜索执行**全在服务端**
+ *     （`lib/webSearch.ts`），有每日次数闸门，搜索费由站长承担、不进用户额度。
+ *
+ * **仍然拒绝的**（见 `./guard.ts`，两条都是安全边界，不是疏漏）：
+ *   - 调用方自带的 `tools` / `tool_choice` / `search` / `web_search` /
+ *     `enable_search` / `extra_body` —— 工具必须由服务端注入，否则等于把
+ *     「上游行为旋钮」交给免密钥的网页入口；
+ *   - `role: "tool"` / `"function"`（伪造工具历史）；
+ *   - 远程 http(s) 图片 URL（SSRF 面）与非白名单 `data:` 类型。
  */
 
 /** 只收 POST。其余方法一律 405（含 GET：这个口子不提供任何读取能力） */
@@ -104,6 +132,183 @@ function assistantTextFromJson(obj: unknown): string {
 /** 判断响应是不是 SSE 流 */
 function isEventStream(res: Response): boolean {
   return (res.headers.get("content-type") ?? "").includes("text/event-stream");
+}
+
+/**
+ * 从一轮**非流式**上游响应里取出 `tool_calls`（联网循环用）。
+ *
+ * 只认 `choices[0].message.tool_calls`，且**只认我们自己声明的那个工具名**：
+ * 模型回一个别的函数名（提示注入 / 上游串味）一律当「没要工具」，
+ * 绝不执行。返回 `null` 表示这一轮没有工具调用。
+ */
+function toolCallsOf(parsed: unknown): {
+  calls: Array<{ id: string; argsRaw: string }>;
+  /** 超限未执行、但必须回 tool 消息的调用 id（否则上游 400，见函数内注释） */
+  skippedIds: string[];
+  content: string;
+  raw: unknown;
+} | null {
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const choices = (parsed as Record<string, unknown>).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return null;
+  const first = choices[0];
+  if (typeof first !== "object" || first === null) return null;
+  const msg = (first as Record<string, unknown>).message;
+  if (typeof msg !== "object" || msg === null) return null;
+  const m = msg as Record<string, unknown>;
+  const rawCalls = m.tool_calls;
+  if (!Array.isArray(rawCalls) || rawCalls.length === 0) return null;
+
+  const calls: Array<{ id: string; argsRaw: string }> = [];
+  /**
+   * 超出单批上限、**不执行但必须回一句**的调用 id。
+   *
+   * 🚨 2026-12-06 对抗审查抓到的 400 坑（billing P1 指出）：
+   * OpenAI 兼容协议要求 —— assistant 消息里的**每一个** `tool_calls[].id`
+   * 都必须在后面有一条 `role:"tool"` 消息对应，否则上游直接 400。
+   * 所以超限的调用**不能直接从上下文里删掉**（那会修改 `raw` 与消息对不上），
+   * 也不能只 `continue` 丢掉（那会出现「有 tool_calls 无 tool」的断裂）。
+   * 正确做法：保留它们的 id，由调用方补一条说明性的 tool 结果。
+   */
+  const skippedIds: string[] = [];
+
+  for (const c of rawCalls) {
+    if (typeof c !== "object" || c === null) continue;
+    const cc = c as Record<string, unknown>;
+    const fn = cc.function;
+    if (typeof fn !== "object" || fn === null) continue;
+    const f = fn as Record<string, unknown>;
+    // **只认自己声明的工具名**，别的名字直接忽略（不是我们给的调用，也不该回 tool 消息）
+    if (f.name !== WEB_SEARCH_TOOL_NAME) continue;
+    const id = typeof cc.id === "string" ? cc.id : "";
+    if (!id) continue;
+    // 🚨 单批硬上限（2026-12-06 对抗审查 P0-3 修）：
+    // 模型（或被提示注入诱导）可以在一次回复里要几十个 web_search，
+    // 下面的 Promise.all 会全接——每次都是真金白银。只限「批数」不够，必须限「每批条数」。
+    if (calls.length >= WEB_SEARCH_MAX_CALLS_PER_ROUND) {
+      skippedIds.push(id);
+      continue;
+    }
+    calls.push({ id, argsRaw: typeof f.arguments === "string" ? f.arguments : "{}" });
+  }
+
+  /*
+   * 注意这里的判定：只要**有我们认得的调用**（含被超限跳过的）就进循环，
+   * 因为那些被跳过的 id 同样需要回一条 tool 消息把上下文补完整。
+   */
+  if (calls.length === 0 && skippedIds.length === 0) return null;
+  return {
+    calls,
+    skippedIds,
+    content: typeof m.content === "string" ? m.content : "",
+    raw: rawCalls,
+  };
+}
+
+/**
+ * 把一份**非流式**的 chat completion JSON 包装成 SSE 流（`text/event-stream`）。
+ *
+ * 用途见调用点：联网的工具循环用非流式跑中间轮，最后一轮的结果在这里本地转成 SSE，
+ * **避免为了流式再向上游多发一次请求**（那会双倍计费，见 P1-1）。
+ *
+ * 形状尽量贴近上游真实流，让前端的 `chat/sse.ts` 不用改：
+ * ```
+ * data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"..."}}]}
+ *
+ * data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+ *
+ * data: [DONE]
+ *
+ * ```
+ * `usage` 一并带上：前端不读它，但带着更接近真实形状，排查时也看得到。
+ * 正文取不到（比如模型只回了空 content）时**仍然发 [DONE]**——
+ * 前端会正常结束，不会一直转圈等下一帧。
+ */
+function sseFromJson(parsed: unknown): Response {
+  const obj = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
+  const choices = Array.isArray(obj.choices) ? obj.choices : [];
+  const first = (choices[0] ?? {}) as Record<string, unknown>;
+  const message = (first.message ?? {}) as Record<string, unknown>;
+
+  // content 只认字符串：多模态数组等形状这里不处理，退化成空正文（前端会正常结束）
+  const content = typeof message.content === "string" ? message.content : "";
+  const finish = typeof first.finish_reason === "string" ? first.finish_reason : "stop";
+
+  const frames: string[] = [
+    `data: ${JSON.stringify({
+      id: obj.id,
+      object: "chat.completion.chunk",
+      created: obj.created,
+      model: obj.model,
+      choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+    })}\n\n`,
+    `data: ${JSON.stringify({
+      id: obj.id,
+      object: "chat.completion.chunk",
+      created: obj.created,
+      model: obj.model,
+      choices: [{ index: 0, delta: {}, finish_reason: finish }],
+      ...(obj.usage ? { usage: obj.usage } : {}),
+    })}\n\n`,
+    "data: [DONE]\n\n",
+  ];
+
+  return new Response(frames.join(""), {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      // 和上游一致的提示：这条流是即时产生的，别让代理缓冲
+      "x-accel-buffering": "no",
+    },
+  });
+}
+
+/** 执行一次搜索工具调用。参数解析失败不抛错，按「搜不到」回给模型 */
+async function runSearchTool(
+  call: { id: string; argsRaw: string },
+  apiKey: string,
+  ctx: { userId: number; chatId: number | null; model: string },
+): Promise<SearchOutcome> {
+  let query = "";
+  try {
+    const args = JSON.parse(call.argsRaw) as { query?: unknown };
+    if (typeof args?.query === "string") query = args.query.trim();
+  } catch {
+    // 参数坏掉也算一次「搜索失败」：留一条流水，排查时能看到模型给的是什么坏参数
+    void recordWebSearch({
+      userId: ctx.userId, chatId: ctx.chatId, model: ctx.model,
+      query: "", ok: false, resultCount: 0, durationMs: 0,
+    });
+    return { ok: false, results: [], error: "模型给出的搜索参数不是合法 JSON" };
+  }
+  if (!query) {
+    void recordWebSearch({
+      userId: ctx.userId, chatId: ctx.chatId, model: ctx.model,
+      query: "", ok: false, resultCount: 0, durationMs: 0,
+    });
+    return { ok: false, results: [], error: "搜索关键词为空" };
+  }
+  if (query.length > 200) query = query.slice(0, 200);
+
+  const started = Date.now();
+  const outcome = await deepseekSearch(query, apiKey);
+  /*
+   * 记流水（P0-1：搜索费原来完全没有账）。
+   *
+   * **不 await**：记账慢 / 失败绝不能拖慢用户看回答，也绝不能影响这次搜索的结果。
+   * `recordWebSearch` 内部自己判空、自己 try/catch，抛不出东西来。
+   */
+  void recordWebSearch({
+    userId: ctx.userId,
+    chatId: ctx.chatId,
+    model: ctx.model,
+    query,
+    ok: outcome.ok,
+    resultCount: outcome.results.length,
+    durationMs: Date.now() - started,
+  });
+  return outcome;
 }
 
 /**
@@ -168,7 +373,7 @@ export async function POST(req: NextRequest): Promise<Response> {
     return jsonError(503, "网页对话暂未开放");
   }
 
-  // ── ④ 请求体校验（纯文本 / 反多模态 / 反联网 / chatId）─────────────
+  // ── ④ 请求体校验（文本+图片形状 / 禁止自带 tools / chatId / webSearch）──
   //
   // **必须在 forward() 之前**：forward 一旦被调用就会查限流、查额度、查上游密钥，
   // 而多模态 / 联网请求是「本阶段不支持」而不是「这次失败」，
@@ -208,6 +413,25 @@ export async function POST(req: NextRequest): Promise<Response> {
   const checked = validateChatBody(raw);
   if (!checked.ok) {
     return jsonError(checked.status, checked.error, checked.detail);
+  }
+
+  /*
+   * ── 联网：本地 tools（2026-12-06）─────────────────────────────────
+   *
+   * 开了联网才注入工具定义和联网 system prompt。**同一个请求体只构造这一次**，
+   * 后面的工具循环复用——工具循环里每一轮都必须带着同一份工具定义，
+   * 否则模型第二轮就不知道还能不能继续搜。
+   *
+   * 注入 `tools` 是安全的：`guard.ts` 早就把调用方自带的 `tools` 拒掉了
+   * （FORBIDDEN_TOP_LEVEL_FIELDS），所以这里的 `tools` **一定是服务端的**，
+   * 调用方无法通过请求体换掉它。
+   */
+  const baseBody: Record<string, unknown> = { ...(checked.body as Record<string, unknown>) };
+  // webSearch 是我们自己的开关字段，**不转发给上游**（上游不认识，多传只会脏）
+  delete baseBody.webSearch;
+  if (checked.webSearch) {
+    baseBody.tools = [webSearchTool()];
+    baseBody.tool_choice = "auto";
   }
 
   // ── ⑤ 上下文裁剪（E2 的「部分修」：条数 + 字符两个上限）────────────
@@ -252,17 +476,92 @@ export async function POST(req: NextRequest): Promise<Response> {
   //
   // 删掉之后由 fetch 按实际 body 重新算（不传 `content-length` 就是让它自己算），
   // 代价是变成分块传输——对上游完全合法，也更诚实。
+  // 这一轮实际落库的会话 id。`null` = 没存上（前端据此显示「这轮没存上」）。
+  //
+  // ⚠️ 声明必须在这里（forward 之前）：流式的 `onStreamText` 钩子在**调用 forward 时**
+  // 就要传进去，而钩子是在流结束时才执行——那时 `savedChatId` 已经被下面
+  // 同步建会话的代码填好了，所以闭包读到的必然是最终值。
+  let savedChatId: number | null = checked.chatId;
+
+  /** 这一轮用户说了什么（落库用）。`null` = 不落库（这一轮没有 user 消息） */
+  const lastUser = trimmed.messages
+    .slice()
+    .reverse()
+    .find((m) => (m as { role?: string }).role === "user") as
+    | { role: ChatRole; content: unknown }
+    | undefined;
+
+  /**
+   * 用户消息**存进库的文本**。
+   *
+   * 带图片时 content 是数组，数据库那一列是 `text`——**不能把 base64 塞进去**
+   * （一张 4MB 的图就是 5MB 文本，表会被撑爆）。所以只存文本部分，
+   * 图片记得一张都没存，用一句占位说明代替，免得用户回看时以为没发过图。
+   */
+  const userTextForDb = (): string => {
+    const c = lastUser?.content;
+    if (typeof c === "string") return c;
+    if (!Array.isArray(c)) return "";
+    const texts: string[] = [];
+    let images = 0;
+    for (const b of c) {
+      if (typeof b !== "object" || b === null) continue;
+      const bb = b as Record<string, unknown>;
+      if (bb.type === "text" && typeof bb.text === "string") texts.push(bb.text);
+      else if (bb.type === "image_url") images++;
+    }
+    const joined = texts.join("\n").trim();
+    const note = images > 0 ? `[${images} 张图片]` : "";
+    return [joined, note].filter(Boolean).join(" ") || note;
+  };
+
+  // 这一轮要落库的内容。`null` = 不落库（本轮没有 user 消息）。
+  const userIdMessage = lastUser
+    ? {
+        content: userTextForDb(),
+        sentPayload: snapshotOf(checked.model, trimmed.messages),
+      }
+    : null;
+
+  /** 把这一轮（user + assistant）写进库。流式 / 非流式两条路共用。 */
+  const persistTurn = async (chatId: number, answer: string) => {
+    if (!userIdMessage) return;
+    /*
+     * 空正文不落库（2026-12-06 code-quality 复审 P2-B）。
+     *
+     * `assistantTextFromJson` 的契约是「永远返回 string，永不返回 null」，
+     * 所以 `localAnswer` 在模型回了空 content 时是 `""` 而不是 `null`——
+     * 那样会落库一条**空白 AI 回复**，正是 2026-12-05 那次「历史里 AI 全是空」的坏数据。
+     *
+     * 宁可这一轮 assistant 不存（用户至少看不到一条空回复），也不要存坏数据。
+     * 注意这里**只拦空串**：正常回答哪怕只有一个字也要存。
+     */
+    if (!answer.trim()) {
+      console.warn("[chat] 这一轮没有正文，跳过 assistant 落库（避免空白历史）");
+      return;
+    }
+    try {
+      await saveTurn(user.id, {
+        chatId,
+        turn: { userIdMessage, assistantMessage: { content: answer } },
+      });
+    } catch (e) {
+      console.error("[chat] 保存对话轮次失败:", (e as Error).message);
+    }
+  };
+
   const forwardHeaders = new Headers(req.headers);
   forwardHeaders.delete("content-length");
 
-  const outBody = { ...(checked.body as Record<string, unknown>), messages: trimmed.messages };
-  const forwardReq = new Request(req.url, {
-    method: req.method,
-    headers: forwardHeaders,
-    body: JSON.stringify(outBody),
-    // @ts-expect-error Node 的 fetch 要求 half duplex 才能带 body 流；标准类型里没有这个字段
-    duplex: "half",
-  });
+  /** 用当前这轮的消息重新造一个转发请求（每轮 tool 循环都要造一份） */
+  const buildForwardReq = (messages: unknown[], base: Record<string, unknown>) =>
+    new Request(req.url, {
+      method: req.method,
+      headers: forwardHeaders,
+      body: JSON.stringify({ ...base, messages }),
+      // @ts-expect-error Node 的 fetch 要求 half duplex 才能带 body 流；标准类型里没有这个字段
+      duplex: "half",
+    });
 
   // ── ⑥ 交给转发核心 ───────────────────────────────────────────────
   //
@@ -277,29 +576,322 @@ export async function POST(req: NextRequest): Promise<Response> {
   //
   // 响应（含 SSE 流）**原样返回**，不包装、不改形状、不重算 usage。
   // 唯一的额外信息是**响应头**（见 ⑥.5）——流本身一个字节都不动。
-  const res = await forward(
-    { segs: chatSegs(), keyId: null, userId: user.id },
-    forwardReq,
-    {
-      rateKey: `relay:user:${user.id}`,
-      allowedModels: whitelist,
-      /*
-       * 流式时把回答正文交出来（`SSEUsage.text`，forward 的嗅探侧顺手收集的）。
-       * 不交出正文的话，落库的 assistant 消息只能是空串——2026-12-05 第一版
-       * 就是这么干的，结果库里每条 AI 回复长度都是 0，对话历史等于废掉。
-       *
-       * 这里在 forward 的 after() 里、记账之后被调用；`savedChatId` 是上面
-       * 同步建会话时拿到的（流式时它一定已经确定，否则上面会把它置 null 并跳过落库）。
-       */
-      onStreamText: (text) => {
-        const chatId = savedChatId;
-        if (chatId == null) return; // 这一轮没会话可写
-        // 流结束 ≠ 2xx：中途被掐断 / 上游报错时也写进去，但只写已经收到的部分。
-        // 这样用户看到的历史和当时界面上的一致。
-        return persistTurn(chatId, text);
-      },
+  const forwardOpts = {
+    rateKey: `relay:user:${user.id}`,
+    allowedModels: whitelist,
+    /*
+     * 流式时把回答正文交出来（`SSEUsage.text`，forward 的嗅探侧顺手收集的）。
+     * 不交出正文的话，落库的 assistant 消息只能是空串——2026-12-05 第一版
+     * 就是这么干的，结果库里每条 AI 回复长度都是 0，对话历史等于废掉。
+     *
+     * 这里在 forward 的 after() 里、记账之后被调用；`savedChatId` 是在调用
+     * forward 之后才被填的（同步建会话），而钩子要到流结束才执行，所以能读到最终值。
+     */
+    onStreamText: (text: string) => {
+      const cid = savedChatId;
+      if (cid == null) return; // 这一轮没会话可写
+      // 流结束 ≠ 2xx：中途被掐断 / 上游报错时也写进去，但只写已经收到的部分。
+      // 这样用户看到的历史和当时界面上的一致。
+      return persistTurn(cid, text);
     },
-  );
+  };
+
+  /*
+   * ── 联网的工具循环（2026-12-06）─────────────────────────────────────
+   *
+   * 为什么循环放在**这一层**而不是 forward 里：forward 是两条入口共用的记账核心，
+   * 「多跑几轮」是网页对话的产品能力，不该塞进 API 入口（API 用户自己管 tools）。
+   *
+   * 每一轮都是一次**真实的 `forward()` 调用**，所以每一轮都照常限流、判额度、
+   * 记账——不存在「工具轮不花钱」的免费通道。轮数上限 `MAX_TOOL_ROUNDS` 兜底，
+   * 防止模型搜个不停把额度刷穿。
+   *
+   * ⚠️ 流式时最外层的响应**必须原样透传**给浏览器（约定不能破），
+   * 中间轮次只有我们自己看得到，所以中间轮次一律**非流式**跑（`stream:false`），
+   * 这样才能在服务端稳定地读出 `tool_calls` 并执行。
+   */
+  const wantsStream = checked.body.stream !== false;
+  let loopMessages = trimmed.messages;
+  let res: Response;
+  let toolRounds = 0;
+  /**
+   * 本地构造的响应（`sseFromJson`）里已经有的正文。
+   *
+   * 🚨 2026-12-06 code-quality 审查抓到的 P0 回归：
+   * `sseFromJson` 是我们自己 `new Response()` 出来的，**不经过 `forward()`**，
+   * 所以挂在 forward `after()` 里的 `onStreamText` **永远不会被调用**。
+   * 结果：联网 + 流式（前端默认路径）时三条落库分支全部落空，
+   * **整轮 user + assistant 消息都丢了**——历史里联网的对话凭空消失。
+   *
+   * 这里把正文显式带出来，后面按「非流式」处理直接写库。
+   */
+  let localAnswer: string | null = null;
+
+  if (checked.webSearch) {
+    /*
+     * ── 搜索凭据（2026-12-06）──────────────────────────────────────
+     *
+     * 从 `relay_settings` 读（加密存储，后台配）。**没配就不放行**：
+     * 否则会变成「联网开着但每次都说搜不到」，用户完全看不出是配置问题。
+     * 503 而不是 500：这不是程序出错，是功能没开通。
+     *
+     * 只在这里读一次，工具循环里复用同一个值——别在循环里反复查库。
+     */
+    let searchKey = "";
+    try {
+      /*
+       * 🚨 必须用 getSecret 不是 getSetting（2026-12-06 code-quality 审查抓到的 P0）。
+       *
+       * `webSearchKey` 登记在 `SECRET_KEYS` 里，`setSetting` 落库时用 AES-GCM 加密，
+       * 库里存的是 `v1:iv:tag:body` 密文。`getSetting` 是**读原始值、不解密**的
+       * （settings.ts 里它的注释写明了这一点），拿它读出来就是那串密文——
+       * 直接塞进 `Authorization: Bearer v1:...` 发给 DeepSeek 必然 401，
+       * 表现是「联网开了但永远搜不到」，而且后台显示「已配置」，极难排查。
+       */
+      searchKey = (await getSecret(SETTING_KEYS.webSearchKey)) ?? "";
+    } catch (e) {
+      return serverError("读取搜索凭据失败", e);
+    }
+    if (!searchKey) {
+      return jsonError(
+        503,
+        "web search unavailable",
+        "联网搜索暂未开放（管理员还没有配置搜索服务）。可以先关掉联网直接提问。",
+      );
+    }
+
+    /*
+     * ── 每日搜索额度（2026-12-06，按**真实搜索次数**扣）──────────────────
+     *
+     * 搜索费是**站长自己出的钱**（不进用户额度），所以必须有硬上限。
+     *
+     * ⚠️ **对抗审查 P0-2 修**：原来是在进循环前按「请求」扣一次，
+     * 但一次请求能引发 `MAX_TOOL_ROUNDS × WEB_SEARCH_MAX_CALLS_PER_ROUND` 次搜索
+     * （= 6 次），限额和花费之间**没有线性关系**——名义 50 次，实际能搜 300 次，
+     * 最坏成本被放大 6 倍。
+     *
+     * 现在改成：**每一次真实搜索之前**各扣一次。这样
+     * `WEB_SEARCH_DAILY_LIMIT` 才名副其实——它就是「这个用户一天能搜多少次」。
+     *
+     * 扣减失败（额度用完）时不再执行那次搜索，并把「已达上限」作为 tool 结果
+     * 回给模型，让它基于已有结果收尾——而不是把用户整轮对话打挂（429 只留给
+     * **一次都还没搜**的情况，见下面）。
+     *
+     * ⚠️ 限流后端故障时 `hitRateLimitShared` 会退回内存计数并**放行**。
+     *    对搜索这种花钱的口子这是明知的取舍：故障期间可能超额，
+     *    但不会让所有人搜不了。真正的兜底是单批 / 轮数上限。
+     */
+    /*
+     * 封禁复核（2026-12-06 对抗审查 P1-b）。
+     *
+     * `requireUser()` 已经判过封禁（session.ts:39），正常不会走到这里还带着封禁身份。
+     * 唯一的缝隙是**查库失败时会降级信任签名**（session.ts:44-63 的已知取舍）——
+     * 那种窗口期里，被封的账号仍可能打进来。
+     *
+     * 对普通转发来说这个取舍可以接受（下次请求就拦住了）；
+     * 但**搜索费是站长自己出的钱**，比 token 更需要保守，所以这里再判一次。
+     * 多读一次库是有意的成本：花钱的入口不该依赖降级路径。
+     */
+    const freshUser = await findUserById(user.id);
+    if (freshUser && isBanned(freshUser)) {
+      return jsonError(403, "account banned", "这个账号已被停用，无法使用联网搜索。");
+    }
+
+    const hitSearchQuota = () =>
+      hitRateLimitShared(
+        `websearch:user:${user.id}`,
+        WEB_SEARCH_DAILY_LIMIT,
+        WEB_SEARCH_DAILY_WINDOW_MS,
+      );
+
+    // 进循环前先探一次：额度已用尽就直接 429，连模型都不调（省一次失败调用）
+    const firstQuota = await hitSearchQuota();
+    if (!firstQuota.allowed) {
+      return jsonError(
+        429,
+        "web search limit",
+        `你今天的联网搜索次数已经用完（每天 ${WEB_SEARCH_DAILY_LIMIT} 次，` +
+          `约 ${Math.ceil(firstQuota.resetInSeconds / 3600)} 小时后恢复）。` +
+          `可以先关掉联网直接提问。`,
+      );
+    }
+
+    // 先给 system 追加联网规则（**只在真的开了联网时**，见 webSearch.ts 的说明）
+    loopMessages = withWebSearchPrompt(loopMessages);
+
+    // 中间轮次强制非流式：我们要在服务端读 tool_calls
+    const innerBody = { ...baseBody, stream: false };
+
+    for (;;) {
+      const r = await forward(
+        { segs: chatSegs(), keyId: null, userId: user.id },
+        buildForwardReq(loopMessages, innerBody),
+        forwardOpts,
+      );
+      if (!r.ok) {
+        // 上游报错（额度 402 / 400 / 5xx）：**直接把这一轮的响应交出去**，
+        // 不再循环。错误体是 forward 造给用户看的，照原样返回最诚实。
+        res = r;
+        break;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(await r.text());
+      } catch {
+        // 中间轮次读不出 JSON：交给用户一个明确的错误，而不是静默返回半截
+        res = jsonError(502, "upstream error", "上游返回的内容无法解析");
+        break;
+      }
+
+      const msg = toolCallsOf(parsed);
+      const hitRoundLimit = msg != null && msg.calls.length > 0 && toolRounds >= MAX_TOOL_ROUNDS;
+      if (!msg || msg.calls.length === 0) {
+        /*
+         * 模型这一轮没有再要工具：这一轮的 JSON **就是最终回答**。
+         *
+         * ⚠️ 2026-12-06 对抗审查 P1-1 修：**绝不能再发一次流式请求**。
+         *
+         * 原来的写法是「拿到非流式结果后，为了给浏览器 SSE 再 forward 一次」。
+         * 那是**两次独立的上游调用、两笔真实 token 费用**，而用户只看到第二次的结果
+         * ——第一笔纯属白烧，还带着 6 条搜索结果的长上下文，不便宜。
+         *
+         * 现在：开了流式就把已经拿到的正文**本地包装成 SSE**。
+         * 前端拿到的仍然是一条正常的 `text/event-stream`（`chat/sse.ts` 的解析照常工作）：
+         * 一个 `data:` 帧带正文，然后 `[DONE]`。没有第二次计费，也没有协议破坏。
+         *
+         * 代价（明知的）：这一轮没有真实的逐字流式，回答会**一次性出现**。
+         * 联网场景下这点可以接受——用户等搜索结果时本来就已经等了，而且
+         * 省下一整次上游调用比「最后一轮有打字机效果」更值。
+         */
+        /* 记下这一轮的正文：sseFromJson 不走 forward，落库钩子不会被触发，得自己交出去 */
+        localAnswer = assistantTextFromJson(parsed);
+        if (wantsStream) {
+          res = sseFromJson(parsed);
+        } else {
+          res = new Response(JSON.stringify(parsed), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        break;
+      }
+
+      /*
+       * 到了轮数上限，模型**还在要工具**。
+       *
+       * 绝不能把这一轮的原始响应交给用户：那是一个 `finish_reason: "tool_calls"`
+       * 的 JSON，正文是空的或只有「我来查一下」——前端会把它当成完整回答显示出来，
+       * 而搜索结果根本没被使用（2026-12-06 自查发现）。
+       *
+       * 正确做法：**不再执行搜索**，给模型一个「工具用完了」的答复，
+       * 逼它基于已有信息收尾。
+       */
+      if (hitRoundLimit) {
+        const capped = [
+          ...loopMessages,
+          { role: "assistant", content: msg!.content || null, tool_calls: msg!.raw },
+          ...msg!.calls.map((call) => ({
+            role: "tool",
+            tool_call_id: call.id,
+            content: "已达本次对话的搜索次数上限，不能继续搜索。请基于已有结果作答，并说明信息可能不完整。",
+          })),
+          /*
+           * ⚠️ skippedIds 也必须补（2026-12-06 redteam 复核指出的遗漏）。
+           *
+           * 第 4 轮的 `msg.calls` 同样被单批上限截过——只补 `calls` 会让被跳过的 id
+           * 在上下文里找不到对应的 tool 消息。虽然这一轮之后不再发给上游（400 大概率
+           * 不会真发生），但会让上面那段「每个 tool_calls 都要有 tool 消息」的注释
+           * 变成假话，而那句注释正是防回归的依据。**两个数组必须一起补。**
+           *
+           * 文案也写准：这一条是**单批上限**挡的，不是「对话总次数」（两者都要说清）。
+           */
+          ...msg!.skippedIds.map((id) => ({
+            role: "tool",
+            tool_call_id: id,
+            content:
+              `一批里最多执行 ${WEB_SEARCH_MAX_CALLS_PER_ROUND} 个搜索，` +
+              `这个调用没有执行（本次对话的搜索次数也已到上限）。请基于已有结果作答。`,
+          })),
+        ];
+        if (wantsStream) {
+          res = await forward(
+            { segs: chatSegs(), keyId: null, userId: user.id },
+            buildForwardReq(capped, { ...baseBody, stream: true }),
+            forwardOpts,
+          );
+        } else {
+          const r = await forward(
+            { segs: chatSegs(), keyId: null, userId: user.id },
+            buildForwardReq(capped, { ...baseBody, stream: false }),
+            forwardOpts,
+          );
+          res = r;
+        }
+        break;
+      }
+
+      // 模型要调工具：**逐个扣额度**再执行搜索 → 把结果拼回对话 → 下一轮
+      toolRounds++;
+      const calls = msg.calls;
+      /*
+       * 每一次真实搜索单独扣一次额度（P0-2）。
+       *
+       * `hitSearchQuota()` 是原子自增，所以并发调用（Promise.all）也是安全的：
+       * 每个调用各自抢一个名额，抢不到的那次**不执行搜索**，
+       * 改成回一句「已达上限」，让模型基于已有结果收尾——
+       * 而不是抛 429 把整轮对话打挂（用户已经花掉的 token 不该白费）。
+       */
+      const outcomes = await Promise.all(
+        calls.map(async (call) => {
+          const q = await hitSearchQuota();
+          if (!q.allowed) {
+            return {
+              ok: false,
+              results: [],
+              error: "今天的联网搜索次数已用完",
+            } satisfies SearchOutcome;
+          }
+          return runSearchTool(call, searchKey, {
+            userId: user.id,
+            chatId: savedChatId,
+            model: checked.model,
+          });
+        }),
+      );
+      /*
+       * 每个 call（**含被超限跳过的**）都必须有一条 `role:"tool"` 回给上游。
+       *
+       * 🚨 漏了 skippedIds 那几条，assistant 的 `tool_calls[].id` 就找不到对应的
+       * tool 消息，OpenAI 兼容接口会直接 400（2026-12-06 对抗审查指出的坑）。
+       */
+      const toolMsgs = [
+        ...calls.map((call, i) => ({
+          role: "tool",
+          tool_call_id: call.id,
+          content: formatSearchResults(outcomes[i]!),
+        })),
+        ...msg!.skippedIds.map((id) => ({
+          role: "tool",
+          tool_call_id: id,
+          content:
+            `本次最多执行 ${WEB_SEARCH_MAX_CALLS_PER_ROUND} 个搜索，这个调用没有执行。` +
+            `如果已有结果足够，请直接作答；不够就基于现有信息回答并说明信息可能不完整。`,
+        })),
+      ];
+      loopMessages = [
+        ...loopMessages,
+        { role: "assistant", content: msg.content || null, tool_calls: msg.raw },
+        ...toolMsgs,
+      ];
+    }
+  } else {
+    res = await forward(
+      { segs: chatSegs(), keyId: null, userId: user.id },
+      buildForwardReq(loopMessages, { ...baseBody, stream: checked.body.stream as boolean | undefined }),
+      forwardOpts,
+    );
+  }
 
   // ── ⑦ 落库：这一轮写进服务端会话 ──────────────────────────────────
   //
@@ -321,24 +913,27 @@ export async function POST(req: NextRequest): Promise<Response> {
   // ⚠️ 只有 **2xx** 才落库。4xx / 5xx 时这一轮没有产生回答，存进去会出现
   // 「用户说了一句、AI 一片空白」的坏数据；用户重发即可。
   const ok = res.ok;
-  const lastUser = trimmed.messages
-    .slice()
-    .reverse()
-    .find((m) => (m as { role?: string }).role === "user") as
-    | { role: ChatRole; content: string }
-    | undefined;
 
+  /*
+   * 「是不是真流式」和「正文要不要等流结束」是两件事。
+   *
+   * `streamed`：响应是不是 SSE（决定能不能 `res.clone().json()`）；
+   * `needsStreamHook`：正文是不是还得靠 forward 的 `onStreamText` 交出来。
+   * 本地 `sseFromJson` 造的那条**是** SSE，但正文我们手上已经有（`localAnswer`），
+   * 不需要也不可能有钩子——这正是上面 P0 回归的修法。
+   */
   const streamed = isEventStream(res);
+  const needsStreamHook = streamed && localAnswer === null;
 
   /*
    * 非流式：正文在响应体里，**读 clone** 取。
    * 绝不能读 `res.body` 本身——那会把响应吸干，浏览器那边就什么都收不到了
    * （PITFALLS 里有同一条：body 只能读一次）。
    *
-   * 流式：`null`，正文由下面传给 forward 的 `onStreamText` 在流结束时交出。
+   * 流式：`null`，正文由 `onStreamText` 在流结束时交出。
    * 两条路最终都写进同一个 `assistantMessage.content`。
    */
-  let assistantText: string | null = null;
+  let assistantText: string | null = localAnswer;
   if (ok && lastUser && !streamed) {
     try {
       assistantText = assistantTextFromJson(await res.clone().json());
@@ -346,30 +941,6 @@ export async function POST(req: NextRequest): Promise<Response> {
       assistantText = "";
     }
   }
-
-  // 这一轮要落库的内容。`null` = 不落库（非 2xx，或者这一轮没有 user 消息）。
-  const userIdMessage = lastUser
-    ? {
-        content: lastUser.content,
-        sentPayload: snapshotOf(checked.model, trimmed.messages),
-      }
-    : null;
-
-  // 这一轮实际落库的会话 id。`null` = 没存上（前端据此显示「这轮没存上」）。
-  let savedChatId: number | null = checked.chatId;
-
-  /** 把这一轮（user + assistant）写进库。两条路共用，避免各写一份。 */
-  const persistTurn = async (chatId: number, answer: string) => {
-    if (!userIdMessage) return;
-    try {
-      await saveTurn(user.id, {
-        chatId,
-        turn: { userIdMessage, assistantMessage: { content: answer } },
-      });
-    } catch (e) {
-      console.error("[chat] 保存对话轮次失败:", (e as Error).message);
-    }
-  };
 
   if (ok && userIdMessage) {
     // `after()` 的语义：响应（含流）结束后再跑，Vercel 不会提前掐。
@@ -388,14 +959,18 @@ export async function POST(req: NextRequest): Promise<Response> {
       }
     }
 
-    if (savedChatId != null && !streamed) {
-      // 非流式：正文已经在手上，整个落库放 after()，不占首字节时间
+    if (savedChatId != null && !needsStreamHook) {
+      // 正文已经在手上（非流式 / 本地包装的 SSE）：整个落库放 after()，不占首字节时间
       const chatId = savedChatId;
       const answer = assistantText ?? "";
       after(() => persistTurn(chatId, answer));
     }
-    // 流式：不在这里落库。正文要等流结束才拿得到，
-    // 由传给 forward 的 `onStreamText` 在 after() 里交出并写库（见下面 forward 调用）。
+    // 流式：不在这里落库。正文要等流结束才拿得到，由 `onStreamText` 交出并写库。
+    //
+    // ⚠️ 钩子**必须在调用 forward 的那一刻就传进去**（见上面工具循环里每一处
+    // `forward(..., forwardOpts)`）——事后补挂是挂不上的，因为响应流已经交出去了。
+    // 这里靠一个闭包变量中转：`savedChatId` 在 forward 返回后才可能从 null 变成真 id，
+    // 而 `onStreamText` 是在流结束（更晚）才被调用，所以读到的必然是最终值。
   }
 
   // ── ⑥.5 加响应头（流原样不动）────────────────────────────────────

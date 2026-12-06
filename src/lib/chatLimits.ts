@@ -134,8 +134,7 @@ export function trimHistory(messages: unknown[]): TrimHistoryResult {
   let chars = 0;
   for (let i = rest.length - 1; i >= 0; i--) {
     const m = rest[i]!;
-    const content = (m as { content?: unknown }).content;
-    const len = typeof content === "string" ? content.length : 0;
+    const len = contentWeight(m);
     // 至少保留一条：最新那条哪怕是超长单条也要发（否则这一轮就没有内容可问了）
     const first = kept.length === 0;
     if (!first && (kept.length >= MAX_HISTORY_MESSAGES || chars + len > MAX_HISTORY_CHARS)) break;
@@ -147,12 +146,41 @@ export function trimHistory(messages: unknown[]): TrimHistoryResult {
   return { messages: out, dropped: total - out.length };
 }
 
+/**
+ * 一条消息在「字符预算」里占多少。
+ *
+ * 2026-12-06 修：以前只认 `typeof content === "string"`，
+ * 图片消息（content 是数组）**一律记 0**——等于图片完全不占预算，
+ * 几十张图也能挤进历史，而那正是体积闸门最怕的东西（base64 每条都很大）。
+ *
+ * 图片那个 data URI 也**不按它的字符数算**：一个 4MB 的图就是 500 多万字符，
+ * 按字面算会让「带一张图」直接超预算、把整段历史裁光。图片是按张数
+ * 单独限的（`guard.ts` 的 IMAGE_MAX_*），这里只给一个折算权重，
+ * 让「很多轮都带图」仍然会被裁掉。
+ */
+const IMAGE_CHAR_WEIGHT = 2_000;
+
+function contentWeight(m: unknown): number {
+  const content = (m as { content?: unknown } | null)?.content;
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let n = 0;
+  for (const block of content) {
+    if (typeof block === "object" && block !== null) {
+      const b = block as Record<string, unknown>;
+      if (b.type === "image_url") n += IMAGE_CHAR_WEIGHT;
+      else if (b.type === "text" && typeof b.text === "string") n += b.text.length;
+    }
+  }
+  return n;
+}
+
 /* ------------------------------------------------------------------ */
 /* 默认 system prompt                                                  */
 /* ------------------------------------------------------------------ */
 
 /**
- * 网页对话的**默认 system prompt**（2026-12-05 用户要求）。
+ * 网页对话的**默认 system prompt**（2026-12-05 用户要求，2026-12-06 重写）。
  *
  * ## 只在「前端没给 system」时注入
  *
@@ -175,13 +203,29 @@ export function trimHistory(messages: unknown[]): TrimHistoryResult {
  * ## 写文案的规矩
  *
  * - **纯文本**，不放 Markdown（它进的是上游的 system 位，不是页面）；
- * - **不承诺做不到的事**（比如「我会联网搜索」——第一阶段就不支持）；
+ * - **不承诺做不到的事**；
  * - **不写模型名**：换模型时这句话不能变成假话；
  * - 手机会员用的中文页面，默认中文；用户用英文输入时模型自己能跟上。
+ *
+ * ## 2026-12-06 重写的背景（用户明确要求）
+ *
+ * 站上可选模型很多（上游 660+，白名单只是其中一小撮），**上游本身不稳定**：
+ * 有的模型不支持图片、有的不支持工具、有的已经下线。所以这段 prompt 的职责是
+ * **让模型对能力边界诚实**，而不是假装全能：
+ *  - 看不到图就说看不到，别根据文字猜；
+ *  - 没联网就说没联网、不知道最新情况，别提「我查到了」；
+ *  - 不编造来源、链接、日期。
+ *
+ * **联网的详细规则不在这里**：它在 `webSearch.ts` 的 `WEB_SEARCH_SYSTEM_PROMPT`，
+ * 由 `/api/chat` 只在这一轮真的开了联网时追加。分开的理由——
+ * 放这里的话，没开联网的请求也会被告知「你能搜」，模型就会空口编造搜索结果。
  */
 export const DEFAULT_SYSTEM_PROMPT =
-  "你是 olysad 提供的 AI 助手，帮助用户解决问题。请用简体中文回答，除非用户要求其他语言。" +
-  "回答要准确、简洁，不知道就直说不知道。涉及代码时用 Markdown 代码块并标注语言。";
+  "你是 olysad 提供的 AI 助手。请用简体中文回答，除非用户要求其他语言。" +
+  "回答要准确、简洁，不知道就直说不知道。涉及代码时用 Markdown 代码块并标注语言。" +
+  "注意：本站可选的模型很多，各模型支持的能力并不一致。" +
+  "如果你看不到用户发送的图片，要如实说明你不能识别图片，不要根据文字描述猜测图片内容；" +
+  "如果没有联网能力，要如实说明你无法获取实时信息，不要编造最新消息、来源或链接。";
 
 /**
  * 给 `messages` 注入默认 system（**只在一条 system 都没有时**）。

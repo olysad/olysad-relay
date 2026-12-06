@@ -319,97 +319,108 @@ describe("validateChatBody：body 必须是 JSON 对象", () => {
 /* 🚨 反多模态：content 必须是 string                                  */
 /* ------------------------------------------------------------------ */
 
-describe("validateChatBody：🚫 content 不是 string → 400 unsupported content", () => {
-  /** 断言一个 body 被 content 规则拒掉（错误码 / 中文文案 / 状态码三项都要对） */
-  function assertUnsupportedContent(body: unknown): void {
+describe("validateChatBody：content —— 纯文本放行，图片按严格白名单（2026-12-06 放开）", () => {
+  /** 合法的最小 PNG data URI（base64 头），足够过形状校验 */
+  const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+
+  function assertOk(body: unknown): void {
     const r = validateChatBody(body);
-    assert.equal(r.ok, false, `应当被拒绝：${JSON.stringify(body)}`);
+    assert.equal(r.ok, true, `应当通过：${JSON.stringify(body).slice(0, 200)}`);
+  }
+  function assertContentRejected(body: unknown, detailHint?: RegExp): void {
+    const r = validateChatBody(body);
+    assert.equal(r.ok, false, `应当被拒绝：${JSON.stringify(body).slice(0, 200)}`);
     if (!r.ok) {
       assert.equal(r.status, 400);
       assert.equal(r.error, "unsupported content");
-      assert.equal(r.detail, "当前只支持纯文本输入");
+      if (detailHint) assert.match(r.detail, detailHint);
     }
   }
+  const msg = (content: unknown) => textBody({ messages: [{ role: "user", content }] });
 
-  it("OpenAI 图片块 [{type:'image_url'}] → 400", () => {
-    assertUnsupportedContent(
-      textBody({
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "这是什么" },
-              { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
-            ],
-          },
-        ],
-      }),
+  it("纯字符串 content 照常通过", () => {
+    assertOk(msg("你好"));
+    assertOk(msg(""));
+  });
+
+  it("✅ 文本 + base64 图片块通过", () => {
+    assertOk(
+      msg([
+        { type: "text", text: "这是什么" },
+        { type: "image_url", image_url: { url: PNG } },
+      ]),
     );
   });
 
-  it("Responses API 图片块 [{type:'input_image'}] → 400", () => {
-    assertUnsupportedContent(
-      textBody({ messages: [{ role: "user", content: [{ type: "input_image", image_url: "https://x/y.png" }] }] }),
+  it("✅ 只有图片没有文字也通过（空文本数组边界）", () => {
+    assertOk(msg([{ type: "image_url", image_url: { url: PNG } }]));
+  });
+
+  it("✅ 四种允许的图片格式都通过", () => {
+    for (const mime of ["image/png", "image/jpeg", "image/webp", "image/gif"]) {
+      assertOk(msg([{ type: "image_url", image_url: { url: `data:${mime};base64,AAAA` } }]));
+    }
+  });
+
+  it("🚫 input_image / image（别的协议形状）→ 400", () => {
+    assertContentRejected(msg([{ type: "input_image", image_url: "https://x/y.png" }]));
+    assertContentRejected(msg([{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA" } }]));
+  });
+
+  it("🚫 远程 http 图片 URL → 400（不收，防 SSRF）", () => {
+    assertContentRejected(msg([{ type: "image_url", image_url: { url: "https://evil.example/x.png" } }]), /data:/);
+  });
+
+  it("🚫 非图片 data: 类型 → 400（svg 可带脚本）", () => {
+    assertContentRejected(msg([{ type: "image_url", image_url: { url: "data:image/svg+xml;base64,AAAA" } }]));
+    assertContentRejected(msg([{ type: "image_url", image_url: { url: "data:text/html;base64,AAAA" } }]));
+  });
+
+  it("🚫 非 base64（比如明文 data）→ 400", () => {
+    assertContentRejected(msg([{ type: "image_url", image_url: { url: "data:image/png,AAAA" } }]), /base64/);
+  });
+
+  it("🚫 单张超过 4MB → 400", () => {
+    // 4MB 的 base64 ≈ 5.6M 字符
+    const huge = "data:image/png;base64," + "A".repeat(6 * 1024 * 1024);
+    assertContentRejected(msg([{ type: "image_url", image_url: { url: huge } }]), /MB/);
+  });
+
+  it("🚫 一条消息超过 4 张图 → 400", () => {
+    const five = Array.from({ length: 5 }, () => ({ type: "image_url", image_url: { url: PNG } }));
+    assertContentRejected(msg(five), /最多 4 张/);
+  });
+
+  it("🚫 content 是对象 / 数字 / null / 缺失 → 400", () => {
+    assertContentRejected(msg({ type: "text", text: "hi" }));
+    assertContentRejected(msg(123));
+    assertContentRejected(msg(null));
+    assertContentRejected(textBody({ messages: [{ role: "user" }] }));
+  });
+
+  it("🚫 空数组 content → 400", () => {
+    assertContentRejected(msg([]));
+  });
+
+  it("🚫 数组里夹一个不认识的块类型 → 整条 400", () => {
+    assertContentRejected(
+      msg([
+        { type: "text", text: "正常" },
+        { type: "file", file: {} },
+      ]),
     );
-  });
-
-  it("Anthropic 图片块 [{type:'image', source:{...}}] → 400", () => {
-    assertUnsupportedContent(
-      textBody({
-        messages: [
-          { role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA" } }] },
-        ],
-      }),
-    );
-  });
-
-  it("纯文本块数组 [{type:'text', text:'...'}] 也拒（数组一律拒，不给例外）", () => {
-    // 这一条容易被漏：内容看着是纯文本，但形状是数组。
-    // 一旦放行，`[{type:"image_url"}]` 就有了一条「先通过形状检查再上游解析」的绕法。
-    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: [{ type: "text", text: "你好" }] }] }));
-  });
-
-  it("content 是对象（Anthropic content block 单体）→ 400", () => {
-    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: { type: "text", text: "hi" } }] }));
-  });
-
-  it("content 是数字 → 400", () => {
-    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: 123 }] }));
-  });
-
-  it("content 是 null → 400", () => {
-    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: null }] }));
-  });
-
-  it("content 缺失 → 400", () => {
-    assertUnsupportedContent(textBody({ messages: [{ role: "user" }] }));
-  });
-
-  it("多轮里只有**一条**是多模态 → 整条请求 400（不能只放行前面那条）", () => {
-    assertUnsupportedContent(
-      textBody({
-        messages: [
-          { role: "user", content: "纯文本第一轮" },
-          { role: "assistant", content: "好" },
-          { role: "user", content: [{ type: "image_url", image_url: { url: "https://x/y.png" } }] },
-        ],
-      }),
-    );
-  });
-
-  it("空数组 content 也拒（形状是数组就走这条）", () => {
-    assertUnsupportedContent(textBody({ messages: [{ role: "user", content: [] }] }));
   });
 });
 
 /* ------------------------------------------------------------------ */
-/* 🚨 反联网：顶层字段出现即拒                                         */
+/* 🚨 反自带工具：顶层字段出现即拒                                     */
 /* ------------------------------------------------------------------ */
 
-describe("validateChatBody：🚫 联网 / 工具字段出现即 400", () => {
-  it("受管字段清单就是契约里那五个", () => {
+describe("validateChatBody：🚫 调用方自带 tools / search 出现即 400（联网只能由服务端开）", () => {
+  it("受管字段清单就是契约里那六个（2026-12-06 加了 tool_choice）", () => {
     assert.deepEqual([...FORBIDDEN_TOP_LEVEL_FIELDS], [
       "tools",
+      "tool_choice",
       "search",
       "web_search",
       "enable_search",
@@ -645,8 +656,11 @@ describe("src/app/api/chat/route.ts：接线与顺序", () => {
     // （url / method / headers 原样沿用），而**不是 req.clone()**——
     // clone 会让 body 被 tee 成两份，forward 里 `arrayBuffer()` 与浏览器端各自持有
     // 一半流，上游一旦慢就会互相卡住。这条钉住的是「不许把 clone 当转发源」。
-    assert.match(routeSrc, /forward\(\s*\{[^}]*\},\s*forwardReq,/s);
+    // 2026-12-06：工具循环之后，转发请求改由 `buildForwardReq()` 统一构造
+    // （每一轮 tool 都造一份新的，不能共用一个 Request——body 流只能读一次）。
+    assert.match(routeSrc, /const buildForwardReq = \(/, "必须有一个统一的转发请求构造器");
     assert.match(routeSrc, /new Request\(req\.url,\s*\{/);
+    assert.match(routeSrc, /buildForwardReq\(/, "forward 调用必须走 buildForwardReq");
     // 头是**复制后再改**的：`new Headers(req.headers)` 然后删掉 `content-length`。
     //
     // 为什么不能直接 `headers: req.headers`（2026-12-05 自查抓到的真实 bug）：
@@ -831,10 +845,12 @@ describe("validateChatBody：chatId 只校验形状", () => {
     if (r.ok) assert.equal((r.body as Record<string, unknown>).chatId, 7);
   });
 
-  it("其他校验（content 非 string）先于 chatId 判——先粗后细", () => {
+  it("其他校验（不认识的 content 块）先于 chatId 判——先粗后细", () => {
+    // 2026-12-06 起 `[{type:"text"}]` 是合法形状了，所以这里用一个**真的非法**的块
+    // 来验证「先粗后细」：content 那条必须比 chatId 那条先命中。
     const r = validateChatBody({
       model: "deepseek-v4.1-flash",
-      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      messages: [{ role: "user", content: [{ type: "video", src: "x" }] }],
       chatId: "bad",
     });
     assert.equal(r.ok, false);
@@ -943,10 +959,37 @@ describe("默认 system prompt 注入（2026-12-05 用户要求）", () => {
     assert.equal((r.messages[0] as { content: string }).content, DEFAULT_SYSTEM_PROMPT);
   });
 
-  it("默认文案不承诺做不到的事：不提联网 / 图片 / 工具", () => {
-    for (const word of ["联网", "搜索", "图片", "多模态", "工具调用"]) {
-      assert.ok(!DEFAULT_SYSTEM_PROMPT.includes(word), `默认 system 不该提「${word}」`);
+  it("默认文案对能力边界诚实（2026-12-06 重写：提图片 / 联网但只许说「做不到就直说」）", () => {
+    // 2026-12-05 的原断言是「不提联网 / 图片 / 工具」，因为那阶段完全不支持。
+    // 2026-12-06 开了图片和联网后，提示词改成**明确交代能力边界**：
+    // 看不到图要说看不到、没联网要说没联网，禁止编造。所以旧断言反向作废。
+    for (const word of ["图片", "联网"]) {
+      assert.ok(DEFAULT_SYSTEM_PROMPT.includes(word), `默认 system 应当交代「${word}」的边界`);
     }
+    // 关键：不许出现「我能做」的承诺，只许出现「做不到就说做不到」的交代
+    assert.ok(DEFAULT_SYSTEM_PROMPT.includes("如实"), "必须要求模型如实说明能力限制");
+    assert.ok(DEFAULT_SYSTEM_PROMPT.includes("不要编造"), "必须禁止编造来源 / 最新消息");
+    // 仍然不许写死上游名字、模型名（换上游 / 换模型这句话不能变成假话）
+    assert.ok(!/aihubmix/i.test(DEFAULT_SYSTEM_PROMPT), "默认 system 不许写上游真名");
+  });
+
+  it("联网规则不在默认提示词里，只在真的开了联网时才追加", () => {
+    // 放默认里的话，没开联网的请求也会被告知「你能搜」，模型就会空口编造搜索结果。
+    assert.ok(
+      !DEFAULT_SYSTEM_PROMPT.includes("web_search"),
+      "默认 system 不该提到 web_search 工具名",
+    );
+    // 用结构断言而不是「间距多少字符」：中间插了额度检查之类的代码就会误报。
+    // 真正的约束是「withWebSearchPrompt 只出现在 webSearch 分支里」。
+    const src = readFileSync(fileURLToPath(new URL("../src/app/api/chat/route.ts", import.meta.url)), "utf8");
+    const calls = src.split("\n").filter((l) => !l.trim().startsWith("//") && !l.trim().startsWith("*"));
+    const callLines = calls.filter((l) => /withWebSearchPrompt\(/.test(l));
+    assert.equal(callLines.length, 1, "只能有一处调用（且必须带赋值，不是 import 那行）");
+    assert.match(callLines[0]!, /^\s*loopMessages = withWebSearchPrompt\(/, "必须在 webSearch 分支里给 loopMessages 赋值");
+    // 这一行必须落在 `if (checked.webSearch)` 之后
+    const iBranch = src.indexOf("if (checked.webSearch) {");
+    const iCall = src.indexOf("loopMessages = withWebSearchPrompt(");
+    assert.ok(iBranch > 0 && iCall > iBranch, "联网规则必须在 webSearch 分支内追加");
   });
 
   it("/api/chat 源码里：注入必须在 trimHistory 之前", () => {

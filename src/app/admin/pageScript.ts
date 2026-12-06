@@ -59,6 +59,7 @@ function renderStatus() {
 
   // 爱发电充值（收费管理 Tab）。user_id 完整回显、token 只给打码状态
   renderAfdian();
+  renderWebSearch();
 
   // 可信客户端 IP（网站设置 Tab，2026-12-04 加）
   renderIpTrust(s.ip_trust);
@@ -1718,6 +1719,134 @@ async function testAfdian() {
 }
 
 
+
+/* ================= 联网搜索（2026-12-06） ================= */
+/*
+ * 跟爱发电 Token 同一套写法：加密存库、只回打码预览、留空 = 不修改、
+ * 清除要显式点按钮 + 二次确认。
+ *
+ * 为什么没有「测试连接」：测试要发一次真实搜索（花钱且有副作用），
+ * 不适合放在「保存」旁边随手点。配错的表现是联网回 401，
+ * 日志里看得到，比一个会花钱的测试按钮更可预期。
+ */
+let wsLoaded = false;
+
+function wsSetLoaded(ok) {
+  wsLoaded = Boolean(ok);
+  const btn = $('ws-save');
+  if (!btn) return;
+  if (wsLoaded) {
+    btn.removeAttribute('aria-disabled');
+    btn.title = '';
+    btn.style.opacity = '';
+    btn.style.cursor = '';
+  } else {
+    btn.setAttribute('aria-disabled', 'true');
+    btn.title = '配置未加载，请刷新页面';
+    btn.style.opacity = '.5';
+    btn.style.cursor = 'default';
+  }
+}
+
+/** 回显状态行；输入框每次清空（留空 = 不修改，避免把打码值当新值提交上去） */
+function renderWebSearch() {
+  const el = $('ws-state');
+  if (!el) return;
+  const s = (last && last.settings) || {};
+  const ws = s.web_search || {};
+  const k = ws.key || {};
+  el.innerHTML = ws.configured
+    ? '<span class="badge ok-badge">已配置</span>' +
+      '<span class="dim">联网可用（Key：' + esc(k.preview || '••••') + '）</span>'
+    : '<span class="badge off-badge">未配置</span>' +
+      '<span class="dim">用户点联网会看到「暂未开放」</span>';
+  const input = $('ws-key');
+  if (input) input.value = '';
+  /*
+   * 今日搜索花费（2026-12-06）：这笔钱是站长自己出的，必须能直接看见，
+   * 否则「每日限额」只是纸面数字，真花多少只能等下月看供应商账单。
+   * 拿不到就显示「—」，不显示假数据（和额度那块的原则一致）。
+   */
+  const spend = (last && last.web_search_spend) || null;
+  if (el && spend) {
+    el.innerHTML +=
+      '<span class="dim" style="margin-left:10px">今日搜索：' +
+      esc(String(spend.total ?? 0)) + ' 次，计费 ' + esc(String(spend.billable ?? 0)) +
+      ' 次，共 ¥' + esc(Number(spend.costCny ?? 0).toFixed(3)) + '</span>';
+  }
+  wsSetLoaded(true);
+}
+
+async function saveWebSearch() {
+  const el = $('ws-key');
+  const v = el ? el.value.trim() : '';
+  if (!v) {
+    tip('没有要保存的改动（留空 = 不修改）。', 'info');
+    return;
+  }
+  if (!wsLoaded) {
+    tip('配置未加载，请刷新页面后重试', 'err');
+    return;
+  }
+  if (v.length < 16) {
+    tip('Key 看起来太短了，检查一下是否粘贴完整。', 'err');
+    return;
+  }
+  const btn = $('ws-save');
+  if (btn) btn.disabled = true;
+  tip('保存中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ web_search_key: v }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderWebSearch();
+    tip('搜索 Key 已保存，联网立即可用。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function clearWebSearch() {
+  if (!confirm('清除联网搜索 Key？\n\n清除后用户点联网会看到「暂未开放」，需要重新填写才能恢复。')) return;
+  const btn = $('ws-clear');
+  if (btn) btn.disabled = true;
+  tip('清除中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ web_search_key: '' }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      tip('清除失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderWebSearch();
+    tip('搜索 Key 已清除。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+
 /* ================= 上游账单 ================= */
 /*
  * 2026-12 从 /dashboard 整体搬过来。接口 /api/billing 现在也只剩管理员能调，
@@ -2672,6 +2801,17 @@ function init() {
   });
   $('af-token').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); saveAfdian(); }
+  });
+  });
+
+  /* ---- 联网搜索 Key（网站设置） ---- */
+  safeInit('网站设置-联网搜索', () => {
+  // 同爱发电：加载成功前禁止保存，避免空表单把已有 Key 清掉
+  wsSetLoaded(false);
+  $('ws-save').addEventListener('click', saveWebSearch);
+  $('ws-clear').addEventListener('click', clearWebSearch);
+  $('ws-key').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveWebSearch(); }
   });
   });
 

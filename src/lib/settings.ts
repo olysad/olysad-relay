@@ -32,6 +32,13 @@ export const SETTING_KEYS = {
   ipTrustMode: "ip_trust_mode",
   /** Cloudflare 注入的共享密钥，用来判定「请求确实经过了 CF」（加密存储，见 SECRET_KEYS） */
   originVerifyKey: "origin_verify_key",
+  /**
+   * 联网搜索的 API Key（DeepSeek Search，加密存储，后台只回打码）。
+   *
+   * 2026-12-06 新增。这笔钱**由站长承担**（不进用户额度），所以必须登记进 SECRET_KEYS：
+   * 漏登记不会报错，只会静悄悄地明文落库——那正是 PITFALLS 记过的坑。
+   */
+  webSearchKey: "web_search_key",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -57,6 +64,7 @@ const SECRET_KEYS = new Set<string>([
   CUSTOM_HEADERS_KEY,
   SETTING_KEYS.afdianToken,
   SETTING_KEYS.originVerifyKey,
+  SETTING_KEYS.webSearchKey,
 ]);
 
 /* ---------------- 加密 ---------------- */
@@ -527,6 +535,17 @@ export interface SettingsSummary {
     /** user_id 和 token 是否都配齐 */
     configured: boolean;
   };
+  /**
+   * 联网搜索凭据（2026-12-06）。只有打码预览，绝不回明文。
+   *
+   * 这笔钱由**站长**承担（搜索费不进用户额度），所以后台必须能看见「配没配」，
+   * 否则开了联网却永远搜不到，管理员不知道是配置问题。
+   */
+  web_search: {
+    key: SecretView;
+    /** 配了没有。没配时 `/api/chat` 的联网直接 503 */
+    configured: boolean;
+  };
   /** 可信 IP 配置。只回「配了什么」和「配没配」，绝不回密钥明文 */
   ip_trust: {
     /** 当前解析后的生效值（未配置 / 非法 → "none"） */
@@ -580,6 +599,7 @@ export async function settingsSummary(): Promise<SettingsSummary> {
    */
   const ipTrustModeRaw = (await getSetting(SETTING_KEYS.ipTrustMode))?.trim() || null;
   const originVerifyKey = await getOriginVerifyKey();
+  const webSearchKey = await secretView(SETTING_KEYS.webSearchKey);
   return {
     upstream_key: upstream,
     pricing_source: {
@@ -597,6 +617,10 @@ export async function settingsSummary(): Promise<SettingsSummary> {
       mode: parseIpTrustMode(ipTrustModeRaw),
       configured: ipTrustModeRaw != null,
       origin_key_configured: Boolean(originVerifyKey),
+    },
+    web_search: {
+      key: webSearchKey,
+      configured: webSearchKey.configured,
     },
   };
 }

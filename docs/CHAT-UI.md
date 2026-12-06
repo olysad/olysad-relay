@@ -47,7 +47,8 @@
 >    ⚠️ 这 18 个名字**实测全部可用**（34 次实测），缺口是「代码不校验」。
 >    历史上那几条 400 的真实原因未查明——当时的报错正文没落库；
 >    现在会落了（`relay_usage.error_body`）。见 [TECH-DEBT.md 的 A5](TECH-DEBT.md#a5)。
-> 3. **第一阶段只做纯文本。** 不联网、不做图片 / 多模态，这些请求在入口就 400 拒掉。
+> 3. **2026-12-06 起图片和联网都已开放**，但形状仍由服务端定：图片只收 `data:` 内联图，
+>    联网只能传 `webSearch: boolean`（工具由服务端注入）。原「只做纯文本」的边界已作废。
 >
 > 演变过程：2026-12-04 首稿是方案 A（派生 key + 内部 HTTP），当天否决，
 > 原文与其他被否方案一起留在文末「被否掉的方案」里（有考古价值，别重复讨论）。
@@ -428,10 +429,15 @@ select distinct model from relay_usage
 > （`grep web_models src/app/admin/` 无结果）。接口和兜底名单都已就绪，
 > 管理员暂时只能直接调接口改。界面补上之前，生效的就是 18 个试点默认模型。
 
-### 7. 第一阶段范围：只做纯文本
+### 7. 能力范围（2026-12-06 更新：图片与联网已开放）
 
-用户 2026-12-05 明确划的边界，全部落在 `guard.ts` 的 `validateChatBody()`
-（`guard.ts:233`），**主动拒绝，不透传给上游让它自己报错**。
+> ⚠️ **原「第一阶段只做纯文本」已作废。** 下面描述的是**现在**的入口校验，
+> 全部落在 `guard.ts` 的 `validateChatBody()`
+（`guard.ts:233`），**形状不对就主动拒绝，不透传给上游让它自己报错**。
+>
+> **安全边界（别当成「没做」）**：调用方自带 `tools` / `tool_choice` / `search` /
+> `web_search` / `enable_search` / `extra_body` **仍然出现即拒**——工具必须由服务端注入，
+> 联网只能传 `webSearch: boolean`。详见 [SECURITY.md](SECURITY.md)。
 
 「透传给上游」看起来省事，实际上是三个问题：
 ① 上游的错误文案对普通用户不友好；② 这类请求在**上游报错之前**就已经进了
@@ -443,11 +449,11 @@ select distinct model from relay_usage
 | # | 规则 | 失败 |
 | --- | --- | --- |
 | 1 | 必须是 JSON **对象**（数组 / null / 字符串都不行） | 400 `invalid body` |
-| 2 | **联网字段出现即拒**：`tools` / `search` / `web_search` / `enable_search` / `extra_body` | 400 `unsupported feature` |
+| 2 | **调用方自带工具字段即拒**：`tools` / `tool_choice` / `search` / `web_search` / `enable_search` / `extra_body`（联网请传 `webSearch: true`） | 400 `unsupported feature` |
 | 3 | `model` 必须是非空字符串 | 400 `invalid model` |
 | 4 | `messages` 必须是非空数组 | 400 `invalid messages` |
 | 5 | `role` 只允许 `user` / `assistant` / `system` | 400 `unsupported role` |
-| 6 | **`content` 必须是 `string`** | 400 `unsupported content` /「当前只支持纯文本输入」 |
+| 6 | `content` 是 **string**，或 **只含 `text` + `image_url` 的数组**（图片只收 `data:` base64，png/jpeg/webp/gif，单张 4MB、每条 4 张、每次 6 张） | 400 `unsupported content`（detail 说明具体原因） |
 | 7 | 其它字段（`temperature` / `stream` / `max_tokens` / `top_p` …）原样放行 | — |
 
 几个刻意的取舍：
@@ -654,8 +660,13 @@ select distinct model from relay_usage
 - **入口**：站点导航「对话」（`SiteMenu.tsx`，放在「用量信息」前面）；未登录打开 `/chat` →
   **服务端** redirect 到 `/login?next=%2Fchat`（不是前端跳转兜底）
 - **登录后**：左边抽屉里是会话列表，主区域顶部是会话标题 + 额度条，中间是消息列表，
-  底部是输入框。**模型下拉在页面底部、输入框下方**，顶部只留会话标题——
-  这是用户 2026-12-05 明确的布局要求（选模型是低频操作，不该占顶部最显眼的位置）
+  底部是输入框。**模型选择在页面底部、输入框下方**，顶部只留会话标题——
+  这是用户 2026-12-05 明确的布局要求（选模型是低频操作，不该占顶部最显眼的位置）。
+  2026-12-06 改成**圆形「+」+ 模型胶囊**、32px 高（用户给的样式参考），
+  不再是整行铺满的原生下拉——手机上 `<select>` 强制系统外观，做不出圆角胶囊。
+  「+」展开吸底面板：两个新功能入口（**上传图片 / 联网搜索，当前 disabled 占位**）
+  + 模型清单。胶囊显示**短名**（`deepseek-v4.1-flash` → `V4.1 Flash` + 「不思考」标签），
+  **显示名只影响文案，发出去的永远是原始 model 值**（A6 那类事故的防线）
 - **消息渲染**：assistant 消息渲染 Markdown（表格 / 代码块 / 列表），代码块带语法高亮、
   横向滚动；**用户自己的输入按纯文本显示**（不然发个 `*星号*` 就变斜体）
 - **额度显示**：页面常驻「已用 $x / 限额 $y」+ 进度条（`ChatClient.tsx` 的 `QuotaBar`），
@@ -798,7 +809,7 @@ select distinct model from relay_usage
 | A1 | 白名单模型名上游不认（实测 400） | [TECH-DEBT.md A5](TECH-DEBT.md#a5) |
 | A2 / A3 | 不验证模型名可用性 / 管理端不做校验 | [TECH-DEBT.md A5](TECH-DEBT.md#a5) 的「配套缺失」 |
 | — | **刷新后模型选择丢失、显示与实际发送不一致**（2026-12-05 用户报告） | [TECH-DEBT.md A6](TECH-DEBT.md#a6) |
-| B1 / B2 / B3 | 不支持联网搜索 / 图片 / 附件语音 | 🚫 **不修**——第一阶段边界，见下文「[边界](#7-第一阶段范围只做纯文本)」 |
+| B1 / B2 / B3 | ~~不支持联网搜索 / 图片~~ | ✅ **2026-12-06 已做**（联网 + 图片）；附件 / 语音仍未做 |
 | B4 / B5 | 不支持删单条 / 不支持多开 | [TECH-DEBT.md E3](TECH-DEBT.md#e3)（✅ 已修） |
 | B6 | 没有重新生成 / 编辑 / 复制 | 仍未做——不在本轮范围，没登记成技术债 |
 | B7 | 模型下拉只有白名单那几个 | 与 A5 一起决定范围 |

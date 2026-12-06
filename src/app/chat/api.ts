@@ -406,6 +406,14 @@ export interface SendOptions {
    * 新 id 从响应头 `x-chat-id` 取。
    */
   chatId?: number | null;
+  /**
+   * 这一轮要不要联网搜索（2026-12-06）。
+   *
+   * 只是**请求服务端开联网**：工具定义、搜索执行、结果拼接全在服务端
+   * （前端拿不到搜索源的任何信息，也不产生额外 key）。
+   * 服务端有每日次数上限，超额回 429。
+   */
+  webSearch?: boolean;
   onDelta: (text: string) => void;
   /** 用来中途取消（点「停止」/ 组件卸载）。没传就不支持取消 */
   signal?: AbortSignal;
@@ -478,7 +486,7 @@ function clampContent(s: string): string {
  * 两种都返回拼好的全文。
  */
 export async function sendMessage(opts: SendOptions): Promise<SendResult> {
-  const { model, messages, chatId, onDelta, signal } = opts;
+  const { model, messages, chatId, webSearch, onDelta, signal } = opts;
 
   // ── 发之前再洗一遍：只保留 role 合法的、content 是字符串的消息 ──
   //
@@ -489,6 +497,18 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
   const cleaned: ChatMessage[] = [];
   for (const m of messages) {
     if (m.role !== "user" && m.role !== "assistant" && m.role !== "system") continue;
+    /*
+     * ⚠️ 2026-12-06：**数组 content（带图片）不能再被静默丢弃**。
+     *
+     * 以前这里是 `typeof m.content !== "string" continue`——图片功能一开，
+     * 带图的消息会被无声无息地扔掉，用户看到「没有可发送的内容」却不知道自己发了图。
+     * 现在原样保留数组（服务端 guard.ts 会做严格的白名单校验），只对纯文本做 clamp。
+     */
+    if (Array.isArray(m.content)) {
+      if (m.content.length === 0) continue;
+      cleaned.push({ role: m.role, content: m.content as unknown as string });
+      continue;
+    }
     if (typeof m.content !== "string") continue;
     if (m.content === "") continue;
     cleaned.push({ role: m.role, content: clampContent(m.content) });
@@ -525,6 +545,8 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
         stream: true,
         // 省略 = 新建会话。**不要传 `chatId: null` 以外的假值**（0 / "" 会被当成非法 id）
         ...(safeChatId === null ? {} : { chatId: safeChatId }),
+        // 只有真的要联网时才带这个字段：后端要求它必须是布尔（不传 = 不联网）
+        ...(webSearch ? { webSearch: true } : {}),
       }),
       signal,
     });

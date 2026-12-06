@@ -207,12 +207,25 @@ API 路径不传，沿用老规则 `keyId != null ? relay:key:<id> : relay:globa
 
 所以：**`SameSite=Lax` 是纵深里的一层，不是 Origin 校验的替代品。** 两层都要在。
 
-#### 第一阶段的「拒绝」也是安全边界
+#### 「需要什么就由服务端给什么」——不再一律拒绝，但形状仍由服务端定
 
-`/api/chat` 在**入口**就拒绝多模态 / 联网字段（`tools` / `search` / `web_search` /
-`enable_search` / `extra_body`，见 `guard.ts` 的 `FORBIDDEN_TOP_LEVEL_FIELDS`）。
-除了成本可控，安全上还有一层：这些字段是**调用方控制上游行为**的旋钮，
+> ⚠️ **2026-12-06 起已变更**：图片和联网都开了，原来「第一阶段只做纯文本、
+> 入口 400 拒绝多模态和联网」的描述**已经作废**。下面写的是**现在**的防线。
+
+两件事都开了，但**都由服务端决定形状**，调用方只能表达「要不要」，不能表达「怎么做」：
+
+| 能力 | 调用方只能说 | 服务端做什么 |
+| --- | --- | --- |
+| 图片 | `content` 里放 `{type:"image_url"}` | 严格白名单：只收 `data:` base64、只认 png/jpeg/webp/gif、单张 4MB、每条 4 张、每次 6 张；**拒绝远程 URL**（SSRF 面） |
+| 联网 | `webSearch: true` | 工具定义、工具名、搜索执行**全在服务端**，有每日次数闸门 |
+
+**仍然一律拒绝的字段**（`guard.ts` 的 `FORBIDDEN_TOP_LEVEL_FIELDS`）：
+`tools` / `tool_choice` / `search` / `web_search` / `enable_search` / `extra_body`。
+理由不是「不支持」，是**安全边界**：这些是调用方控制上游行为的旋钮，
 在「免密钥」的口子上放开它们，等于让普通用户决定上游去抓什么。
+联网自己声明工具，但你塞不进来别的工具。
+
+另外 `role: "tool"` / `"function"` 也拒——那是伪造工具调用历史。
 
 #### 自检清单（改 `/api/chat` 相关代码后跑）
 
@@ -221,8 +234,11 @@ API 路径不传，沿用老规则 `keyId != null ? relay:key:<id> : relay:globa
 - 带 `Sec-Fetch-Site: same-site`（无 Origin / Referer）→ **403**
 - `Origin: null` + 没有 Referer / Sec-Fetch-Site → **403**
 - 未登录 + 本站 Origin → **401**；未登录 + 异站 Origin → **403**（CSRF 先判）
-- `content` 传 `[{type:"image_url",…}]` → **400 `unsupported content`**
+- `content` 传 `[{type:"image_url", image_url:{url:"https://x/y.png"}}]`（**远程 URL**）→ **400 `unsupported content`**
+- `content` 传 `data:image/svg+xml;base64,…` → **400**（svg 可带脚本）
+- `content` 传合法的 `data:image/png;base64,…` → **正常放行**（2026-12-06 起）
 - body 里有 `tools`（哪怕值是 `[]` / `null`）→ **400 `unsupported feature`**
+- body 里 `webSearch: "true"`（字符串）→ **400 `invalid webSearch`**（只收布尔）
 - body 里塞 `path: "/v1/models"` → 请求**照常打到 `/v1/chat/completions`**（路径不受 body 影响）
 - 模型不在白名单 → **400 `model not allowed`**，且库里**没有**新增 `relay_usage` 行
 
