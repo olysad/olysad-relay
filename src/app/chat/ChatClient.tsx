@@ -118,6 +118,13 @@ type Phase = "loading" | "closed" | "ready" | "failed";
 interface Live {
   /** 已经收到的回答全文 */
   text: string;
+  /**
+   * 进度提示（2026-12-06）：联网搜索时显示「正在联网搜索中…」。
+   *
+   * 有值时气泡里显示它 + 转圈，**正文一到就清掉**（见 onDelta 那一行）。
+   * 它和 `text` 互斥地占着气泡：搜索阶段 text 是空的，所以不会打架。
+   */
+  progress?: string;
 }
 
 /**
@@ -685,8 +692,19 @@ export default function ChatClient({ username }: Props) {
         // 联网开关：工具与搜索全在服务端执行，这里只是一个布尔开关
         webSearch,
         signal: ctl.signal,
+        /*
+         * 进度帧（2026-12-06）：联网搜索时服务端会先推进度，再给正文。
+         *
+         * 直接把文案写进 `live.progress`，气泡里就显示「正在联网搜索中…」+ 转圈。
+         * 正文一来就清掉（见下面 onDelta）。
+         */
+        onProgress: (text) => {
+          setLive((prev) => (prev ? { ...prev, progress: text } : { text: "", progress: text }));
+        },
         onDelta: (piece) => {
           streamed += piece;
+          // 第一段正文到达 → 进度提示让位（否则「正在搜索」会和答案叠在一起）
+          setLive((prev) => (prev?.progress ? { ...prev, progress: undefined } : prev));
           buffer.push(piece);
         },
       });
@@ -1007,7 +1025,14 @@ export default function ChatClient({ username }: Props) {
 
           {/* 正在流式的那一条：数据单独放，只有它每帧重渲染 */}
           {live && (
-            <MessageBubble key="live" role="assistant" content={live.text} note={note} streaming />
+            <MessageBubble
+              key="live"
+              role="assistant"
+              content={live.text}
+              note={note}
+              streaming
+              progress={live.progress}
+            />
           )}
         </div>
       </div>
@@ -1339,9 +1364,14 @@ interface BubbleProps {
   note: ErrorNote | null;
   /** 是不是「正在生成」的那一条（显示光标） */
   streaming: boolean;
+  /**
+   * 进度提示（2026-12-06）：联网搜索中 / 整理中。
+   * 只在「还没吐出一个字」时显示，和 streaming 光标是同一段生命周期的不同阶段。
+   */
+  progress?: string;
 }
 
-function MessageBubbleImpl({ role, content, note, streaming, images }: BubbleProps) {
+function MessageBubbleImpl({ role, content, note, streaming, images, progress }: BubbleProps) {
   const isAssistant = role === "assistant";
   // 失败且没有内容：气泡里直接显示错误；有内容就只在下面加一句
   const showErrorBubble = Boolean(note) && !content;
@@ -1384,10 +1414,21 @@ function MessageBubbleImpl({ role, content, note, streaming, images }: BubblePro
               {streaming && <span className="ch-caret" aria-hidden />}
             </div>
           )}
-          {/* 发出去还没收到第一个字：显示一个空气泡 + 光标，让人知道在跑 */}
+          {/*
+            发出去还没收到第一个字：显示一个空气泡。
+            2026-12-06 改：有进度提示时显示「正在联网搜索中…」+ 转圈，
+            没有时就还是那个光标——两者是同一段「还没出字」的不同说法。
+          */}
           {streaming && !content && (
-            <div className="ch-bubble" aria-label="正在回答">
-              <span className="ch-caret" />
+            <div className="ch-bubble" aria-label={progress ? progress : "正在回答"}>
+              {progress ? (
+                <span className="ch-progress" role="status">
+                  <span className="ch-progress-dot" aria-hidden />
+                  {progress}
+                </span>
+              ) : (
+                <span className="ch-caret" />
+              )}
             </div>
           )}
           {/* 有内容但出错（比如中途断流）：内容保留，下面补一句 */}
@@ -1409,6 +1450,7 @@ const MessageBubble = memo(
     a.role === b.role &&
     a.content === b.content &&
     a.streaming === b.streaming &&
+    a.progress === b.progress &&
     a.note?.text === b.note?.text &&
     a.note?.needOrders === b.note?.needOrders &&
     /*

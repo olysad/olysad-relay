@@ -57,7 +57,9 @@ import {
   loadRememberedModel,
   normalizeStoredMessages,
   parseChatIdHeader,
+  parseSSEFrame,
   parseSSELine,
+  progressText,
   parseTruncatedHeader,
   rememberModel,
   textFromChunk,
@@ -1131,5 +1133,63 @@ describe("配置单一来源：组件用的插件列表 和 测试管线 必须�
   it("门面上的插件数组是冻结的（调用方改不坏）", () => {
     assert.ok(Object.isFrozen(markdownRenderer.remarkPlugins));
     assert.ok(Object.isFrozen(markdownRenderer.rehypePlugins));
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 🔒 联网搜索的进度帧（2026-12-06）                                    */
+/* ------------------------------------------------------------------ */
+describe("🔒 进度帧：搜索时先告诉用户「在搜」，别让他干等", () => {
+  const searching = 'data: {"x_relay":{"status":"searching","round":1}}';
+  const thinking = 'data: {"x_relay":{"status":"thinking","round":2}}';
+  const answer = 'data: {"choices":[{"index":0,"delta":{"content":"答案"}}]}';
+
+  it("进度帧不算正文（老的 parseSSELine 必须照旧返回 null）", () => {
+    // 这条防的是「加了进度把正文解析弄坏」——旧调用点一个都不能受影响
+    assert.equal(parseSSELine(searching), null);
+    assert.equal(parseSSELine(thinking), null);
+  });
+
+  it("parseSSEFrame 能认出进度帧和正文帧", () => {
+    assert.deepEqual(parseSSEFrame(searching), { type: "progress", status: "searching", round: 1 });
+    assert.deepEqual(parseSSEFrame(thinking), { type: "progress", status: "thinking", round: 2 });
+    assert.deepEqual(parseSSEFrame(answer), { type: "delta", text: "答案" });
+  });
+
+  it("解析器把进度交回调、把正文交返回值，两者不串", () => {
+    const seen: string[] = [];
+    const p = new SSELineParser((status, round) => seen.push(`${status}:${round}`));
+    const out = p.push(`${searching}\n\n${answer}\n\n`);
+    assert.deepEqual(out, ["答案"], "正文只能从返回值出来");
+    assert.deepEqual(seen, ["searching:1"], "进度只能走回调");
+  });
+
+  it("**没有进度回调时绝不报错**（老调用点零改动）", () => {
+    const p = new SSELineParser();
+    const out = p.push(`${searching}\n\n${answer}\n\n`);
+    assert.deepEqual(out, ["答案"]);
+  });
+
+  it("最后一帧（没有换行）的进度也不能丢", () => {
+    // push/flush 走同一条解析路径才保证这条；以前两处各写一遍会漏
+    const seen: string[] = [];
+    const p = new SSELineParser((s, r) => seen.push(`${s}:${r}`));
+    p.push(searching);
+    p.flush();
+    assert.deepEqual(seen, ["searching:1"]);
+  });
+
+  it("进度文案：第一轮和第二轮要说人话", () => {
+    assert.equal(progressText("searching", 1), "正在联网搜索中…");
+    assert.equal(progressText("searching", 2), "正在联网搜索中（第 2 轮）…");
+    assert.equal(progressText("thinking", 1), "正在整理搜索结果…");
+    // 服务端以后加新状态、前端没跟上时，给一句不撒谎的通用话
+    assert.equal(progressText("something-new", 1), "正在处理…");
+  });
+
+  it("形状不对的 x_relay 当没有进度，不影响正文", () => {
+    assert.equal(parseSSEFrame('data: {"x_relay":{"status":""}}'), null);
+    assert.equal(parseSSEFrame('data: {"x_relay":null}'), null);
+    assert.equal(parseSSEFrame('data: {"x_relay":"str"}'), null);
   });
 });

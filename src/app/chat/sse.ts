@@ -560,8 +560,36 @@ export function textFromChunk(obj: unknown): string {
  *
  * 为什么不处理 `event:` / `id:` / `retry:`：我们只需要正文，
  * 而正文只在 `data:` 行里；不处理就少一处会写错的状态机。
+ *
+ * ⚠️ 2026-12-06：这里的返回值仍然是「正文增量或 null」，**进度帧会被丢掉**。
+ * 需要进度的调用方用下面的 `parseSSEFrame`（保留完整信息）。
+ * 保持 `parseSSELine` 的旧语义是为了不破坏已有调用点和测试。
  */
 export function parseSSELine(line: string): SSEDelta {
+  const d = parseSSEFrame(line);
+  return d && d.type === "delta" ? { text: d.text } : null;
+}
+
+/**
+ * 一帧 SSE 的完整解读（2026-12-06）。
+ *
+ * 服务端在联网搜索时会在正文之前插进度帧：
+ * ```
+ * data: {"x_relay":{"status":"searching","round":1}}
+ * ```
+ * 这一帧没有 `choices`，老的 `parseSSELine` 会把它当「无正文」丢掉——
+ * 对老调用点是安全的行为，但前端需要它来显示「正在联网搜索中」。
+ */
+export type SSEFrame =
+  | { type: "delta"; text: string }
+  | { type: "progress"; status: string; round: number };
+
+/**
+ * 解析一行 SSE，返回完整含义（正文增量 / 进度 / null）。
+ *
+ * `null` 表示这一行不用管：空行、心跳、`[DONE]`、注释、解析失败。
+ */
+export function parseSSEFrame(line: string): SSEFrame | null {
   // 去掉行尾的 \r（有些上游用 CRLF）
   const s = line.endsWith("\r") ? line.slice(0, -1) : line;
   if (!s.startsWith("data:")) return null;
@@ -578,8 +606,54 @@ export function parseSSELine(line: string): SSEDelta {
   } catch {
     return null;
   }
+
+  /*
+   * 先看进度帧：它没有 `choices`，如果直接走 textFromChunk 会得到空串，
+   * 于是「有没有正文」和「是不是进度」就分不出来了。
+   */
+  const progress = progressFromChunk(obj);
+  if (progress) return progress;
+
   const text = textFromChunk(obj);
-  return text ? { text } : null;
+  return text ? { type: "delta", text } : null;
+}
+
+/**
+ * 从一帧 JSON 里取进度信息（服务端 `x_relay` 字段）。
+ *
+ * 字段形状见 `api/chat/route.ts` 的 `sseProgressFrame`：
+ * `{ x_relay: { status: "searching" | "thinking", round: number } }`。
+ *
+ * 认不出的形状一律当「不是进度帧」，不让它影响正文解析——
+ * 服务端以后换个字段名，最多是**没有进度提示**，不会把回答弄坏。
+ */
+export function progressFromChunk(obj: unknown): { type: "progress"; status: string; round: number } | null {
+  if (typeof obj !== "object" || obj === null) return null;
+  const x = (obj as Record<string, unknown>).x_relay;
+  if (typeof x !== "object" || x === null) return null;
+  const o = x as Record<string, unknown>;
+  const status = typeof o.status === "string" ? o.status : "";
+  if (!status) return null;
+  const round = typeof o.round === "number" && Number.isFinite(o.round) ? o.round : 0;
+  return { type: "progress", status, round };
+}
+
+/**
+ * 把进度状态翻译成给人看的一句话。
+ *
+ * **文案集中在这里**（不是在组件里），因为服务端加新状态时只需要改这一处，
+ * 而且能被测试直接钉住。
+ */
+export function progressText(status: string, round: number): string {
+  switch (status) {
+    case "searching":
+      return round > 1 ? `正在联网搜索中（第 ${round} 轮）…` : "正在联网搜索中…";
+    case "thinking":
+      return "正在整理搜索结果…";
+    default:
+      // 服务端将来加了状态而前端还没跟上：给一句不撒谎的通用文案
+      return "正在处理…";
+  }
 }
 
 /**
@@ -592,20 +666,34 @@ export function parseSSELine(line: string): SSEDelta {
  */
 export class SSELineParser {
   private buf = "";
+  /**
+   * 进度帧回调（2026-12-06）。
+   *
+   * 设了它，进度帧会被交出去（`onProgress`），正文照旧从 `push()` 返回值里拿。
+   * 不设就什么都不做——**保持旧调用点零改动**，进度是可选能力。
+   *
+   * ⚠️ 不用构造函数参数属性（`constructor(private readonly onProgress?)`）：
+   * `node --experimental-strip-types` 是 strip-only 模式，**不支持那个语法**，
+   * 整个测试文件会加载失败（2026-12-06 踩过）。必须显式声明字段再赋值。
+   */
+  private readonly onProgress?: (status: string, round: number) => void;
+
+  constructor(onProgress?: (status: string, round: number) => void) {
+    this.onProgress = onProgress;
+  }
 
   /** 喂一段文本，回来这次的增量（可能 0 到多段） */
   push(chunk: string): string[] {
     this.buf += chunk;
     const out: string[] = [];
 
-    // 统一按 \n 切；\r 在 parseSSELine 里去掉。
+    // 统一按 \n 切；\r 在 parseSSEFrame 里去掉。
     // 最后一个元素是「还没收到换行的半行」，留到下次。
     const lines = this.buf.split("\n");
     this.buf = lines.pop() ?? "";
 
     for (const line of lines) {
-      const d = parseSSELine(line);
-      if (d) out.push(d.text);
+      this.takeLine(line, out);
     }
     return out;
   }
@@ -614,9 +702,26 @@ export class SSELineParser {
   flush(): string[] {
     const rest = this.buf;
     this.buf = "";
-    if (!rest.trim()) return [];
-    const d = parseSSELine(rest);
-    return d ? [d.text] : [];
+    const out: string[] = [];
+    if (rest.trim()) this.takeLine(rest, out);
+    return out;
+  }
+
+  /**
+   * 处理一行：正文进 `out`，进度走回调。
+   *
+   * 抽出来是为了让 `push()` 和 `flush()` 走**完全同一条**解析路径——
+   * 以前两处各写一遍 `parseSSELine`，加进度后如果只改一处，
+   * 最后一帧（没有换行）的进度就会丢。
+   */
+  private takeLine(line: string, out: string[]): void {
+    const frame = parseSSEFrame(line);
+    if (!frame) return;
+    if (frame.type === "delta") {
+      out.push(frame.text);
+    } else {
+      this.onProgress?.(frame.status, frame.round);
+    }
   }
 }
 

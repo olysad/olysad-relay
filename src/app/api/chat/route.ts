@@ -206,6 +206,41 @@ function toolCallsOf(parsed: unknown): {
 }
 
 /**
+ * 一帧**进度**事件的 SSE 文本（2026-12-06 新增）。
+ *
+ * ## 为什么需要它
+ *
+ * 联网的工具循环是**服务端串行跑**的：调模型 → 模型要搜索 → 搜几次 → 再调模型……
+ * 每一轮都是一次完整的上游请求，用户在这期间**什么都收不到**，界面上就是
+ * 「点了发送，然后干等十几秒，最后答案整段蹦出来」。
+ *
+ * 现在循环里每做一步就攒一帧进度，最后随正文一起交给前端，前端据此先显示
+ * 「正在联网搜索中（第 N 次）」再开始打字机。
+ *
+ * ⚠️ **这些帧不是实时推送的**——它们攒在 `progressFrames` 里，和最终响应一起发。
+ * 真正的实时进度要把整个工具循环搬进 `ReadableStream`，改动面太大，本轮不做。
+ * 所以用户看到的是「搜索中/第 N 轮」的**顺序**是对的，但和正文在同一时刻到达。
+ *
+ * ## 协议形状
+ *
+ * 用 OpenAI 的扩展字段 `x_relay` 放进度，**不改 `choices`**——
+ * 这样即使某个客户端不认识它，也只会当成一帧“没有正文的 delta”，无害。
+ *
+ * ```
+ * data: {"x_relay":{"status":"searching","round":1,"queries":["…"]}}
+ * data: {"x_relay":{"status":"thinking","round":2}}
+ * ```
+ *
+ * 前端 `chat/sse.ts` 的 `SSELineParser` 已经会跳过没有正文的帧，
+ * 所以**老的解析路径不会被这帧搞坏**；新路径另外读 `x_relay`。
+ */
+function sseProgressFrame(status: "searching" | "thinking", round: number, detail?: string): string {
+  const payload: Record<string, unknown> = { status, round };
+  if (detail) payload.detail = detail;
+  return `data: ${JSON.stringify({ x_relay: payload })}\n\n`;
+}
+
+/**
  * 把一份**非流式**的 chat completion JSON 包装成 SSE 流（`text/event-stream`）。
  *
  * 用途见调用点：联网的工具循环用非流式跑中间轮，最后一轮的结果在这里本地转成 SSE，
@@ -224,7 +259,7 @@ function toolCallsOf(parsed: unknown): {
  * 正文取不到（比如模型只回了空 content）时**仍然发 [DONE]**——
  * 前端会正常结束，不会一直转圈等下一帧。
  */
-function sseFromJson(parsed: unknown): Response {
+function sseFromJson(parsed: unknown, progressPrefix = ""): Response {
   const obj = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
   const choices = Array.isArray(obj.choices) ? obj.choices : [];
   const first = (choices[0] ?? {}) as Record<string, unknown>;
@@ -235,6 +270,8 @@ function sseFromJson(parsed: unknown): Response {
   const finish = typeof first.finish_reason === "string" ? first.finish_reason : "stop";
 
   const frames: string[] = [
+    // 进度帧全部排在正文前面（它们是在正文产生之前发生的）
+    ...(progressPrefix ? [progressPrefix] : []),
     `data: ${JSON.stringify({
       id: obj.id,
       object: "chat.completion.chunk",
@@ -615,6 +652,14 @@ export async function POST(req: NextRequest): Promise<Response> {
   let res: Response;
   let toolRounds = 0;
   /**
+   * 联网工具循环攒下来的进度帧（SSE 文本）。
+   *
+   * 搜索是服务端串行跑的，每一轮都要等一次完整的上游调用。这些帧让前端能显示
+   * 「正在联网搜索中（第 N 轮）」，而不是干等。**不是实时推的**，攒齐后
+   * 随最终响应一起发——理由见下面的 `sseProgressFrame` 注释。
+   */
+  let progressFrames = "";
+  /**
    * 本地构造的响应（`sseFromJson`）里已经有的正文。
    *
    * 🚨 2026-12-06 code-quality 审查抓到的 P0 回归：
@@ -763,11 +808,17 @@ export async function POST(req: NextRequest): Promise<Response> {
          * 代价（明知的）：这一轮没有真实的逐字流式，回答会**一次性出现**。
          * 联网场景下这点可以接受——用户等搜索结果时本来就已经等了，而且
          * 省下一整次上游调用比「最后一轮有打字机效果」更值。
+         *
+         * ✅ 2026-12-06 补：**前端仍然有打字机效果**。服务端一次性给出整段正文，
+         * 浏览器那边的 `TypewriterBuffer` 照样按帧吐字（见 `chat/sse.ts`）。
+         * 所以「一下子全出来」的观感其实是**服务端攒着不给**造成的，不是打字机坏了。
+         * 现在进度帧先到、正文随后，前端就有了「搜索中 → 打字机」两段体验。
          */
         /* 记下这一轮的正文：sseFromJson 不走 forward，落库钩子不会被触发，得自己交出去 */
         localAnswer = assistantTextFromJson(parsed);
         if (wantsStream) {
-          res = sseFromJson(parsed);
+          // 进度帧排在正文前面，前端先显示「正在联网搜索中」再开始播字
+          res = sseFromJson(parsed, progressFrames);
         } else {
           res = new Response(JSON.stringify(parsed), {
             status: 200,
@@ -834,6 +885,24 @@ export async function POST(req: NextRequest): Promise<Response> {
       // 模型要调工具：**逐个扣额度**再执行搜索 → 把结果拼回对话 → 下一轮
       toolRounds++;
       const calls = msg.calls;
+
+      /*
+       * 记一帧进度（2026-12-06 新增）。
+       *
+       * ⚠️ **这些帧不是实时推出去的，而是攒起来塞进最终的那个 SSE 响应。**
+       *
+       * 为什么不做成真流式：函数现在是一个同步 `await` 的循环，要真推流就得把
+       * 整个循环搬进 `ReadableStream` 的 `start()` 里，而 `x-chat-id` / 落库 /
+       * `after()` 都依赖循环结束后的状态——那样改动面太大、风险远高于收益。
+       *
+       * 攒起来发仍然是**有意义的进度**：前端拿到流之后按到达顺序先显示
+       * 「正在联网搜索中（第 N 轮）」，再开始打字机播正文。用户看到的顺序是对的，
+       * 只是「搜索中」这段和正文一起到达（实际延迟由上游决定）。
+       *
+       * 真正的实时进度需要把循环搬进 stream，登记在 TECH-DEBT 里，不在本轮做。
+       */
+      progressFrames += sseProgressFrame("searching", toolRounds);
+
       /*
        * 每一次真实搜索单独扣一次额度（P0-2）。
        *

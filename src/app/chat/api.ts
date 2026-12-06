@@ -33,6 +33,7 @@
 import { buildContent } from "./images";
 import {
   SSELineParser,
+  progressText,
   describeFailure,
   normalizeStoredMessages,
   parseChatIdHeader,
@@ -416,6 +417,13 @@ export interface SendOptions {
    */
   webSearch?: boolean;
   onDelta: (text: string) => void;
+  /**
+   * 进度回调（2026-12-06）：服务端联网搜索时会推进度帧。
+   *
+   * 参数是**已经翻译好的一句话**（「正在联网搜索中…」），组件直接显示即可。
+   * 不传就没有进度——旧调用点零改动。
+   */
+  onProgress?: (text: string) => void;
   /** 用来中途取消（点「停止」/ 组件卸载）。没传就不支持取消 */
   signal?: AbortSignal;
 }
@@ -487,7 +495,7 @@ function clampContent(s: string): string {
  * 两种都返回拼好的全文。
  */
 export async function sendMessage(opts: SendOptions): Promise<SendResult> {
-  const { model, messages, chatId, webSearch, onDelta, signal } = opts;
+  const { model, messages, chatId, webSearch, onDelta, onProgress, signal } = opts;
 
   // ── 发之前再洗一遍：只保留 role 合法的、content 是字符串的消息 ──
   //
@@ -605,7 +613,8 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    const parser = new SSELineParser();
+    // 进度帧走回调（联网搜索时服务端会推），正文照旧从 push() 返回值里拿
+    const parser = new SSELineParser(onProgress ? (status, round) => onProgress(progressText(status, round)) : undefined);
     let text = "";
 
     const take = (parts: string[]) => {
