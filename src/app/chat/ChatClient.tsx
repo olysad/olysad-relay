@@ -190,6 +190,27 @@ export default function ChatClient({ username }: Props) {
    */
   const [model, setModel] = useState("");
   const [quota, setQuota] = useState<QuotaInfo | null>(null);
+  /**
+   * 「+」面板开着没有。
+   *
+   * 输入区底下那行现在是**一个圆形「+」+ 一个模型胶囊**（参考用户给的样式图）：
+   * 「+」展开一个吸底面板，里面放两个新功能入口和模型清单。
+   * 不用原生 `<select>` 是因为**手机上的 select 强制系统样式**，做不出图里那种
+   * 圆角胶囊 + 去边框的外观（iOS 尤其明显）。
+   */
+  const [sheetOpen, setSheetOpen] = useState(false);
+
+  /**
+   * 这一轮要不要联网搜索（2026-12-06）。
+   *
+   * **只是一个开关**：点了之后发出去的请求带 `webSearch: true`，
+   * 工具定义、实际搜索、结果拼接全在服务端（`/api/chat` + `webSearch.ts`）。
+   * 前端拿不到搜索源的任何信息，也不保存任何搜索凭据。
+   *
+   * 服务端有每人每 24 小时 `WEB_SEARCH_DAILY_LIMIT` 次的上限，
+   * 超额回 429，错误文案由后端给、前端照抄。
+   */
+  const [webSearch, setWebSearch] = useState(false);
 
   /* ---- 会话状态 ---- */
   /** 当前会话 id。`null` = 还没有落库的新对话（第一轮发出去后靠 `x-chat-id` 补） */
@@ -462,6 +483,41 @@ export default function ChatClient({ username }: Props) {
     rememberModel(safeStorage(), next);
   }, []);
 
+  /**
+   * 「+」面板的三个关闭条件：点面板外面 / 按 Esc / 开始生成。
+   *
+   * 放在一个 effect 里而不是给每个地方挂 onClick：点外面要判断「点的是不是面板内部」，
+   * 挂在 document 上是唯一不会漏的做法（点消息区、点顶栏、点空白都算外面）。
+   *
+   * 用 `pointerdown` 而不是 `click`：手机上 click 有 300ms 延迟感，
+   * 而且面板可能在 click 之前被别的事件改掉。
+   */
+  useEffect(() => {
+    if (!sheetOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el?.closest("#ch-sheet") || el?.closest(".ch-plus")) return;
+      setSheetOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSheetOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [sheetOpen]);
+
+  /*
+   * 开始生成就把面板收起来：那一轮请求正带着某个模型名在飞，
+   * 面板留在下面只会挡住回答，而且里面的模型项在 busy 时本来就不能点。
+   */
+  useEffect(() => {
+    if (busy) setSheetOpen(false);
+  }, [busy]);
+
   /* ------------------------------------------------------------------ */
   /* ④ 发送                                                              */
   /* ------------------------------------------------------------------ */
@@ -556,6 +612,8 @@ export default function ChatClient({ username }: Props) {
         messages: outgoing,
         // 第一轮省略（契约 3.5）：后端会新建会话，新 id 从响应头拿
         chatId: sendingChatId,
+        // 联网开关：工具与搜索全在服务端执行，这里只是一个布尔开关
+        webSearch,
         signal: ctl.signal,
         onDelta: (piece) => {
           streamed += piece;
@@ -928,24 +986,47 @@ export default function ChatClient({ username }: Props) {
           `busy` 时禁用：一轮请求正带着某个模型名在飞，中途换了会让「显示的和实际用的」
           对不上（那正是 A6 当初的一半症状）。
         */}
-        <div className="ch-pick">
-          <label htmlFor="ch-model">模型</label>
-          <select
-            id="ch-model"
-            className="ch-select"
-            value={model}
-            onChange={(e) => onPickModel(e.target.value)}
-            disabled={busy || models.length === 0}
-            title="这一轮用哪个模型回答"
+        {/*
+          底栏：**圆形「+」+ 模型胶囊**（用户 2026-12-06 给的样式图）。
+          原来是「模型」二字 + 整行铺满的原生下拉框，太占高度。
+          现在两个都是紧凑的小控件，剩下的空间留给提示语和「新建」。
+          「+」在左边负责「加东西」（图片 / 联网 / 换模型），模型胶囊在右边
+          显示当前模型，点它直接开模型清单。
+        */}
+        <div className="ch-bar">
+          <button
+            type="button"
+            className={"ch-plus" + (sheetOpen ? " on" : "")}
+            onClick={() => setSheetOpen((v) => !v)}
+            disabled={models.length === 0}
+            aria-label="更多功能"
+            aria-expanded={sheetOpen}
+            aria-controls="ch-sheet"
+            title="上传图片 / 联网搜索 / 换模型"
           >
-            {/* 兜底：理论上到这里 model 一定非空，真为空时也不能让 select 默默显示第一个 */}
-            {model === "" && <option value="">选择模型…</option>}
-            {models.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-          </select>
+            <PlusIcon open={sheetOpen} />
+          </button>
+
+          <button
+            type="button"
+            className="ch-chip"
+            onClick={() => setSheetOpen(true)}
+            disabled={busy || models.length === 0}
+            title={`这一轮用哪个模型回答（当前 ${model || "未选"}）`}
+            aria-haspopup="dialog"
+            aria-expanded={sheetOpen}
+          >
+            {/*
+              首屏 `loading` 时 models 为空、这里根本不会被渲染（整页是「加载中…」），
+              所以「选择模型…」只是兜底，正常不会出现（A6：不能先闪默认值）。
+              显示的是**短名**，但发出去的永远是原始 model 值。
+            */}
+            <span className="ch-chip-name">{model ? shortModelLabel(model) : "选择模型…"}</span>
+            {thinkingLabel(model) && (
+              <span className="ch-chip-tag">{thinkingLabel(model) === "thinking" ? "思考" : "不思考"}</span>
+            )}
+            <ChevronIcon />
+          </button>
         </div>
 
         {/* 底栏第二行：额度（独立一行，不和上面那一行挤）+ 操作提示 */}
@@ -966,6 +1047,88 @@ export default function ChatClient({ username }: Props) {
             新建
           </button>
         </div>
+
+        {/*
+          「+」展开的吸底面板：两个新功能入口 + 模型清单。
+          放在 `.ch-composer` **里面**（不是 portal / 固定定位的遮罩）：
+          面板贴着输入区往上长，键盘弹出时不会飘到键盘底下，
+          也不需要处理「滚动锁body」这类事情。点外面 / Esc 由 effect 关掉。
+        */}
+        {sheetOpen && (
+          <div className="ch-sheet" id="ch-sheet" role="dialog" aria-label="对话选项">
+            {/* ── 两个新功能：先占位，后端还没开 ── */}
+            <div className="ch-sheet-sec">
+              <span className="ch-sheet-title">功能</span>
+              <div className="ch-sheet-acts">
+                {/*
+                  ⚠️ 「上传图片」后端**已支持**（2026-12-06），但前端选图 / 压缩 / 预览那一套
+                  还没做，所以按钮先保持 disabled。要开的话：
+                  1) 这里换成 file input + 压缩到 4MB 内 + 转 base64；
+                  2) 发送时把这一轮 content 换成 `[{type:"text"},{type:"image_url"}]`；
+                  3) 历史消息渲染要处理带图的 user 消息。
+                  后端校验（格式 / 单张 4MB / 每条 4 张 / 本次 6 张）已经就位，不用动。
+                */}
+                <button type="button" className="ch-feat" disabled title="前端选图还没做">
+                  <ImageIcon />
+                  <span>上传图片</span>
+                  <em>即将开放</em>
+                </button>
+                {/*
+                  联网：**已接通**。点一下切换这一轮是否带 `webSearch`，
+                  实际展示成「开 / 关」两态，别让它看起来像一次性按钮。
+                */}
+                <button
+                  type="button"
+                  className={"ch-feat" + (webSearch ? " on" : "")}
+                  onClick={() => setWebSearch((v) => !v)}
+                  aria-pressed={webSearch}
+                  title={
+                    webSearch
+                      ? "这一轮会联网搜索，再点一下关闭"
+                      : "这一轮要不要联网搜索（有每日次数上限）"
+                  }
+                >
+                  <GlobeIcon />
+                  <span>联网搜索</span>
+                  <em>{webSearch ? "已开" : "关"}</em>
+                </button>
+              </div>
+            </div>
+
+            {/* ── 模型清单 ── */}
+            <div className="ch-sheet-sec">
+              <span className="ch-sheet-title">模型</span>
+              <div className="ch-sheet-models" role="radiogroup" aria-label="选择模型">
+                {models.map((m) => {
+                  const active = m === model;
+                  const tag = thinkingLabel(m);
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={"ch-mitem" + (active ? " on" : "")}
+                      // busy 时不让换：那一轮请求正带着某个模型名在飞（A6）
+                      disabled={busy}
+                      onClick={() => {
+                        onPickModel(m);
+                        setSheetOpen(false);
+                      }}
+                      title={m}
+                    >
+                      <span className="ch-mitem-name">{shortModelLabel(m)}</span>
+                      {tag && (
+                        <span className="ch-mitem-tag">{tag === "thinking" ? "思考" : "不思考"}</span>
+                      )}
+                      {active && <CheckIcon />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -985,6 +1148,45 @@ export default function ChatClient({ username }: Props) {
 async function fetchChatsForStart(): Promise<ChatSummary[]> {
   const { fetchChats } = await import("./api");
   return fetchChats();
+}
+
+/**
+ * 把上游模型名压成**胶囊里显示的短名**（用户 2026-12-06 给的样式参考）。
+ *
+ * 目标是把 `deepseek-v4.1-flash` 显示成 `V4.1 Flash`——图里那种
+ * 「V4.1 Flash 不思考」的写法，省得胶囊里塞一长串带厂商前缀的技术名。
+ *
+ * 规则（**只影响显示，绝不影响发出去的 model 值**）：
+ *   1. 去掉末尾的**思考档后缀**（`-thinking` / `-think` / `-reasoning`），
+ *      这类模型的上游名字就是那个后缀本身，显示时单列成标签更清楚；
+ *   2. 按 `-` / `_` 切段，**首段如果是厂商名就吃掉**（deepseek / claude / gpt / glm …）；
+ *   3. 剩下的段每段首字母大写，其余原样——`v4.1` → `V4.1`、`flash` → `Flash`；
+ *   4. 拼不上（切完是空的）就**原样返回**，绝不显示空白胶囊。
+ *
+ * ⚠️ 这里**不做任何反向映射**：`onPickModel` 拿到的永远是原始 `m`，
+ * 显示名只是文案。以前有人把「显示的和实际发的不一致」做成过事故（TECH-DEBT A6）。
+ */
+function shortModelLabel(name: string): string {
+  const raw = name.trim();
+  if (!raw) return name;
+  const parts = raw.split(/[-_/]+/).filter(Boolean);
+  if (parts.length <= 1) return raw;
+  const VENDOR_STRIP = new Set([
+    "deepseek", "claude", "anthropic", "openai", "gpt", "gemini", "google",
+    "kimi", "moonshot", "glm", "zhipu", "minimax", "qwen", "ernie", "llama", "meta",
+  ]);
+  const rest = VENDOR_STRIP.has(parts[0]!.toLowerCase()) ? parts.slice(1) : parts;
+  if (rest.length === 0) return raw;
+  const shown = rest
+    .map((p) => (p.length ? p[0]!.toUpperCase() + p.slice(1) : p))
+    .join(" ");
+  return shown || raw;
+}
+
+/** 模型名末尾的思考档后缀：胶囊里单独显示成一个小标签，不和名字混在一起 */
+function thinkingLabel(name: string): string | null {
+  const m = /[-_](thinking|think|reasoning)$/i.exec(name.trim());
+  return m ? m[1]!.toLowerCase() : null;
 }
 
 /** 「本对话 N 轮」：一轮 = 一条用户消息 */
@@ -1146,6 +1348,57 @@ function SendIcon() {
   return (
     <svg {...box}>
       <path d="M12 19V5M5 12l7-7 7 7" />
+    </svg>
+  );
+}
+
+/** 「+」。面板展开时转成「×」——同一个按钮，开与关都长得对得上（不换 DOM，免得焦点丢） */
+function PlusIcon({ open }: { open: boolean }) {
+  return (
+    <svg
+      {...box}
+      style={{ transform: open ? "rotate(45deg)" : "none", transition: "transform .16s ease" }}
+    >
+      <path d="M12 5v14M5 12h14" />
+    </svg>
+  );
+}
+
+/** 胶囊右侧的下拉箭头：暗示「点这里能换」 */
+function ChevronIcon() {
+  return (
+    <svg {...box} width={14} height={14} viewBox="0 0 24 24" strokeWidth={2.1}>
+      <path d="M6 9l6 6 6-6" />
+    </svg>
+  );
+}
+
+/** 清单里当前选中那一项的勾 */
+function CheckIcon() {
+  return (
+    <svg {...box} width={16} height={16} viewBox="0 0 24 24" strokeWidth={2.2}>
+      <path d="M20 6L9 17l-5-5" />
+    </svg>
+  );
+}
+
+/** 「上传图片」占位图标：方框 + 山 + 太阳 */
+function ImageIcon() {
+  return (
+    <svg {...box}>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <circle cx="8.5" cy="9.5" r="1.6" />
+      <path d="M21 15l-4.5-4.5L7 20" />
+    </svg>
+  );
+}
+
+/** 「联网搜索」占位图标：地球 */
+function GlobeIcon() {
+  return (
+    <svg {...box}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18" />
     </svg>
   );
 }

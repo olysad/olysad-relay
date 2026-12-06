@@ -73,25 +73,123 @@ export const chatCss = `
    手机窄屏上放不下就跟标题抢宽度，所以窄屏隐藏（那时菜单键就在左上角，看得到） */
 .ch-head-hint { flex: none; font-size: 11.5px; color: #8b949e; white-space: nowrap; }
 
-/* ---- 底栏第一行：模型下拉（输入框下面，拇指够得着） ---- */
-.ch-pick {
+/* ---- 底栏第一行：圆形「+」+ 模型胶囊（用户 2026-12-06 给了样式参考） ----
+   原来是「模型」二字 + 整行铺满的下拉框，太高太占地方。
+   现在两个控件都只有 32px 高，横向紧凑，剩下的宽度让给提示语。
+   注意：**这里不再有原生 <select>**——手机上它强制系统外观，做不出圆角胶囊。 */
+.ch-bar {
   display: flex; align-items: center; gap: 8px;
-  margin-top: 8px; min-height: 38px;
+  margin-top: 8px;
 }
-.ch-pick label { font-size: 12.5px; color: #57606a; flex: none; }
 
-/* 下拉框：16px 字号是硬要求（iOS 低于 16px 聚焦会放大整页） */
-.ch-select {
-  flex: 1 1 auto; min-width: 0;
-  min-height: 38px; padding: 0 10px;
-  border: 1px solid #d8dee4; border-radius: 8px;
-  background: #fff; color: #1f2328;
-  font: inherit; font-size: 16px;
-  -webkit-appearance: none; appearance: none;
-  text-overflow: ellipsis;
+/* 圆形「+」：32px，浅底无边框，展开时变成「×」（图标自己转 45°） */
+.ch-plus {
+  flex: none;
+  width: 32px; height: 32px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 50%;
+  background: #eef1f4; color: #1f2328;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
 }
-.ch-select:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
-.ch-select:disabled { background: #f6f8fa; color: #8b949e; }
+.ch-plus:hover:not(:disabled) { background: #e3e8ed; }
+.ch-plus.on { background: #dfe6ee; }
+.ch-plus:focus-visible { outline: 2px solid #4a7dff; outline-offset: 2px; }
+.ch-plus:disabled { color: #c4ccd4; cursor: default; }
+
+/* 模型胶囊：浅底、无边框、大圆角。宽度跟着文字走，不铺满整行。
+   14px 字号（不是输入框那种 16px）：它不是输入控件，不触发 iOS 聚焦放大。 */
+.ch-chip {
+  flex: 0 1 auto; min-width: 0; max-width: 100%;
+  height: 32px; padding: 0 12px 0 14px;
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 0; border-radius: 999px;
+  background: #eef1f4; color: #1f2328;
+  font: inherit; font-size: 14px; font-weight: 500;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.ch-chip:hover:not(:disabled) { background: #e3e8ed; }
+.ch-chip:focus-visible { outline: 2px solid #4a7dff; outline-offset: 2px; }
+.ch-chip:disabled { color: #8b949e; cursor: default; }
+.ch-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-chip svg { flex: none; color: #656d76; }
+/* 思考档标签：比主文案小一档、稍微淡一点，别抢模型的注意力 */
+.ch-chip-tag {
+  flex: none; font-size: 12px; font-weight: 400; color: #656d76;
+}
+
+/* ---- 「+」展开的吸底面板 ----
+   在 .ch-composer 内部、底栏上方；不用 fixed 遮罩，键盘弹出时自然跟着输入区走。 */
+.ch-sheet {
+  margin-top: 8px;
+  border: 1px solid #e5e8ec; border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 8px 24px rgba(31, 35, 40, .10);
+  padding: 10px 10px 8px;
+  max-height: min(52vh, 380px);
+  overflow-y: auto;
+  /* 面板从下往上长出来，不跳动 */
+  animation: ch-sheet-in .14s ease-out;
+}
+@keyframes ch-sheet-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ch-sheet { animation: none; }
+  .ch-plus svg { transition: none !important; }
+}
+.ch-sheet-sec + .ch-sheet-sec { margin-top: 10px; }
+.ch-sheet-title {
+  display: block; padding: 0 4px 6px;
+  font-size: 11.5px; font-weight: 600; color: #8b949e;
+  letter-spacing: .02em;
+}
+
+/* 两个新功能：并排小卡。后端没开时 disabled，右侧挂「暂未开放」 */
+.ch-sheet-acts { display: flex; gap: 8px; }
+.ch-feat {
+  flex: 1 1 0; min-width: 0;
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 9px 10px;
+  border: 1px solid #e5e8ec; border-radius: 10px;
+  background: #fafbfc; color: #1f2328;
+  font: inherit; font-size: 13px;
+  cursor: pointer; text-align: left;
+}
+.ch-feat svg { flex: none; width: 17px; height: 17px; color: #57606a; }
+.ch-feat span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-feat em {
+  flex: none; margin-left: auto;
+  font-style: normal; font-size: 11px; color: #8b949e;
+}
+.ch-feat:disabled { color: #8b949e; cursor: default; background: #f6f8fa; }
+.ch-feat:disabled svg { color: #b6bec6; }
+/* 已打开的功能（联网）：蓝底 + 蓝字，和「关」有明显的视觉差 */
+.ch-feat.on {
+  background: #eef4ff; border-color: #c8dcff; color: #1a4fb4;
+}
+.ch-feat.on svg { color: #2f6feb; }
+.ch-feat.on em { color: #2f6feb; font-weight: 600; }
+
+/* 模型清单：一行一个，选中项底色 + 勾 */
+.ch-sheet-models { display: flex; flex-direction: column; gap: 2px; }
+.ch-mitem {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; padding: 9px 10px;
+  border: 0; border-radius: 9px; background: none;
+  color: #1f2328; font: inherit; font-size: 14px;
+  cursor: pointer; text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+.ch-mitem:hover:not(:disabled) { background: #f4f6f8; }
+.ch-mitem.on { background: #eef4ff; }
+.ch-mitem.on .ch-mitem-name { font-weight: 600; }
+.ch-mitem:disabled { color: #8b949e; cursor: default; }
+.ch-mitem-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-mitem-tag { flex: none; font-size: 12px; color: #656d76; }
+.ch-mitem svg { flex: none; margin-left: auto; color: #2f6feb; }
 
 /* 额度：常驻显示「已用 $x.xx / 限额 $y.yy」+ 细进度条。
    在底栏第二行，**和模型 / 提示语各占一行**，不挤。 */
