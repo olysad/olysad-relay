@@ -27,6 +27,7 @@ import { redirect } from "next/navigation";
 import { requireUser } from "@/lib/session";
 import { WEB_SEARCH_DAILY_LIMIT as WS_DAILY_LIMIT } from "@/lib/webSearch";
 import { css } from "../dashboard/styles";
+import { formCss } from "../_components/styles";
 import { BODY as ADMIN_SCRIPT } from "./pageScript";
 import { AdminBoot } from "./AdminBoot";
 import ToastBridge from "../_components/ToastBridge";
@@ -40,7 +41,7 @@ export default async function AdminPage() {
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{ __html: css + adminCss }} />
+      <style dangerouslySetInnerHTML={{ __html: css + formCss + adminCss }} />
       {/*
         提示统一走顶部 toast（toastify-js，见 _components/ToastBridge.tsx）。
         以前这里是文档流里的一条 #tip 提示条：用户滚到页面中下部时看不见，
@@ -137,10 +138,12 @@ function AdminView({ username }: { username: string }) {
           </div>
           <p id="billnote" className="note" style={{ display: "none" }}></p>
 
-          <div className="adjust">
-            <input id="chg-input" type="number" step="0.01" placeholder="金额（美元）" />
-            <button id="chg-add" className="primary" type="button">记一笔</button>
-            <button id="chg-set" className="ghost" type="button">直接调成</button>
+          <div className="frm">
+            <input id="chg-input" className="frm-input w-md" type="number" step="0.01" placeholder="金额（美元）" />
+            <div className="frm-actions">
+              <button id="chg-add" className="primary" type="button">记一笔</button>
+              <button id="chg-set" className="ghost" type="button">直接调成</button>
+            </div>
           </div>
           <p className="hint">记一笔：正数=充值、负数=扣减；每条变动都留记录，可以撤回。</p>
 
@@ -171,28 +174,31 @@ function AdminView({ username }: { username: string }) {
               <h2>费率来源与刷新</h2>
             </div>
 
-            <p className="hint" style={{ margin: "0 0 12px" }}>
+            <p className="note">
               AIHubMix 的 <code>/v1/models</code> 不返回价格，所以库里的单价是从下面这个
               数据源页面抓的。<b>刷新</b>只抓下来跟库里对比给你看，不会直接改数据；
               要真正写入，得在结果里再点「应用」。
             </p>
 
-            <div className="adjust">
+            <div className="frm">
               <input
                 id="f-src"
-                className="field src"
+                className="frm-input frm-mono"
                 type="url"
                 spellCheck={false}
                 autoComplete="off"
                 placeholder="数据源地址（https://…）"
-                style={{ width: 460 }}
               />
-              <button id="save-src" className="primary" type="button">保存地址</button>
+              <div className="frm-actions">
+                <button id="save-src" className="primary" type="button">保存地址</button>
+              </div>
             </div>
-            <p className="hint" id="src-note"></p>
+            <p className="note" id="src-note"></p>
 
-            <div className="adjust">
-              <button id="sync-refresh" className="primary" type="button">刷新费率</button>
+            <div className="frm">
+              <div className="frm-actions">
+                <button id="sync-refresh" className="primary" type="button">刷新费率</button>
+              </div>
               <span className="dim" id="sync-meta"></span>
             </div>
 
@@ -224,20 +230,22 @@ function AdminView({ username }: { username: string }) {
             <span className="badge badge-new" id="form-badge">新增</span>
           </div>
 
-          <div className="adjust">
-            <input id="f-model" className="field" type="text" placeholder="模型名，如 claude-haiku-5-5" style={{ width: 230 }} />
-            <input id="f-prompt" className="field" type="text" inputMode="decimal" placeholder="输入价 $/百万" style={{ width: 120 }} />
-            <input id="f-completion" className="field" type="text" inputMode="decimal" placeholder="输出价 $/百万" style={{ width: 120 }} />
+          <div className="frm">
+            <input id="f-model" className="frm-input" type="text" placeholder="模型名，如 claude-haiku-5-5" />
+            <input id="f-prompt" className="frm-input w-sm" type="text" inputMode="decimal" placeholder="输入价 $/百万" />
+            <input id="f-completion" className="frm-input w-sm" type="text" inputMode="decimal" placeholder="输出价 $/百万" />
           </div>
-          <div className="adjust">
-            <input id="f-note" className="field" type="text" placeholder="备注（可选）" style={{ width: 320 }} />
+          <div className="frm">
+            <input id="f-note" className="frm-input" type="text" placeholder="备注（可选）" />
           </div>
-          <div className="adjust">
-            <button id="btn-save" className="primary" disabled>新增</button>
-            <button id="btn-cancel" className="ghost" style={{ display: "none" }}>取消修改</button>
+          <div className="frm">
+            <div className="frm-actions">
+              <button id="btn-save" className="primary" disabled>新增</button>
+              <button id="btn-cancel" className="ghost" style={{ display: "none" }}>取消修改</button>
+            </div>
           </div>
 
-          <p className="hint">
+          <p className="note">
             单位是<b>美元 / 百万 tokens</b>（1M = million = 1,000,000 个 token）。
             比如填「输入 0.1、输出 0.5」，就是每 100 万个输入 token 收 $0.1。
             灰底虚线框 = 还没填；白底实线 = 已填写。
@@ -289,7 +297,7 @@ function AdminView({ username }: { username: string }) {
             <div className="billhead">
               <h2>服务费计算器</h2>
             </div>
-            <p className="hint" style={{ margin: "0 0 12px" }}>
+            <p className="note">
               填用户想到账的本金（美元），按下面的阶梯算服务费。
               <b>分段累进</b>：每一段各算各的再累加，金额越大、超出部分的费率越低。
               <b>/orders 充值用的就是这张阶梯</b>：报价、订单快照都按它算，
@@ -297,19 +305,18 @@ function AdminView({ username }: { username: string }) {
               这里的数字供核对，实际以报价接口返回为准。
             </p>
 
-            <div className="adjust">
-              <span className="dim">目标本金</span>
+            <div className="frm">
+              <label htmlFor="fee-amount">目标本金</label>
               <input
                 id="fee-amount"
-                className="field"
+                className="frm-input w-md"
                 type="number"
                 min="0"
                 step="0.01"
                 inputMode="decimal"
                 placeholder="本金（美元）"
-                style={{ width: 160 }}
               />
-              <span id="fee-warn" className="err" style={{ marginLeft: 8 }}></span>
+              <span id="fee-warn" className="err" style={{ margin: 0 }}></span>
             </div>
 
             <div id="fee-result" className="feesum">
@@ -320,18 +327,21 @@ function AdminView({ username }: { username: string }) {
               <h3 style={{ margin: 0, fontSize: 14 }}>服务费阶梯</h3>
               <span id="fee-tiers-count" className="dim"></span>
             </div>
-            <p className="hint" style={{ margin: "0 0 10px" }}>
+            <p className="note">
               每档是「从某个金额开始，按每 10 美元收多少」计费。第一档必须从 0 开始。
               想回到「每满 10 收 1」的一刀切，删到只剩一档 [0, 1] 即可。
               默认三档：0 起 10%、$10 起 8%、$30 起 5%。<b>保存后 /orders 的报价立刻按新阶梯算。</b>
             </p>
 
+            {/* 每档一行由脚本渲染（renderFeeTiers），容器和输入框用的也是 .frm / .frm-input */}
             <div id="fee-tiers"><p className="dim">加载中…</p></div>
 
-            <div className="adjust">
-              <button id="fee-add-tier" className="ghost" type="button">+ 加一档</button>
-              <button id="fee-save-tiers" className="primary" type="button">保存阶梯</button>
-              <button id="fee-reset-tiers" className="ghost" type="button">恢复默认</button>
+            <div className="frm">
+              <div className="frm-actions">
+                <button id="fee-add-tier" className="ghost" type="button">+ 加一档</button>
+                <button id="fee-save-tiers" className="primary" type="button">保存阶梯</button>
+                <button id="fee-reset-tiers" className="ghost" type="button">恢复默认</button>
+              </div>
             </div>
             <p className="err" id="fee-tier-err"></p>
           </section>
@@ -347,7 +357,7 @@ function AdminView({ username }: { username: string }) {
             <div className="billhead">
               <h2>爱发电充值</h2>
             </div>
-            <p className="hint" style={{ margin: "0 0 12px" }}>
+            <p className="note">
               用户在 <code>/orders</code> 选金额后跳爱发电付款，回来点「我已支付」，服务端再查单入账。
               凭据<b>存数据库、加密保存，不读环境变量</b>：在这里填一次就生效，改凭据不用重新部署。
               <b>启用开关关掉后</b>充值入口不再对外开单（已生成的订单仍可查单）。
@@ -358,45 +368,47 @@ function AdminView({ username }: { username: string }) {
               <span id="af-state"><span className="dim">加载中…</span></span>
             </div>
 
-            <div className="adjust">
-              <span className="dim">创作者 user_id</span>
+            <div className="frm">
+              <label htmlFor="af-uid">创作者 user_id</label>
               <input
                 id="af-uid"
-                className="field"
+                className="frm-input frm-mono"
                 type="text"
                 autoComplete="off"
                 spellCheck={false}
                 placeholder="爱发电创作者 user_id"
-                style={{ width: 280 }}
               />
             </div>
 
-            <div className="adjust">
-              <span className="dim">API Token</span>
+            <div className="frm">
+              <label htmlFor="af-token">API Token</label>
               <input
                 id="af-token"
-                className="field"
+                className="frm-input frm-mono"
                 type="password"
                 autoComplete="new-password"
                 spellCheck={false}
                 placeholder="留空 = 不修改"
-                style={{ width: 320 }}
               />
             </div>
 
-            <div className="adjust">
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            {/* 开关自己一行：它是「一行配置」而不是「按钮」，别塞进 .frm-actions 里跟按钮抢宽度 */}
+            <div className="frm">
+              <label className="frm-check">
                 <input id="af-enabled" type="checkbox" />
-                <span className="dim">启用爱发电充值</span>
+                <span>启用爱发电充值</span>
               </label>
             </div>
 
-            <div className="adjust">
-              <button id="af-save" className="primary" type="button">保存</button>
-              <button id="af-test" className="ghost" type="button">测试连接</button>
-              <button id="af-clear-token" className="ghost danger" type="button">清除 Token</button>
+            <div className="frm">
+              <div className="frm-actions">
+                <button id="af-save" className="primary" type="button">保存</button>
+                <button id="af-test" className="ghost" type="button">测试连接</button>
+                <button id="af-clear-token" className="ghost danger" type="button">清除 Token</button>
+              </div>
             </div>
 
+            {/* 这条是「操作后会发生什么」的状态提示（不是说明正文），保持 .hint 的小字号 */}
             <p className="hint" id="af-note">
               user_id 明码回显，<b>清空后保存会二次确认</b>（清空等于关闭充值入口）；
               Token 只显示打码，输入框留空表示<b>不修改</b>，要清掉点「清除 Token」。
@@ -424,25 +436,147 @@ function AdminView({ username }: { username: string }) {
               <span className="dim">加载中…</span>
             </span>
           </div>
-          <p className="hint at" id="cur-key-at"></p>
+          <p className="note" id="cur-key-at"></p>
 
-          <div className="adjust">
+          <div className="frm">
             <input
               id="f-key"
-              className="field"
+              className="frm-input frm-mono"
               type="password"
               autoComplete="new-password"
               spellCheck={false}
               placeholder="粘贴新的上游密钥（sk-…）"
-              style={{ width: 320 }}
             />
-            <button id="save-key" className="primary" type="button">保存</button>
-            <button id="clear-key" className="ghost danger" type="button">清除</button>
+            <div className="frm-actions">
+              <button id="save-key" className="primary" type="button">保存</button>
+              <button id="clear-key" className="ghost danger" type="button">清除</button>
+            </div>
           </div>
-          <p className="hint">
+          <p className="note">
             这里填的是<b>新的</b>密钥，覆盖旧的；已保存的密钥加密存在数据库里，
             页面上只能看到掩码（前几位…后几位），任何时候都不显示明文。
             改完立即生效，上游用量和账单金额会按新密钥重新查。
+          </p>
+        </section>
+
+        {/* ===== 图片存储（Cloudflare R2，2026-12-06 加界面）=====
+            网页对话的图片字节落在 R2（见 src/lib/r2.ts 文件头）。这个键组原先只有接口、
+            没有界面，2026-12-06 补上。
+
+            数据在 GET /api/admin/settings 的 settings.r2（+ 顶层 r2_missing = 还差哪几项）：
+              configured   四项必填齐了没有（fail-closed，跟运行时同一个判定）
+              secret       只有 { configured }，**连打码预览都没有**——R2 的 secret 只有 32 个随机字符，
+                           露头尾就是在帮着缩小尝试空间（见 lib/settings.ts 的 r2SettingsView）
+              source.X     "panel" | "env" | "none"，env 表示那一项是环境变量兜底
+
+            交互约定（跟「上游密钥」「请求头」保持一致）：
+              - 四项明文完整回显；**只提交改动过的字段**（空表单提交会把整份配置抹掉）；
+              - secret 输入框永远留空 = 不修改，清掉要显式点「清除 secret」；
+              - 配齐了才算开启，缺一项就整体关闭（页面上列出缺的项，而不是只说「未配置」）；
+              - 「测试连接」走独立端点 POST /api/admin/r2/test（服务端跑 headBucket）：
+                只读、不花钱，所以配完随手点没关系。 */}
+        <section>
+          <div className="billhead">
+            <h2>图片存储（Cloudflare R2）</h2>
+          </div>
+
+          <p className="note">
+            网页对话里的图片字节存在这里：<b>四项必填</b>（account_id / bucket / access key /
+            secret key）齐了才启用，<b>缺一项就整体关闭</b>——半配的状态会变成「看起来配好了、
+            其实一直 403」，比明确没配更难查。关闭时对话里的历史图只显示
+            「[N 张图片]」，重新配好之后旧图还在。
+          </p>
+
+          <div className="staterow">
+            <span className="slbl">当前状态</span>
+            <span id="r2-state">
+              <span className="dim">加载中…</span>
+            </span>
+          </div>
+
+          {/* 四项明文：加载时预填生效值；endpoint 留空 = 按 account_id 自动拼默认域名 */}
+          <div className="frm">
+            <label htmlFor="r2-account-id">account id</label>
+            <input
+              id="r2-account-id"
+              className="frm-input frm-mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="32 位十六进制，Cloudflare 控制台右侧可见"
+            />
+          </div>
+
+          <div className="frm">
+            <label htmlFor="r2-bucket">bucket</label>
+            <input
+              id="r2-bucket"
+              className="frm-input frm-mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="桶名，全小写，如 relay-images"
+            />
+          </div>
+
+          <div className="frm">
+            <label htmlFor="r2-endpoint">endpoint</label>
+            <input
+              id="r2-endpoint"
+              className="frm-input frm-mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="留空 = 自动拼 https://<account_id>.r2.cloudflarestorage.com"
+            />
+          </div>
+
+          <div className="frm">
+            <label htmlFor="r2-access-key">access key</label>
+            <input
+              id="r2-access-key"
+              className="frm-input frm-mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="R2 API Token 的 Access Key ID"
+            />
+          </div>
+
+          {/* secret：只显示「已配置」，输入框永远留空。清除走单独的按钮 + 二次确认 */}
+          <div className="frm">
+            <label htmlFor="r2-secret">secret key</label>
+            <input
+              id="r2-secret"
+              className="frm-input frm-mono"
+              type="password"
+              autoComplete="new-password"
+              spellCheck={false}
+              placeholder="留空 = 不修改"
+            />
+          </div>
+
+          <div className="frm">
+            <div className="frm-actions">
+              <button id="r2-save" className="primary" type="button">保存</button>
+              <button id="r2-test" className="ghost" type="button">测试连接</button>
+              <button id="r2-clear-secret" className="ghost danger" type="button">清除 secret</button>
+            </div>
+          </div>
+
+          {/* 测试结果留在页面上（toast 会消失，管理员可能想对着看）：由脚本写入 */}
+          <p className="hint" id="r2-test-result"></p>
+
+          {/* 环境变量兜底提示：由脚本按 source.env 决定显隐 */}
+          <p className="hint" id="r2-env-note" style={{ display: "none" }}></p>
+
+          <p className="note">
+            已保存的 <b>secret key 只显示「已配置」</b>，<b>任何时候都不回显</b>明文或打码
+            （R2 的 secret 只有 32 个随机字符，露头尾就有助于猜）；要换就填新的，要禁用就点「清除 secret」。
+            四项明文留空保存<b>不会</b>清除——脚本只提交改动过的字段。
+            「测试连接」会用当前生效的配置请求一次 bucket（只读，不花钱），
+            失败时提示去服务端日志里看 <code>[r2]</code> 开头的 HTTP 状态码。
+            保存会记一条审计（只记字段名，不记值）。
           </p>
         </section>
 
@@ -465,7 +599,7 @@ function AdminView({ username }: { username: string }) {
           <div className="billhead">
             <h2>可信客户端 IP</h2>
           </div>
-          <p className="hint" style={{ margin: "0 0 12px" }}>
+          <p className="note">
             站点前面挂了 CDN（比如 Cloudflare）时，真正的访客 IP 要按 CDN 注入的头取，
             否则登录限流和审计里的来源 IP 都会记成 CDN 节点地址。这里声明「信哪个头」：
             <b>不配 = 不取 IP</b>（IP 限流退化成只按用户名）。
@@ -478,9 +612,9 @@ function AdminView({ username }: { username: string }) {
             </span>
           </div>
 
-          <div className="adjust">
-            <span className="dim">取 IP 模式</span>
-            <select id="f-ip-mode" className="field" style={{ width: 240 }} defaultValue="">
+          <div className="frm">
+            <label htmlFor="f-ip-mode">取 IP 模式</label>
+            <select id="f-ip-mode" className="frm-input frm-select" defaultValue="">
               {/* 空值 = 库里没配过（不主动改），选中具体项才提交 */}
               <option value="">（未配置）</option>
               <option value="cloudflare">cloudflare（前置 Cloudflare）</option>
@@ -488,25 +622,28 @@ function AdminView({ username }: { username: string }) {
               <option value="direct">direct（直接连，取对端地址）</option>
               <option value="none">none（不取，关闭 IP 桶）</option>
             </select>
-            <button id="save-ip-mode" className="primary" type="button">保存模式</button>
+            <div className="frm-actions">
+              <button id="save-ip-mode" className="primary" type="button">保存模式</button>
+            </div>
           </div>
 
-          <div className="adjust" style={{ marginTop: 10 }}>
-            <span className="dim">CF 共享密钥</span>
+          <div className="frm">
+            <label htmlFor="f-origin-key">CF 共享密钥</label>
             <input
               id="f-origin-key"
-              className="field"
+              className="frm-input frm-mono"
               type="password"
               autoComplete="new-password"
               spellCheck={false}
               placeholder="留空 = 不修改"
-              style={{ width: 320 }}
             />
-            <button id="save-origin-key" className="primary" type="button">保存密钥</button>
-            <button id="clear-origin-key" className="ghost danger" type="button">清除</button>
+            <div className="frm-actions">
+              <button id="save-origin-key" className="primary" type="button">保存密钥</button>
+              <button id="clear-origin-key" className="ghost danger" type="button">清除</button>
+            </div>
           </div>
 
-          <p className="hint">
+          <p className="note">
             选 <code>cloudflare</code> 时，还要在 CF 控制台用 Transform Rules 注入一个
             <code>X-Relay-Origin-Key</code> 头，值填这里配的密钥；只有两者一致才认
             <code>CF-Connecting-IP</code>。密钥加密存库，页面只显示「已配置 / 未配置」，
@@ -535,12 +672,12 @@ function AdminView({ username }: { username: string }) {
           <div className="billhead">
             <h2>联网搜索</h2>
           </div>
-          <p className="hint" style={{ margin: "0 0 12px" }}>
+          <p className="note">
             网页对话的「联网搜索」靠它：用户在 <code>/chat</code> 里打开联网后，
             <b>服务端</b>用这里配的 Key 调 DeepSeek Search（每 1000 次成功请求 5 元，
             失败 / 无结果不计费）。工具调用和搜索全在服务器执行，前端拿不到 Key。
           </p>
-          <p className="hint" style={{ margin: "0 0 12px" }}>
+          <p className="note">
             ⚠️ <b>这笔钱是站长自己承担</b>，不进用户额度。所以有硬性每日上限
             （每人每 24 小时 <b>{WS_DAILY_LIMIT}</b> 次，见 <code>webSearch.ts</code> 的
             <code>WEB_SEARCH_DAILY_LIMIT</code>）。<b>没配 Key 时</b>，用户点联网会明确看到
@@ -552,24 +689,26 @@ function AdminView({ username }: { username: string }) {
             <span id="ws-state"><span className="dim">加载中…</span></span>
           </div>
 
-          <div className="adjust">
-            <span className="dim">API Key</span>
+          <div className="frm">
+            <label htmlFor="ws-key">API Key</label>
             <input
               id="ws-key"
-              className="field"
+              className="frm-input frm-mono"
               type="password"
               autoComplete="new-password"
               spellCheck={false}
               placeholder="留空 = 不修改"
-              style={{ width: 360 }}
             />
           </div>
 
-          <div className="adjust">
-            <button id="ws-save" className="primary" type="button">保存</button>
-            <button id="ws-clear" className="ghost danger" type="button">清除 Key</button>
+          <div className="frm">
+            <div className="frm-actions">
+              <button id="ws-save" className="primary" type="button">保存</button>
+              <button id="ws-clear" className="ghost danger" type="button">清除 Key</button>
+            </div>
           </div>
 
+          {/* 状态提示（不是说明正文），保持 .hint 的小字号 */}
           <p className="hint" id="ws-note">
             Key <b>加密存库</b>，后台只回打码预览，明文永不返回。
             <b>清除后</b>网页对话的联网入口会回 503，用户看到「暂未开放」。
@@ -580,7 +719,7 @@ function AdminView({ username }: { username: string }) {
           <div className="billhead">
             <h2>网页对话模型白名单</h2>
           </div>
-          <p className="hint" style={{ margin: "0 0 12px" }}>
+          <p className="note">
             网页对话是<b>成本闸门</b>：只有名单里的模型能在网页里用，其余一律拒绝。
             没在单价表里配过价的模型在限额上等于免费，放进来就是白嫖通道——
             所以<b>只加已经确认有报价的模型</b>。
@@ -605,19 +744,20 @@ function AdminView({ username }: { username: string }) {
 
           <textarea
             id="web-models-input"
-            className="field"
+            className="frm-input frm-mono frm-full"
             rows={8}
             spellCheck={false}
             placeholder={"一行一个模型名，例如：\ndeepseek-v4-flash\nglm-5.3"}
-            style={{ width: "100%", maxWidth: 480, fontFamily: "ui-monospace, Menlo, monospace", fontSize: 12.5 }}
           />
 
-          <div className="adjust" style={{ marginTop: 10 }}>
-            <button id="save-web-models" className="primary" type="button">保存名单</button>
-            <button id="reset-web-models" className="ghost" type="button">填入默认名单</button>
+          <div className="frm">
+            <div className="frm-actions">
+              <button id="save-web-models" className="primary" type="button">保存名单</button>
+              <button id="reset-web-models" className="ghost" type="button">填入默认名单</button>
+            </div>
           </div>
 
-          <p className="hint">
+          <p className="note">
             一行一个，<b>空白行会被忽略、重复的自动去掉</b>，大小写原样保留（精确匹配，不支持通配符）。
             保存是<b>整份覆盖</b>，最多 50 个。文本框留空<b>不能</b>保存——
             「清空」在接口那边等于「恢复默认」，不是「关掉」；
@@ -632,20 +772,22 @@ function AdminView({ username }: { username: string }) {
             <h2>请求头</h2>
             <span id="hdr-count" className="hdr-count"></span>
           </div>
-          <p className="hint" style={{ margin: "0 0 12px" }}>
+          <p className="note">
             这里配的请求头会<b>加进所有发往上游的请求</b>（转发对话、查账单、查模型列表都一样），
             不按路径区分。上游要求额外鉴权头时填这里；不需要就留空。
           </p>
 
-          {/* 行由脚本渲染：每行「名字 + 值 + 删除」，底下「新增一条」 */}
+          {/* 行由脚本渲染（renderHeaders）：每行「名字 + 值 + 删除」，容器和输入框用的也是 .frm / .frm-input */}
           <div id="hdr-list"><p className="dim">加载中…</p></div>
 
-          <div className="adjust">
-            <button id="hdr-add" className="ghost" type="button">+ 新增一条</button>
-            <button id="save-hdr" className="primary" type="button">保存</button>
-            <button id="clear-hdr" className="ghost danger" type="button">全部清除</button>
+          <div className="frm">
+            <div className="frm-actions">
+              <button id="hdr-add" className="ghost" type="button">+ 新增一条</button>
+              <button id="save-hdr" className="primary" type="button">保存</button>
+              <button id="clear-hdr" className="ghost danger" type="button">全部清除</button>
+            </div>
           </div>
-          <p className="hint">
+          <p className="note">
             已保存的值只会显示掩码（前几位…后几位），页面上看不到明文。
             想保留某条旧值，把那一行<b>原样留着别动</b>即可；改了哪行就整行重填。
             改名、改值都直接保存，点「保存」后立即生效。
@@ -662,61 +804,63 @@ function AdminView({ username }: { username: string }) {
           {/* 限额总览：改限额前先看还有多少钱能分（后端会硬拦超额分配） */}
           <div id="quota-summary" className="qsum"><span className="dim">加载中…</span></div>
 
-          <div className="hint" style={{ margin: "0 0 12px" }}>
+          <p className="note">
             给朋友新建账号。密码只保存不可逆的哈希，<b>任何人都查不回来</b>——
             忘记密码只能在这里「重置成新密码」。创建后请把账号和密码发给对方，让对方自己留存。
-          </div>
+          </p>
 
-          <div className="hint" style={{ margin: "0 0 12px" }}>
+          <p className="note">
             表格里的「已用 / 限额」是这个人<b>名下所有密钥合计</b>的累计花费。
             点某行的「限额」可以给他设一个月度上限：超了会暂停他的服务，不删任何数据，
             把限额调高或取消就立刻恢复。
-          </div>
+          </p>
 
           <div className="newuser">
-            <div className="adjust">
+            <div className="frm">
               <input
                 id="nu-name"
-                className="field"
+                className="frm-input"
                 type="text"
                 autoComplete="off"
                 spellCheck={false}
                 placeholder="用户名（3-32 位字母数字 _ -）"
-                style={{ width: 220 }}
               />
-              <span className="pwwrap">
-                <input
-                  id="nu-pw"
-                  className="field"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="密码（至少 8 位）"
-                  style={{ width: 220 }}
-                />
+              <input
+                id="nu-pw"
+                className="frm-input frm-mono"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="密码（至少 8 位）"
+              />
+              {/* 「随机生成」是密码框自己的辅助按钮，紧贴它、不跟主按钮抢宽度 */}
+              <div className="frm-actions">
                 <button id="nu-rand" className="ghost" type="button" title="只填进输入框，不会提交">
                   随机生成
                 </button>
-              </span>
-              <select id="nu-role" className="admin-select" aria-label="角色">
+              </div>
+            </div>
+            <div className="frm">
+              <select id="nu-role" className="frm-input frm-select w-sm" aria-label="角色">
                 <option value="user">普通用户</option>
                 <option value="admin">管理员</option>
               </select>
               {/* 建号时就把额度定下来：没有「不限」了，留空 = 0 = 一律拦 */}
               <input
                 id="nu-limit"
-                className="field"
+                className="frm-input w-sm"
                 type="number"
                 min="0"
                 step="0.01"
                 autoComplete="off"
                 spellCheck={false}
                 placeholder="额度 $（留空 = 0）"
-                style={{ width: 130 }}
               />
-              <button id="nu-create" className="primary" type="button">保存</button>
+              <div className="frm-actions">
+                <button id="nu-create" className="primary" type="button">保存</button>
+              </div>
             </div>
-            <p className="hint" style={{ margin: "6px 0 0" }}>
+            <p className="note" style={{ margin: "2px 0 0" }}>
               「随机生成」只是把密码填进上面的框，不会创建账号；你可以改掉它、也可以再点一次重新生成。
               满意后再点右边「保存」，账号才会真正建出来。
               <b>额度留空 = $0</b>：账号能建出来、能登录，但所有调用都会被拒绝，之后在下面点「限额」再分配。
@@ -759,22 +903,26 @@ function AdminView({ username }: { username: string }) {
           <div className="billhead">
             <h2>审计日志</h2>
           </div>
-          <p className="hint" style={{ margin: "0 0 12px" }}>
+          <p className="note">
             只读、不可修改；记录管理员与登录相关操作。
           </p>
 
-          <div className="adjust">
-            <select id="audit-action" className="admin-select" aria-label="按动作筛选">
+          <div className="frm">
+            <select id="audit-action" className="frm-input frm-select w-md" aria-label="按动作筛选">
               <option value="">全部动作</option>
             </select>
-            <button id="audit-refresh" className="ghost" type="button">刷新</button>
+            <div className="frm-actions">
+              <button id="audit-refresh" className="ghost" type="button">刷新</button>
+            </div>
             <span className="dim" id="audit-count"></span>
           </div>
 
           <div id="audit-list"><p className="dim">加载中…</p></div>
 
-          <div className="adjust" style={{ marginTop: 12 }}>
-            <button id="audit-more" className="ghost" type="button" style={{ display: "none" }}>加载更多</button>
+          <div className="frm" style={{ marginTop: 12 }}>
+            <div className="frm-actions">
+              <button id="audit-more" className="ghost" type="button" style={{ display: "none" }}>加载更多</button>
+            </div>
           </div>
         </section>
         </div>
@@ -788,12 +936,14 @@ function AdminView({ username }: { username: string }) {
             <h3>
               重置密码：<span id="pw-who" className="mono"></span>
             </h3>
-            <p className="hint" style={{ margin: "0 0 10px" }}>
+            <p className="note" style={{ margin: "0 0 10px" }}>
               旧密码无法找回，只能设一个新的。保存后旧密码立即失效。
             </p>
-            <div className="pwwrap">
-              <input id="pw-new" className="field" type="text" autoComplete="off" spellCheck={false} placeholder="新密码（至少 8 位）" />
-              <button id="pw-rand" className="ghost" type="button">随机生成</button>
+            <div className="frm">
+              <input id="pw-new" className="frm-input frm-mono" type="text" autoComplete="off" spellCheck={false} placeholder="新密码（至少 8 位）" />
+              <div className="frm-actions">
+                <button id="pw-rand" className="ghost" type="button">随机生成</button>
+              </div>
             </div>
             <p id="pw-err" className="err" style={{ minHeight: 18 }}></p>
             <div className="pwacts">
@@ -816,7 +966,7 @@ function AdminView({ username }: { username: string }) {
             <h3>
               限额：<span id="limit-who" className="mono"></span>
             </h3>
-            <p className="hint" style={{ margin: "0 0 10px" }}>
+            <p className="note">
               统计的是这个人<b>名下所有密钥</b>的累计总花费（美元）。累计花费一旦超过限额，
               就会<b>暂停对他名下密钥的服务</b>（接口返回 402「额度已用完」），已经花掉的钱照常记账。
               为了不把正在跑的一笔请求拦腰截断，<b>允许最后一笔请求超额</b>——
@@ -834,7 +984,7 @@ function AdminView({ username }: { username: string }) {
             <label className="limlbl limlbl2" htmlFor="limit-input">新的限额（美元，留空 = 0，即不给用）</label>
             <input
               id="limit-input"
-              className="field liminput"
+              className="frm-input frm-mono frm-full"
               type="number"
               min="0"
               step="0.01"
@@ -843,6 +993,8 @@ function AdminView({ username }: { username: string }) {
               placeholder="如 5（留空 = 0，不给用）"
             />
             <p id="limit-err" className="err" style={{ minHeight: 18 }}></p>
+            {/* 弹窗里的按钮组沿用 .pwacts（靠右排），不套 .frm-actions 的平分规则：
+                弹窗只有 400px 宽，两个按钮平分刚好，不然跟左对齐的字段对不上 */}
             <div className="pwacts">
               <button id="limit-cancel" className="ghost" type="button">取消</button>
               <button id="limit-save" className="primary" type="button">保存限额</button>
@@ -869,7 +1021,17 @@ function AdminView({ username }: { username: string }) {
   );
 }
 
-/** 管理页专用样式：全部内联，不动 styles.ts */
+/**
+ * 管理页专用样式。
+ *
+ * ⚠️ 这里**只放管理页独有**的东西。表单一行（`.frm` / `.frm-input` / `.frm-actions`）
+ * 和窄屏换行规则已经抽到 `_components/styles.ts` 的 `formCss`，跟 `css` 一起注入，
+ * 本文件不许再写输入框宽度、也不许再写 520px 的表单媒体查询——那正是以前
+ * `.adjust` / `.tierrow` / `.hdr-row` 三套样式互相打架、手机上互相挤压的根源。
+ *
+ * 基础按钮 `.primary` / `.ghost` 沿用 `dashboard/styles.ts` 的 `css`（import 进来的那份），
+ * 这里只补管理页需要的变体（`.ghost.danger`、disabled 态）。
+ */
 const adminCss = `
 /* ---- 板块 Tab ---- */
 .tabs { display: flex; gap: 4px; margin: 0 0 18px; border-bottom: 1px solid #d8dee4; flex-wrap: wrap; }
@@ -883,7 +1045,7 @@ const adminCss = `
 .panel { display: none; }
 .panel.active { display: block; }
 /* ---- 收费管理 ---- */
-#f-src { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; max-width: 100%; }
+/* 数据源地址在 JSX 里已经加了 .frm-mono（等宽），这里不再单独写一套字体 */
 .syncbox { border: 1px solid #d8dee4; border-radius: 8px; padding: 14px 16px; margin-top: 14px; background: #fff; }
 .syncbox.warn { border-color: #f0c46b; background: #fffdf5; }
 .syncbox.bad { border-color: #f5c2c0; background: #fff7f7; }
@@ -909,13 +1071,10 @@ const adminCss = `
 .feesum .row .lbl2 { font-size: 11.5px; color: #656d76; margin-bottom: 2px; }
 .feesum .brk { font-size: 12px; color: #656d76; border-top: 1px dashed #d8dee4; padding-top: 8px; margin-top: 8px; }
 .feesum .brk code { font-family: ui-monospace, Menlo, monospace; }
-.tierrow { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
-.tierrow label { font-size: 12px; color: #656d76; }
-.tierrow input { border: 1px solid #d8dee4; border-radius: 6px; padding: 7px 10px; font-size: 13px;
-                 font-family: ui-monospace, Menlo, monospace; width: 110px; }
-.tierrow input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
-.tierrow input.bad { border-color: #cf222e; background: #fff7f7; }
-.tierrow .tierdel { flex: none; }
+/* 服务费阶梯的每一行：容器 .frm + 输入框 .frm-input w-sm + 删除按钮，
+   样式全在 _components/styles.ts 的 formCss 里，这里只剩一件事——
+   把删除按钮推到行尾。行不是 .frm-actions（它和输入框同级），所以单独给按钮加边距。 */
+.tierdel { margin-left: auto; }
 .staterow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
 .staterow .slbl { font-size: 12px; color: #656d76; flex: none; }
 .badge.ok-badge { background: #e6f6ea; color: #1a7f37; border: 1px solid #b7e1c0; font-size: 11.5px;
@@ -924,47 +1083,48 @@ const adminCss = `
                    padding: 2px 10px; border-radius: 999px; font-weight: 600; }
 .masked { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; background: #f6f8fa;
           border: 1px solid #e1e4e8; border-radius: 5px; padding: 1px 7px; color: #1f2328; }
-.hint.at { margin: 0 0 10px; }
+/* .hint.at 已随「上游密钥的绑定时间」那一行改走 .note 一起删掉 */
+
+/* ---- 说明正文（2026-12-06）----
+ * 为什么单独一个类：以前所有段落都套 .hint（12px 灰字），那是「提示语」和
+ * 「配置说明」共用一个壳，结果说明正文比表单标签还小，手机上更难读。
+ * 现在拆开：.hint 只留给一句说完的状态提示；成段的说明用 .note（13px、深一档灰、行高 1.6）。
+ * 字号沿用 13px 是为了和输入框 / 按钮同一档，不再是「一页里第四种字号」。
+ */
+.note { color: #57606a; font-size: 13px; line-height: 1.6; margin: 0 0 12px; }
+/* 表单里的开关（复选框 + 文字）：整行一条，点哪儿都能勾上 */
+.frm-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+             font-size: 13px; color: #57606a; }
+.frm-check input { width: 16px; height: 16px; margin: 0; flex: none; }
 /* 提示统一走顶部 toast（toastify-js，见 _components/ToastBridge.tsx），
    .tip 的文档流样式已随 #tip 节点一起删掉，别再加回来。 */
 .ghost.danger { color: #cf222e; border-color: #f5c2c0; }
 .ghost.danger:hover { background: #fff5f5; }
 .primary:disabled, .ghost:disabled { opacity: .5; cursor: default; }
-/* 表单里输入密码类的框：等宽，好核对 */
-#f-key { font-family: ui-monospace, Menlo, monospace; letter-spacing: .3px; max-width: 100%; }
 /* ---- 请求头列表 ---- */
 .hdr-count { font-size: 12px; color: #656d76; margin-left: auto; }
-.hdr-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
-.hdr-row input { border: 1px solid #d8dee4; border-radius: 6px; padding: 7px 10px; font-size: 13px;
-                 min-width: 0; }
-.hdr-row input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
-.hdr-row .hdr-name { width: 200px; font-family: ui-monospace, Menlo, monospace; }
-.hdr-row .hdr-val { flex: 1 1 240px; font-family: ui-monospace, Menlo, monospace; letter-spacing: .3px; }
-.hdr-row .hdr-del { flex: none; }
-.hdr-row .hdr-tag { font-size: 11px; color: #8b949e; flex: none; }
+/* 行的容器和输入框用的是 .frm / .frm-input（见 formCss），这里只补「这一行特有」的几个小件：
+   头名是短标签、头的值是整段，所以两框一样宽没法看——值的框用 .frm-grow 吃掉剩余宽度。
+   窄屏由 formCss 里那条 520px 规则统一处理（整行铺满），这里不再写媒体查询。 */
+.frm-input.frm-grow { flex: 1 1 260px; }
+.frm .hdr-tag { font-size: 11px; color: #8b949e; flex: none; }
+.frm .hdr-del { flex: none; margin-left: auto; }
 /* ---- 窄屏阈值（2026-12-01）----
- * 卡片和表格的切换阈值是 640px（跟 dashboard/styles.ts 的 .wide-only 一致），
- * 但下面这组 520px 规则是「更小屏」的额外压缩。两边要分开写：
- * 520 的媒体查询里如果写 display:none 就会在 521~640 这段把卡片藏掉，
- * 而表格那边 640 以下也是 hidden —— 中间会空白一片。
- * 所以「切卡片」放在独立的 640px 块里，520px 只管表单和弹窗。
+ * 卡片和表格的切换阈值是 640px（跟 dashboard/styles.ts 的 .wide-only 一致）。
+ * 表单在 520px 以下的换行规则**不在这里**：已经收进 _components/styles.ts 的
+ * formCss，一次写好、所有面板共用。这里只管「用户列表用表格还是卡片」这一件事。
  */
 @media (max-width: 640px) {
   #users .wide-only { display: none; }
   #users .mlist { display: block; }
 }
-@media (max-width: 520px) {
-  .hdr-row { flex-wrap: wrap; }
-  .hdr-row .hdr-name, .hdr-row .hdr-val { width: 100%; flex: 1 1 100%; }
-  .hdr-row .hdr-del { margin-left: auto; }
-}
 /* ---- 用户管理：新建账号表单 ---- */
 .newuser { margin: 0 0 16px; padding: 12px 14px; background: #fafbfc; border: 1px dashed #d8dee4; border-radius: 8px; }
-.newuser .adjust { margin-bottom: 0; }
-.pwwrap { display: inline-flex; gap: 8px; align-items: center; max-width: 100%; }
-#nu-pw, #pw-new { font-family: ui-monospace, Menlo, monospace; letter-spacing: .3px; }
-.admin-select { height: 34px; padding: 0 10px; border: 1px solid #d8dee4; border-radius: 6px;
-                background: #fff; font-size: 13px; color: #1f2328; cursor: pointer; }
+/* 下拉框和输入框同一套外观（.frm-input 已经给了边框 / 高度 / 圆角 / 聚焦态），
+   这里只补 select 自己的两点：右边给下拉箭头留位置、鼠标手势。
+   以前 .admin-select 是独立一套（34px 高、自带边框），比输入框矮 2px，
+   并排时上下沿对不齐——这是「看着不统一」最明显的一处。 */
+.frm-select { padding-right: 28px; cursor: pointer; appearance: auto; }
 /* 表格里的操作按钮排一行，窄屏换行 */
 /* ---- 用户列表：专门的表格样式，比通用 table 精致一点 ---- */
 #users { background: #fff; border: 1px solid #e1e4e8; border-radius: 10px;
@@ -1093,8 +1253,10 @@ tr.banned .uname-cell { color: #8b949e; }
 .pwbox { background: #fff; border-radius: 12px; padding: 18px 20px; width: 100%; max-width: 420px;
          box-shadow: 0 12px 40px rgba(15,23,42,.22); }
 .pwbox h3 { font-size: 15px; margin: 0 0 10px; }
-.pwbox .pwwrap { display: flex; width: 100%; }
-.pwbox .pwwrap input { flex: 1; min-width: 0; }
+/* 弹窗里的表单也用 .frm：外壳只有 420px，不加 .frm 的话输入框会被按钮挤没 */
+.pwbox .frm { margin-bottom: 0; }
+/* 弹窗底部两个按钮：靠右排、不平分（.frm-actions 在窄屏下会平分，弹窗里不需要，
+   平分反而让「取消」这种次要按钮和主按钮一样大）。 */
 .pwacts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 
 /* ---- 限额弹窗（复用 .pwmask/.pwbox 外壳，只补里面几行） ---- */
@@ -1102,8 +1264,6 @@ tr.banned .uname-cell { color: #8b949e; }
           padding: 6px 0; border-bottom: 1px dashed #eaeef2; font-size: 13px; }
 .limrow .limlbl { color: #656d76; flex: none; }
 .limlbl2 { display: block; margin: 12px 0 6px; font-size: 12px; color: #656d76; }
-.liminput { width: 100%; box-sizing: border-box; font-family: ui-monospace, Menlo, monospace; }
-.liminput:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
 /* 表格里的「已用 / 限额」一列：窄，不折行；超限整格标红 */
 /* 额度单元格：数字一行 + 进度条一行 */
 .uq { min-width: 132px; }
@@ -1121,18 +1281,19 @@ tr.banned .uname-cell { color: #8b949e; }
 .uqfill.over { background: #cf222e; }
 /* 那组 .umeta/.uqbar 的内联条规则已经随旧的 .recent-list 卡片一起删掉了：
    窄屏现在走 .mcard + .mbar（见上面「窄屏用户卡片」），表格里才用 .uq。 */
+/* ---- 窄屏（≤520px）：只剩「弹窗改成底部抽屉」这一件事 ----
+ * 表单的换行、输入框铺满、按钮平分**都不在这里**，统一在 formCss 里写一次。
+ * 以前这里有 4 条「.adjust input 加 !important 强行铺满」之类的补丁，
+ * 各面板各补一份、还带 !important，跟 .tierrow / .hdr-row 那两套互相打架——
+ * 手机上「输入框被压成一条、按钮文字折行」就是它们合起来造成的。
+ */
 @media (max-width: 520px) {
   .pwmask { align-items: flex-end; padding: 0; }
   .pwbox { max-width: none; border-radius: 14px 14px 0 0; padding: 18px 16px calc(18px + env(safe-area-inset-bottom, 0)); }
+  /* 弹窗底部按钮在手机上平分整行，拇指够得着（这是 .pwacts 不是 .frm-actions，单独写） */
   .pwacts .primary, .pwacts .ghost { flex: 1; min-height: 40px; }
-  .newuser { padding: 10px 10px; }
-  .pwwrap { width: 100%; }
-  .pwwrap input { flex: 1; min-width: 0; }
-  .admin-select { width: 100%; height: 40px; }
-  .adjust input { width: 100% !important; }
-  .adjust button { flex: 1; }
-  .adjust { flex-wrap: wrap; }
-  /* 新建账号表单：额度输入框占满一行 */
-  #nu-limit { width: 100% !important; }
+  .newuser { padding: 10px; }
+  /* 阶梯行的删除按钮在手机上回到行尾，但别拉满整行（它不是主操作） */
+  .tierdel { margin-left: auto; }
 }
 `;

@@ -5,13 +5,16 @@ import { statsEnabled } from "@/lib/config";
 import {
   IP_TRUST_MODES,
   SETTING_KEYS,
+  getR2Settings,
   setAfdianSettings,
   setIpTrustMode,
   setOriginVerifyKey,
+  setR2Settings,
   setSetting,
   setPricingSourceUrl,
   setServiceFeeTiersRaw,
   settingsSummary,
+  type R2SettingsView,
 } from "@/lib/settings";
 import { getCustomHeaders, normalizeHeaders, publicHeaders, setCustomHeaders } from "@/lib/headers";
 import { checkSourceUrl } from "@/lib/priceSync";
@@ -118,6 +121,34 @@ export const dynamic = "force-dynamic";
  *
  * 写入走 `setWebModelWhitelist()`（它内部做清洗 / 去重 / 截断），**不直接调 setSetting**：
  * 校验只留一份，避免库里出现 `["", null, 123]` 这种脏值。
+ *
+ * ## 图片存储（Cloudflare R2，2026-12-06 加界面）
+ *
+ * 网页对话的图片字节落在 R2，配置有五个字段（见 lib/r2.ts 文件头）。它们**不在**
+ * `web_models` 那个层级上，而是走 `settingsSummary()` 的 `settings.r2`：
+ *
+ *   GET  settings.r2 = {
+ *          configured: boolean,          // 四项必填齐了没有（fail-closed，跟运行时同一个判定）
+ *          account_id, bucket, endpoint, access_key_id: string | null,
+ *          secret: { configured: boolean },
+ *          source: { accountId, bucket, endpoint, accessKeyId, secretKey }  // 每项来自面板还是环境变量
+ *        }
+ *
+ * 三条界面必须知道的规则：
+ *
+ * 1. `secret` **只有布尔，连打码预览都没有**（理由见 lib/settings.ts 的 r2SettingsView：
+ *    R2 的 secret 只有 32 个随机字符，露头尾就是在帮忙缩小尝试空间）。
+ *    所以这个字段只进不出：POST 收 `r2_secret_key`，任何响应都不回。
+ *
+ * 2. `endpoint` 是**生效值**，不一定是库里存的串：没配时按 account id 拼
+ *    `https://<account>.r2.cloudflarestorage.com`，末尾斜杠也会去掉。
+ *    面板上「留空 = 用默认」的判断不能用它，要看 `source.endpoint` 是不是 `panel`。
+ *
+ * 3. `source.X = "env"` 表示这一项是从环境变量兜底的。界面上要提示出来——
+ *    否则管理员在面板里清了这一项，值还在生效，看起来像「清除没生效」。
+ *
+ * 配一半不会 400（管理员本来就该能一项一项填），但图片存储会整体关闭；
+ * 保存回包里带 `r2_missing` 告诉界面还差哪几项。
  */
 
 export async function GET(req: NextRequest) {
@@ -126,8 +157,9 @@ export async function GET(req: NextRequest) {
   if (error) return error;
 
   try {
+    const settings = await settingsSummary();
     return Response.json({
-      settings: await settingsSummary(),
+      settings,
       headers: publicHeaders(await getCustomHeaders()),
       // 网页对话模型白名单。注意它**不在 settingsSummary 里**：
       // 那个对象是 settings.ts 的职责（站点密钥 / 单价 / 服务费 / 爱发电 / 可信 IP），
@@ -140,6 +172,8 @@ export async function GET(req: NextRequest) {
        * 统计失败返回全 0 而不是报错——「看不到今日花费」不该让整个设置页打不开。
        */
       web_search_spend: await webSearchSpendView(),
+      // 图片存储还差哪几项（空数组 = 已配齐）。跟 settings.r2 搭配用，见文件头。
+      r2_missing: r2Missing(settings.r2),
     });
   } catch (e) {
     return serverError("读取设置失败", e);
@@ -168,6 +202,27 @@ async function webModelsView() {
     // 界面必须区分，否则管理员会以为是自己关的，去查错的地方。
     read_failed: state.readFailed,
   };
+}
+
+/**
+ * 图片存储还缺哪几项（空数组 = 配齐了）。
+ *
+ * 判定口径**必须跟 `getR2Configured` 一致**（四个必填 + 生效的 endpoint）：
+ * 两处一旦分叉，就会出现「界面说配齐了、发请求却 403」或者反过来的情况。
+ * `configured` 已经在 settings.r2 里，这里只是把它拆开，好告诉管理员「差的是哪一格」。
+ *
+ * 只回字段名，不回值——这个函数的入参里就带着生效的 endpoint，
+ * 而 endpoint 里拼着 account id；回给界面无所谓（面板本来就显示它），
+ * 但**不要**在这个函数里碰 secret（R2SettingsView 里根本没有明文）。
+ */
+function r2Missing(r2: R2SettingsView): string[] {
+  const missing: string[] = [];
+  if (!r2.account_id) missing.push("account_id");
+  if (!r2.bucket) missing.push("bucket");
+  if (!r2.endpoint) missing.push("endpoint");
+  if (!r2.access_key_id) missing.push("access_key_id");
+  if (!r2.secret.configured) missing.push("secret_key");
+  return missing;
 }
 
 /**
@@ -205,6 +260,13 @@ export async function POST(req: NextRequest) {
     web_models?: unknown;
     /** 联网搜索 API Key（DeepSeek Search）。null / 空串 = 清除；加密落库 */
     web_search_key?: unknown;
+    /** 图片存储（Cloudflare R2）的五个配置项，语义同其它字段：不传 = 不动，空串 / null = 清除 */
+    r2_account_id?: unknown;
+    r2_bucket?: unknown;
+    r2_endpoint?: unknown;
+    r2_access_key_id?: unknown;
+    /** S3 签名的私钥：**只进不出**，任何响应里都不会回它（见 lib/settings.ts 的 r2SettingsView） */
+    r2_secret_key?: unknown;
   };
   try {
     body = await req.json();
@@ -392,8 +454,118 @@ export async function POST(req: NextRequest) {
     changedFields.push("web_search_key");
   }
 
+  /*
+   * ── 图片存储（Cloudflare R2，2026-12-06 加界面）───────────────────────
+   *
+   * 五个字段：r2_account_id / r2_bucket / r2_endpoint / r2_access_key_id / r2_secret_key。
+   * 语义跟其它字段一致：**不传 = 不动，空串 / null = 清除这一项**。
+   * 判「传没传」一律用 `!== undefined`——空串是「清除」这个有意义的指令，判真假值会把它吞掉。
+   *
+   * 走 `setR2Settings()` 而不是逐个 `setSetting`：字段名 → SETTING_KEYS 的映射只在
+   * lib/settings.ts 里有一份（`readR2Item` 那边是同款映射），这里再抄一遍迟早对不上。
+   * `r2_secret_key` 已在 SECRET_KEYS 里登记，写库时自动加密，这里不用管。
+   *
+   * **这里只校验「形状」，不校验「凭据能不能用」**：验证可用性要发一次真实请求，
+   * 那是 POST /api/admin/r2/test（headBucket）的职责，不是「保存」按钮该干的。
+   * 但形状得管——secret 带个换行存进去，症状是恒定的 403，从后台完全看不出来
+   * （R2 的 secret 连打码预览都不回，见 r2SettingsView）。
+   * 同一理由，endpoint 存进去之后会被 `new URL()` 解析、被服务端 fetch，
+   * 所以只收 https（R2 自己就是 https，http 一律说明填错了；顺带挡掉一层 SSRF 面）。
+   */
+  if (
+    body.r2_account_id !== undefined ||
+    body.r2_bucket !== undefined ||
+    body.r2_endpoint !== undefined ||
+    body.r2_access_key_id !== undefined ||
+    body.r2_secret_key !== undefined
+  ) {
+    // 字段名 → R2Settings 的键。做成表而不是五个 if：文案里的名字和下面的校验都从这里取
+    const R2_FIELDS = {
+      r2_account_id: "accountId",
+      r2_bucket: "bucket",
+      r2_endpoint: "endpoint",
+      r2_access_key_id: "accessKeyId",
+      r2_secret_key: "secretKey",
+    } as const;
+    const patch: {
+      accountId?: string | null;
+      bucket?: string | null;
+      endpoint?: string | null;
+      accessKeyId?: string | null;
+      secretKey?: string | null;
+    } = {};
+
+    for (const [field, key] of Object.entries(R2_FIELDS) as [
+      keyof typeof R2_FIELDS,
+      keyof typeof patch,
+    ][]) {
+      const raw = body[field];
+      if (raw === undefined) continue;
+      if (raw !== null && typeof raw !== "string") return badRequest(`${field} 必须是字符串`);
+      const v = raw === null ? "" : raw.trim();
+      /*
+       * 空串 = 清除，写到库里的应当是 null（不是 ""）：
+       * `setSetting` 传 null 会删掉这一行，读的时候才会回落到环境变量兜底
+       * （setR2Settings / readR2Item 的语义）。传 "" 也行但会留下一行空值，
+       * 面板上「配过没有」的判断要靠两个地方各查一遍，没必要。
+       */
+      patch[key] = v || null;
+
+      // 四项凭据类都不许含空白：它们会被原样塞进 HTTP 头的 Authorization 里
+      if (v && /\s/.test(v)) return badRequest(`${field} 不能包含空白字符`);
+      // account id 是 32 位十六进制；粘贴成「.r2.cloudflarestorage.com」这种常见错法要当场拦住，
+      // 否则拼出来的 endpoint 是个畸形域名
+      if (field === "r2_account_id" && v && !/^[0-9a-f]{32}$/i.test(v)) {
+        return badRequest("r2_account_id 看起来不对：应该是 32 位十六进制字符（不要带域名后缀）");
+      }
+      if (field === "r2_bucket" && v && !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(v)) {
+        return badRequest(
+          "r2_bucket 看起来不对：3–63 位小写字母 / 数字 / 连字符，且不能以连字符开头或结尾",
+        );
+      }
+      if (field === "r2_access_key_id" && v && v.length < 16) {
+        return badRequest("r2_access_key_id 看起来太短，请检查是否粘贴完整");
+      }
+      // R2 的 secret 是 64 位十六进制；这里只查下限不查精确长度——
+      // 万一 Cloudflare 以后改了长度，卡死在这里就成了「合理的配置存不进去」
+      if (field === "r2_secret_key" && v && v.length < 32) {
+        return badRequest("r2_secret_key 看起来太短，请检查是否粘贴完整");
+      }
+      if (field === "r2_endpoint" && v) {
+        let u: URL;
+        try {
+          u = new URL(v);
+        } catch {
+          return badRequest("r2_endpoint 不是合法的地址（要 https:// 开头）");
+        }
+        if (u.protocol !== "https:") return badRequest("r2_endpoint 必须是 https 地址");
+        if (u.search || u.hash) {
+          // endpoint 会跟 /<bucket>/<key> 拼在一起，带查询串 / 锚点拼出来的是坏 URL
+          return badRequest("r2_endpoint 不能带查询串或锚点");
+        }
+      }
+      changedFields.push(field);
+    }
+
+    if (patch.endpoint !== undefined) {
+      // setR2Settings 存的是原样串，getR2Settings 读的时候才去掉结尾斜杠。
+      // 这里先去掉：省得库里存的跟面板上看到的不一致（管理员会以为没生效）。
+      if (patch.endpoint) patch.endpoint = patch.endpoint.replace(/\/+$/, "");
+    }
+
+    tasks.push(setR2Settings(patch));
+  }
+
+  /*
+   * 配了一半的 R2：**不是错误**，不 400。
+   *
+   * 四项必填齐了才算「配好」（getR2Configured 的 fail-closed，见 lib/r2.ts 文件头），
+   * 而管理员本来就该能一项一项填——第一次填完 account id 就报错会让人以为没保存。
+   * 但「配了一半 = 图片存储整体关闭」这个后果从面板上看不出来（只显示「未配置」），
+   * 所以回包时把「还差哪几项」算好给界面（见下方 r2Missing）。
+   */
+
   // 网页对话的模型白名单：**整份覆盖**。
-  //
   // 三条规则：
   //   1. 只收真数组。字符串 / 对象 / null 一律 400 —— null 在别处是「清除」，
   //      但这里「清除」= 回退默认名单 = 全开，太危险，不给这条捷径。
@@ -465,12 +637,15 @@ export async function POST(req: NextRequest) {
       detail: { fields: changedFields },
       req,
     });
+    const settings = await settingsSummary();
     return Response.json({
-      settings: await settingsSummary(),
+      settings,
       headers: publicHeaders(await getCustomHeaders()),
       // 跟 GET 同形：保存完立刻回显「现在生效的是什么」，
       // 管理员不用再点一次刷新才知道自己改对了没有。
       web_models: await webModelsView(),
+      // 同 GET：保存 R2 后界面立刻能显示「还差哪几项」，不用再刷新一次
+      r2_missing: r2Missing(settings.r2),
     });
   } catch (e) {
     /*

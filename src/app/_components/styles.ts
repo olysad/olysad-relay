@@ -239,3 +239,81 @@ export const shellCss = `
   .sh-menubtn { padding: 0 12px; }
 }
 `;
+
+/**
+ * 配置表单的唯一一套样式：`<页>` 里的每一行「标签 + 输入框 + 按钮」都用它。
+ *
+ * 为什么从 admin 的样式串里抽出来单独一份（2026-12）：
+ *  - 同一种「一行表单」以前有**四套**写法：`.adjust`（基类）、`.tierrow input`、
+ *    `.hdr-row input`、再加上 520px 媒体查询里给 `.adjust input` 打的
+ *    `width:100% !important` 补丁。四套各写各的，手机上就互相挤压，文字被挤没。
+ *  - 现在只此一套：宽度靠 `.frm-input` 的 flex 基数和 `.w-sm` / `.w-md` 控制，
+ *    **不再有任何内联 width**，窄屏规则也**只在这里写一次**，各面板不许再各自补媒体查询。
+ *
+ * 为什么不并进 shellCss：shellCss 给全站每个页面都注入（含登录/聊天页），
+ * 那边不想要表单规则；admin 按需 `import { formCss }` 注入，和 quotaCss 是同一个套路。
+ *
+ * 约定（改这里之前先看这段）：
+ *  - 容器：`.frm`（一行）/ `.frm-actions`（按钮组）
+ *  - 输入：`.frm-input` 必加；要窄加 `.w-sm`，中宽加 `.w-md`；要等宽加 `.frm-mono`
+ *  - 一行里想占整行的长控件（textarea）：`.frm-input` + `.frm-full`
+ *  - 错误态由脚本加 `.bad`（只涂边和底色，不另起一套输入框样式）
+ */
+export const formCss = `
+/* ---- 配置表单：一行 = 标签 + 输入 + 按钮，靠 flex-wrap 各占各的，绝不互相挤压 ---- */
+.frm { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 0 0 14px; }
+/* 小标签不收缩：宁可它旁边整个换行，也不能把「取 IP 模式」这种字压成两行 */
+.frm > label { font-size: 12px; color: #656d76; flex: none; }
+/* 说明文字同理：不收缩，放不下就整句掉到下一行 */
+.frm > .dim, .frm > .slbl { flex: none; }
+/* 输入框：220px 是「能看清一个模型名 / 一个 URL 开头」的下限。
+   flex-shrink 留 1 是为了在中等宽度下还能缩一点，真正缩不动时会整行换下去。 */
+.frm-input {
+  flex: 1 1 220px; min-width: 0; height: 36px; padding: 0 11px;
+  border: 1px solid #d8dee4; border-radius: 6px; background: #fff;
+  font-size: 13px; color: #1f2328; font-family: inherit;
+}
+.frm-input::placeholder { color: #a5adb6; }
+.frm-input:focus { outline: 2px solid #4a7dff; outline-offset: -1px; border-color: transparent; }
+.frm-input:disabled { background: #f6f8fa; color: #8b949e; }
+/* 数字、编号、金额这类短值：定宽 120px，不跟着整行拉伸 */
+.frm-input.w-sm { flex: 0 1 120px; }
+/* 下拉、端口、模式选择：200px，比 w-sm 宽，还是定宽 */
+.frm-input.w-md { flex: 0 1 200px; }
+/* 多行文本框：高度交给 rows，这里只补纵向内边距和换行 */
+textarea.frm-input { height: auto; min-height: 36px; padding: 8px 11px; line-height: 1.5; resize: vertical; }
+/* 长文本（密钥、邮箱、地址）：等宽字 + 一点字距，逐位核对时不容易看串 */
+.frm-input.frm-mono { font-family: ui-monospace, Menlo, monospace; letter-spacing: .3px; }
+/* 没填：灰底 + 虚线边；已填：白底 + 深边。沿用单价表单原有的两态（见 dashboard/styles.ts） */
+.frm-input.empty { background: #f6f8fa; border-style: dashed; border-color: #c4ccd4; color: #656d76; }
+.frm-input.filled { background: #fff; border-style: solid; border-color: #1f2328; font-weight: 500; }
+/* 非法值：脚本用 classList.toggle('bad') 加这一条，只涂边和底色 */
+.frm-input.bad, .frm-input.invalid { background: #fff; border-color: #cf222e; border-style: solid; }
+.frm-input.bad:focus, .frm-input.invalid:focus { outline-color: #cf222e; }
+/* 要占满一整行的长控件（textarea）：flex-basis 拉到 100% */
+.frm-input.frm-full { flex: 1 1 100%; }
+/* 按钮组：不收缩，输入框先让位；按钮本身不再各自定宽 */
+.frm-actions { flex: none; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+/* ---- 窄屏（≤520px，大致就是竖屏手机）----
+ * 挤，是这一页在手机上最主要的毛病：一行里「标签 + 输入框 + 两个按钮」
+ * 谁都舍不得让，最后输入框被压成几十像素、按钮文字折成两行。
+ * 小屏上干脆放弃「并排」，改成**每样东西各占一整行**：
+ *   1) 标签自己一行（整行的标签也更好认）；
+ *   2) 输入框整行（并排的两个短框 = 各占半行，还是一行两个，不浪费纵向）；
+ *   3) 按钮组整行，按钮平分宽度（手指也好点）。
+ * 这条规则只写在这里一次，各面板不许再自己补媒体查询——那正是以前四套样式打架的根源。
+ */
+@media (max-width: 520px) {
+  .frm { gap: 8px; }
+  .frm > label, .frm > .dim, .frm > .slbl { flex: 1 1 100%; }
+  /* 连续两个短框（w-sm / w-md）平分一行；单独的短框也铺满，免得右边空一截显得歪 */
+  .frm-input, .frm-input.w-sm, .frm-input.w-md { flex: 1 1 100%; height: 40px; }
+  .frm-input.w-sm + .frm-input.w-sm,
+  .frm-input.w-md + .frm-input.w-md,
+  .frm-input.w-sm + .frm-input.w-md,
+  .frm-input.w-md + .frm-input.w-sm { flex: 1 1 calc(50% - 4px); }
+  .frm-actions { flex: 1 1 100%; }
+  .frm-actions > .primary, .frm-actions > .ghost { flex: 1 1 0; min-height: 40px; }
+}
+`;

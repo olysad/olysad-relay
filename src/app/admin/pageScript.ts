@@ -64,6 +64,10 @@ function renderStatus() {
   // 可信客户端 IP（网站设置 Tab，2026-12-04 加）
   renderIpTrust(s.ip_trust);
 
+  // 图片存储 Cloudflare R2（网站设置 Tab，2026-12-06 加）。
+  // syncInput=true：加载时把生效值填进输入框；之后保存完也重填一遍（值就是库里的值）
+  renderR2(true);
+
   // 网页对话模型白名单（网站设置 Tab，2026-12-05 加）。
   // 注意它在 last 顶层，不在 last.settings 里（见 lib/modelWhitelist.ts 的依赖方向说明）。
   // syncInput=true：只在加载时把名单写进文本框，之后的保存 / 刷新不覆盖管理员的编辑。
@@ -810,20 +814,23 @@ function round4(n) {
 function renderFeeTiers() {
   const box = $('fee-tiers');
   if (!box) return;
+  // 2026-12-06 起统一用 .frm / .frm-input（见 _components/styles.ts 的「表单一行」一套类）：
+  // 原来 .tierrow 自带一套宽度，窄屏上会跟别的输入框长得不一样。
+  // .tier-from / .tier-rate 保留：它们是脚本选择器，不是样式类；.bad 红框逻辑照旧。
   box.innerHTML = feeTiers.map((t, i) =>
-    '<div class="tierrow" data-i="' + i + '">' +
+    '<div class="frm" data-i="' + i + '">' +
       '<label>从 $</label>' +
-      '<input class="tier-from" type="number" min="0" step="0.01" value="' + t.from + '"' +
+      '<input class="frm-input w-sm tier-from" type="number" min="0" step="0.01" value="' + t.from + '"' +
         (i === 0 ? ' readonly title="第一档必须是 0"' : '') + '>' +
       '<label>起，每 10 美元收 $</label>' +
-      '<input class="tier-rate" type="number" min="0" step="0.01" value="' + t.rate + '">' +
+      '<input class="frm-input w-sm tier-rate" type="number" min="0" step="0.01" value="' + t.rate + '">' +
       '<button class="ghost danger tierdel" type="button" data-del="' + i + '"' +
         (feeTiers.length <= 1 ? ' disabled title="至少要有一档"' : '') + '>删除</button>' +
     '</div>'
   ).join('');
   $('fee-tiers-count').textContent = feeTiers.length + ' 档' + (feeTiersDefault ? '（默认）' : '');
 
-  box.querySelectorAll('.tierrow').forEach(rowEl => {
+  box.querySelectorAll('.frm').forEach(rowEl => {
     const i = Number(rowEl.dataset.i);
     const fromInp = rowEl.querySelector('.tier-from');
     const rateInp = rowEl.querySelector('.tier-rate');
@@ -865,7 +872,7 @@ function validateTiersUI() {
   $('fee-tier-err').textContent = err.join('；');
   $('fee-save-tiers').disabled = err.length > 0;
   // 标红有问题的行
-  document.querySelectorAll('#fee-tiers .tierrow').forEach(rowEl => {
+  document.querySelectorAll('#fee-tiers .frm').forEach(rowEl => {
     const i = Number(rowEl.dataset.i);
     const t = feeTiers[i];
     const badFrom = !Number.isFinite(t.from) || t.from < 0 || (i > 0 && t.from <= feeTiers[i - 1].from);
@@ -912,7 +919,7 @@ function addFeeTier() {
   renderFeeTiers();
   runCalc();
   // 焦点落到新加那行的「从」框
-  const rows = document.querySelectorAll('#fee-tiers .tierrow');
+  const rows = document.querySelectorAll('#fee-tiers .frm');
   const lastRow = rows[rows.length - 1];
   if (lastRow) lastRow.querySelector('.tier-from').focus();
 }
@@ -1287,9 +1294,13 @@ function renderHeaders() {
     list.innerHTML = '<p class="dim">还没有配置请求头</p>';
   } else {
     list.innerHTML = hdrRows.map(r =>
-      '<div class="hdr-row" data-row="' + r.id + '">' +
-        '<input class="hdr-name" data-f="name" placeholder="头名，如 X-Api-Key" value="' + esc(r.name) + '" spellcheck="false" autocomplete="off">' +
-        '<input class="hdr-val" data-f="value" type="text" placeholder="' + (r.saved ? esc(r.preview || '') : '头的值') + '" value="' + esc(r.value) + '" spellcheck="false" autocomplete="off">' +
+      // 容器 .frm + 输入框 .frm-input（2026-12-06 统一表单类，原来那套 .hdr-row 自带宽度）。
+      // .hdr-name / .hdr-val / .hdr-del 保留：脚本靠它们选元素，跟样式无关。
+      // 头名短（X-Api-Key 之类）、值长：值的框加 .frm-grow 吃掉剩余宽度，
+      // 窄屏（≤520px）由 .frm 的换行规则统一处理，这里不写内联宽度。
+      '<div class="frm" data-row="' + r.id + '">' +
+        '<input class="frm-input frm-mono hdr-name" data-f="name" placeholder="头名，如 X-Api-Key" value="' + esc(r.name) + '" spellcheck="false" autocomplete="off">' +
+        '<input class="frm-input frm-mono frm-grow hdr-val" data-f="value" type="text" placeholder="' + (r.saved ? esc(r.preview || '') : '头的值') + '" value="' + esc(r.value) + '" spellcheck="false" autocomplete="off">' +
         (r.saved ? '<span class="hdr-tag">已保存</span>' : '') +
         '<button class="del hdr-del" data-act="del" type="button">删除</button>' +
       '</div>'
@@ -1299,7 +1310,7 @@ function renderHeaders() {
   const savedCount = hdrRows.filter(r => r.saved && !r.value.trim()).length;
   if ($('hdr-count')) $('hdr-count').textContent = hdrRows.length ? hdrRows.length + ' 条' : '';
 
-  document.querySelectorAll('#hdr-list .hdr-row').forEach(rowEl => {
+  document.querySelectorAll('#hdr-list .frm').forEach(rowEl => {
     const id = Number(rowEl.dataset.row);
     const row = hdrRows.find(r => r.id === id);
     if (!row) return;
@@ -1846,6 +1857,312 @@ async function clearWebSearch() {
   }
 }
 
+
+/* ================= 图片存储 Cloudflare R2（网站设置 Tab，2026-12-06） ================= */
+/*
+ * 网页对话的图片字节落在 R2（见 lib/r2.ts 文件头）；配齐了才开，缺一项就整体关闭
+ * （fail-closed：「看起来配好了、其实一直 403」比「明确没配」难查得多）。
+ *
+ * 数据来自 GET /api/admin/settings：
+ *   settings.r2 = { configured, account_id, bucket, endpoint, access_key_id,
+ *                   secret: { configured }, source: { accountId, bucket, endpoint, accessKeyId, secretKey } }
+ *   顶层 r2_missing = 还差哪几项（空数组 = 配齐）
+ *
+ * 三条必须守住的语义：
+ *   1. **secret 只进不出**：库里有也只显示「已配置」，连打码预览都不给
+ *      （R2 的 secret 只有 32 个随机字符，露头尾就是在帮着缩小尝试空间）。
+ *      所以 secret 输入框永远留空，留空 = 不修改，清掉得点「清除」。
+ *   2. **四个明文项是「回显 + 留空不改」**：它们能读回来，所以输入框里预填当前值；
+ *      只提交跟库里不一样的字段（跟爱发电 user_id 同一套做法）。
+ *      直接发空串会被后端当成「清除」——那样一保存就把整份配置抹了。
+ *   3. **source.X = "env"** 要提示出来：那一项是环境变量兜底的，面板里清了它值还在。
+ *
+ * 「测试连接」走独立端点 POST /api/admin/r2/test：headBucket() 是服务端函数，
+ * 前端只能让服务端代跑一次 bucket 级的 HEAD。
+ */
+
+/** 配置是否已从服务端加载成功。没加载成功就不让保存——空表单提交会把库里的值全清掉 */
+let r2Loaded = false;
+
+/** 上一次从服务端拿到的明文四项，用来判断「改没改」（secret 不在里面，它永远不回显） */
+let r2Snapshot = { account_id: '', bucket: '', endpoint: '', access_key_id: '' };
+
+/** 输入框 id ↔ 字段名，顺序就是面板上的顺序 */
+const R2_PLAIN = [
+  ['r2-account-id', 'account_id'],
+  ['r2-bucket', 'bucket'],
+  ['r2-endpoint', 'endpoint'],
+  ['r2-access-key', 'access_key_id'],
+];
+
+/** source 的键名是驼峰（settings.ts 的 R2Settings.source），跟下划线字段名不是同一套 */
+const R2_SOURCE_KEY = {
+  account_id: 'accountId',
+  bucket: 'bucket',
+  endpoint: 'endpoint',
+  access_key_id: 'accessKeyId',
+  secret_key: 'secretKey',
+};
+
+/** 字段名 → 面板上的中文名，提示文案统一从这里取 */
+const R2_LABEL = {
+  account_id: 'account_id',
+  bucket: 'bucket',
+  endpoint: 'endpoint',
+  access_key_id: 'access_key_id',
+  secret_key: 'secret_key',
+};
+
+/**
+ * 保存按钮在「配置没加载」时置灰但**不 disabled**：
+ * 和爱发电那块同一个理由——真 disabled 了没法给提示，管理员只会觉得按钮坏了。
+ */
+function r2SetLoaded(ok) {
+  r2Loaded = Boolean(ok);
+  const btn = $('r2-save');
+  if (btn) btn.setAttribute('aria-disabled', r2Loaded ? 'false' : 'true');
+}
+
+/** 状态行 + 预填输入框。syncInput=false 时不动输入框（保存完不覆盖管理员正在改的东西） */
+function renderR2(syncInput) {
+  const el = $('r2-state');
+  if (!el) return;
+  const s = (last && last.settings) || {};
+  const r2 = s.r2 || {};
+  const src = r2.source || {};
+  const sec = r2.secret || {};
+
+  // 主状态：配齐了 / 没配齐（没配齐时把缺的项列出来，比一个「未配置」有用得多）
+  let html = r2.configured
+    ? '<span class="badge ok-badge">已配置</span><span class="dim">网页对话的图片会存进 R2</span>'
+    : '<span class="badge off-badge">未配置</span>';
+  const missing = (last && last.r2_missing) || [];
+  if (!r2.configured) {
+    html += '<span class="dim">图片存储整体关闭，历史图在对话里只显示「[N 张图片]」' +
+      (missing.length ? '；还缺 ' + esc(missing.map(function (k) { return R2_LABEL[k] || k; }).join(' / ')) : '') +
+      '</span>';
+  }
+  // secret 永远只有布尔。哪怕配齐了也只说「已配置」，不给任何预览
+  html += '<span class="dim">· secret：</span>' +
+    (sec.configured ? '<span class="badge ok-badge">已配置</span>' : '<span class="badge off-badge">未配置</span>');
+  el.innerHTML = html;
+
+  if (syncInput !== false) {
+    // 四项明文：回显生效值（endpoint 可能是拼出来的默认值，照实显示最直观）
+    const ep = $('r2-endpoint');
+    if (ep) ep.value = r2.endpoint || '';
+    const acc = $('r2-account-id');
+    if (acc) acc.value = r2.account_id || '';
+    const bkt = $('r2-bucket');
+    if (bkt) bkt.value = r2.bucket || '';
+    const ak = $('r2-access-key');
+    if (ak) ak.value = r2.access_key_id || '';
+  }
+  // secret 框：**无条件清空**。它是密码框，预填任何东西（哪怕是占位符）都会让人以为「已经填好了」
+  const sk = $('r2-secret');
+  if (sk) sk.value = '';
+
+  r2Snapshot = {
+    account_id: r2.account_id || '',
+    bucket: r2.bucket || '',
+    endpoint: r2.endpoint || '',
+    access_key_id: r2.access_key_id || '',
+  };
+
+  // 环境变量兜底的项：那一格是「库里没配、但值在生效」，单列一行提示。
+  // 不说的话，管理员在面板里清了它、保存成功、值却还在，看起来像「清除没生效」。
+  const envNote = $('r2-env-note');
+  if (envNote) {
+    const fromEnv = Object.keys(R2_SOURCE_KEY).filter(function (f) {
+      return src[R2_SOURCE_KEY[f]] === 'env';
+    });
+    envNote.innerHTML = fromEnv.length
+      ? '⚠️ 这几项来自环境变量兜底（面板里没有值）：<b>' +
+        esc(fromEnv.map(function (f) { return R2_LABEL[f]; }).join(' / ')) +
+        '</b>。在面板里保存后会以面板的值为准；想彻底关掉得去改环境变量。'
+      : '';
+    envNote.style.display = fromEnv.length ? '' : 'none';
+  }
+
+  // 「清除」按钮只在 secret 配过时才有意义
+  const clearBtn = $('r2-clear-secret');
+  if (clearBtn) clearBtn.style.display = sec.configured ? '' : 'none';
+
+  r2SetLoaded(true);
+}
+
+/**
+ * 收集要提交的字段：四项明文只提交**跟库里不一样**的，secret 只有填了才提交。
+ * 一个都没改就返回 null（不发空请求）。
+ *
+ * ⚠️ 这里绝不能「把输入框的值原样全发一遍」：后端收空串 = 清除，
+ * 手滑清空一格再点保存，就等于把那一项抹掉了（endpoint 抹掉倒还好，会被拼回来）。
+ */
+function collectR2() {
+  const payload = {};
+  for (const pair of R2_PLAIN) {
+    const el = $(pair[0]);
+    if (!el) continue;
+    const v = el.value.trim();
+    if (v !== (r2Snapshot[pair[1]] || '')) payload[pair[1]] = v;
+  }
+  const skEl = $('r2-secret');
+  const sk = skEl ? skEl.value.trim() : '';
+  if (sk) payload.secret_key = sk;
+  return Object.keys(payload).length ? payload : null;
+}
+
+/** 保存：只发改动过的字段（见 collectR2） */
+async function saveR2() {
+  if (!r2Loaded) {
+    tip('配置未加载，请刷新页面后重试（避免把已有配置覆盖成空）', 'err');
+    return;
+  }
+  const patch = collectR2();
+  if (!patch) {
+    tip('没有要保存的改动。输入框留空 = 不修改，要清掉 secret 请点「清除 secret」。', 'info');
+    return;
+  }
+
+  // 前端粗检只做**一眼就是错的**那几条，规则跟后端 api/admin/settings 的 R2 分支同一把尺子。
+  // 前端多查的话，后端能存的值前端存不进去；少查的话，用户得等一个来回才知道错了。
+  const err = r2Validate(patch);
+  if (err) { tip(err, 'err'); return; }
+
+  const body = {};
+  for (const k in patch) body['r2_' + k] = patch[k];
+
+  const btn = $('r2-save');
+  if (btn) btn.disabled = true;
+  tip('保存中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderR2(true);
+    const missing = (last && last.r2_missing) || [];
+    if (missing.length) {
+      // 保存成功但还没配齐：这很常见（一次只填一项），说清楚「保存了，但功能还没开」
+      tip('已保存，但还缺 ' + missing.map(function (k) { return R2_LABEL[k] || k; }).join(' / ') +
+        '，图片存储仍然关闭。', 'info');
+    } else {
+      tip('图片存储配置已保存，可以点「测试连接」确认能不能用。', 'ok');
+    }
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 前端粗检，规则与后端对应（后端才是权威，这里只为了少一个来回） */
+function r2Validate(patch) {
+  if (patch.account_id && !/^[0-9a-f]{32}$/i.test(patch.account_id)) {
+    return 'account_id 看起来不对：应该是 32 位十六进制字符（不要带域名后缀）';
+  }
+  if (patch.bucket && !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(patch.bucket)) {
+    return 'bucket 看起来不对：3–63 位小写字母 / 数字 / 连字符，且不能以连字符开头或结尾';
+  }
+  if (patch.endpoint && !/^https:\/\/[^\s]+$/i.test(patch.endpoint)) {
+    return 'endpoint 必须是 https:// 开头的地址（留空 = 按 account_id 自动拼）';
+  }
+  if (patch.access_key_id && patch.access_key_id.length < 16) {
+    return 'access_key_id 看起来太短，检查是否粘贴完整';
+  }
+  if (patch.secret_key && patch.secret_key.length < 32) {
+    return 'secret_key 看起来太短（R2 的是 64 位十六进制），检查是否粘贴完整';
+  }
+  for (const k in patch) {
+    if (/\s/.test(patch[k])) return (R2_LABEL[k] || k) + ' 不能包含空格或换行（常见于复制时带了换行）';
+  }
+  return '';
+}
+
+/**
+ * 清除 secret：二次确认后发空串。
+ *
+ * 为什么要单独一个按钮：secret 不回显，所以输入框留空一定是「不修改」；
+ * 「清除」只能走显式指令，否则清空输入框再保存就等于偷偷清掉凭据。
+ */
+async function clearR2Secret() {
+  if (!confirm('确定清除 R2 的 secret key？\n\n图片存储会立刻整体关闭（缺一项就关闭），' +
+    '新发的图不会再存 R2；要恢复得重新填一遍。')) return;
+  const btn = $('r2-clear-secret');
+  if (btn) btn.disabled = true;
+  tip('清除中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ r2_secret_key: '' }),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      tip('清除失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderR2(true);
+    tip('secret key 已清除，图片存储已关闭。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/**
+ * 测试连接：让服务端用当前生效的配置发一次 bucket 级 HEAD（headBucket）。
+ *
+ * 只读、不写任何东西，所以配完随手点没关系（跟联网搜索不同：那个测一次要花一次钱）。
+ * 失败一律 200 + {ok:false, error}，原因原样给管理员看——他要知道是凭据错还是没配齐。
+ */
+async function testR2() {
+  const btn = $('r2-test');
+  const out = $('r2-test-result');
+  if (out) out.textContent = '';
+  if (btn) btn.disabled = true;
+  tip('正在测试图片存储连接…', 'info');
+  try {
+    const res = await fetch('/api/admin/r2/test', { method: 'POST' });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      const msg = '测试失败：' + (e.error || res.status);
+      if (out) out.textContent = msg;
+      tip(msg, 'err');
+      return;
+    }
+    const d = await res.json().catch(function () { return {}; });
+    if (d.ok) {
+      // 结果同时写进页面（toast 会消失，管理员可能想对着看）
+      if (out) out.textContent = '✓ 连接正常：这个 bucket 能访问，图片可以存了。';
+      tip('图片存储连接正常。', 'ok');
+    } else {
+      const msg = '连接失败：' + (d.error || '未知错误');
+      if (out) out.textContent = msg;
+      tip(msg, 'err');
+    }
+  } catch {
+    if (out) out.textContent = '请求失败：网络错误';
+    tip('请求失败：网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
 
 /* ================= 上游账单 ================= */
 /*
@@ -2855,13 +3172,26 @@ function init() {
   $('save-web-models').addEventListener('click', saveWebModels);
   $('reset-web-models').addEventListener('click', resetWebModels);
 
+  /* ---- 图片存储 R2（2026-12-06 加）----
+   * 同爱发电 / 联网搜索：加载成功前不让保存，避免空表单把已有配置清掉。
+   * 五个输入框回车 = 保存（粘贴凭据之后顺手敲回车，省得回鼠标）。 */
+  r2SetLoaded(false);
+  $('r2-save').addEventListener('click', saveR2);
+  $('r2-test').addEventListener('click', testR2);
+  $('r2-clear-secret').addEventListener('click', clearR2Secret);
+  ['r2-account-id', 'r2-bucket', 'r2-endpoint', 'r2-access-key', 'r2-secret'].forEach((id) => {
+    $(id).addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveR2(); }
+    });
+  });
+
   /* ---- 请求头 ---- */
   $('hdr-add').addEventListener('click', () => {
     if (hdrRows.length >= 20) { tip('最多 20 条', 'err'); return; }
     hdrRows.push({ id: ++hdrSeq, name: '', preview: '', value: '', saved: false });
     renderHeaders();
     // 焦点落到新加那行的头名框
-    const rows = document.querySelectorAll('#hdr-list .hdr-row');
+    const rows = document.querySelectorAll('#hdr-list .frm');
     const lastRow = rows[rows.length - 1];
     if (lastRow) lastRow.querySelector('.hdr-name').focus();
   });
