@@ -58,7 +58,7 @@
 | [H1–H9](#h1) | 联网搜索 + 图片审查后遗留（9 条） | 🟡 中 | 见 H 节 |
 | [I1](#i1) | **push 不触发部署，线上停在旧版** | 🔴 高 | ⏳ 待修 |
 | [I2](#i2) | 联网搜索 Key 未配到生产 | 🟡 中 | ⏳ 待办 |
-| [J](#j1) | **规划：Mermaid 图表渲染** | 🟡 中 | 📋 规划中 |
+| [J](#j1) | Mermaid 图表渲染 | 🟡 中 | ✅ 已修（见 [J1](#j1) 的事故记录） |
 
 > 严重度：🔴 高 = 会影响钱 / 安全 / 用户直接用不了；🟡 中 = 会难受或埋雷；
 > ⚪ 低 = 代码组织 / 可维护性。
@@ -710,15 +710,51 @@
 <a id="j0"></a>
 ### J0. 落地结果（2026-12-06）
 
-- **文件**：`src/app/chat/mermaid.ts`（纯判断：识别 / 流式判定 / SVG 白名单，15 条测试）
-  + `src/app/chat/MermaidBlock.tsx`（渲染，动态 import）。
-- **体积实测**：首包 `/chat` 293kB → **297kB**（+4KB）；
-  mermaid 实现在异步 chunk `619.*.js`（312KB 未压缩 / ~90KB gzip），
-  **只在真的出现图时才下载**。这是「能不能放心上」的决定性数据。
+> ⚠️ **2026-12-06 晚：J0 上线当天「图一张都没渲染出来」，根因已查明并修复。
+> 下面「体积实测」那段原文是错的，已就地订正。修法见文末「J1」。**
+
+- **文件**：`src/app/chat/mermaid.ts`（纯判断：识别 / 流式判定 / SVG 白名单）
+  + `src/app/chat/codeLang.ts`（语言标记解析，从 `Markdown.tsx` 挪出来好测）
+  + `src/app/chat/MermaidBlock.tsx`（渲染，从 CDN 动态加载）。
+- **体积实测（订正）**：首包 `/chat` 293kB → **297kB**（+4KB）这点是对的；
+  但「mermaid 在 312KB 的 chunk `619.*.js` 里」**是错的**——那只数了入口。
+  实际 `next build` 把 mermaid 拆成 **46 个 chunk、合计 86MB、最大单个 8.3MB**
+  （`ls .next/static/chunks/ | grep mermaid | wc -l` 可复现）。
+  2026-12-06 改成从 jsDelivr 加载后，站点产物里**一个字节都不剩**。
 - **安全**：`securityLevel: "strict"` + 产物过 `sanitizeSvgElement()`。
   `MermaidBlock.tsx` 的 `dangerouslySetInnerHTML` 是**全项目唯一一处**。
 - **流式**：`looksComplete()` 挡住半截语法，写完才渲染；不完整时显示代码块。
 - **仍待验证**：真机上的实际观感（流式时「代码→图」的切换是否突兀）还没人眼看过。
+
+### J1. **「mermaid 一张图都渲染不出来」——className 形态不匹配** ✅ 已修（2026-12-06）
+
+> 这是**线上真实发生**的故障，不是假想隐患。上线当天用户反馈
+> 「mermaid 仍然无法渲染」，表现是**一整块普通代码块，连降级提示都没有**。
+
+- **根因**：`Markdown.tsx` 的 `langLabelFrom()` 只认**数组**形式的 `className`：
+  ```ts
+  if (!Array.isArray(className)) return "";   // ← 字符串直接判「没标语言」
+  ```
+  - HAST 树上 `properties.className` 确实是**数组**（`["hljs","language-mermaid"]`），
+    单测跑的也是这条路径，所以一直是绿的；
+  - 但 **`react-markdown` 交给 React 组件 props 的是空格拼接的字符串**
+    （`"hljs language-mermaid"`）——**真实浏览器里走的是这条**；
+  - 于是 `pre` 拿到空 label，`label.toLowerCase() === "mermaid"` 永远不成立，
+    **`MermaidBlock` 从来没被渲染过一次**。连「这张图渲染不了」都不会出现，
+    因为根本没走到那个组件。
+- **为什么难查**：「显示成代码块」和「渲染失败降级成代码块」**用户可见表现完全一样**。
+  分不清这两者，就会一直往加载 / 安全 / 体积方向猜。用户补了一句
+  「代码块下面什么小字都没有」才把范围切到识别阶段。
+- **修法**：
+  1. `langLabelFrom` 同时接受数组和字符串两种形态（字符串按空白切）；
+  2. 逻辑从 `.tsx` 挪到纯 `.ts` 的 `codeLang.ts`——`node --experimental-strip-types`
+     跑不了 `.tsx`，放那边就**永远测不了**，这正是它当时没被测试覆盖的原因；
+  3. 加载失败和语法失败**分开报**（前者给重试按钮），不再统一说「渲染不了」。
+- **回归测试**：`tests/chat-mermaid.test.ts` 的
+  「🔒 langLabelFrom：className 有数组和字符串两种形态」5 条，
+  其中第 ② 条就是线上真实路径，改回去立刻红。
+- **教训**：**测试跑的是数据层（HAST），线上跑的是渲染层（React props），
+  两者形状可以不同。** 只测前者等于没测这条链路。
 
 ### 动手前的分析（保留作背景）
 

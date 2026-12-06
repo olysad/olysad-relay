@@ -160,6 +160,24 @@ export const chatCss = `
   font-size: 11.5px;
   color: #8b949e;
 }
+/* 加载失败时的重试按钮（2026-12-06）。和说明文字同一行，别太抢眼 */
+.ch-mermaid-retry {
+  margin: 8px 0 6px;
+  padding: 5px 12px;
+  min-height: 32px;
+  border: 1px solid #d8dee4;
+  border-radius: 8px;
+  background: #fff;
+  color: #1f2328;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.ch-mermaid-retry:hover { background: #f3f4f6; }
+.ch-mermaid-retry:focus-visible { outline: 2px solid #4a7dff; outline-offset: 2px; }
+/* 加载失败时源码块在 div 里，去掉 pre 自带的外边距 */
+.ch-mermaid-src pre { margin: 0; padding: 0; background: none; border: 0; }
 
 /* ---- 待发图片预览条（输入框上方，2026-12-06）----
    用户在发送前要能看清选了哪几张；放在输入框上方而不是下方，
@@ -364,6 +382,29 @@ export const chatCss = `
 
 /* 纯文本兜底（用户消息 / 超长回答退回纯文本时）：保换行、保空白 */
 .ch-plaintext { white-space: pre-wrap; }
+
+/* ---- 进度提示（2026-12-06）：联网搜索中 / 整理中 ----
+   显示在空气泡里，替换原来那个光标。要点：
+   - 一眼看出「它在干活」，不是卡住了；
+   - 不能太花哨，搜索可能要十几秒，动效太强会烦。 */
+.ch-progress {
+  display: inline-flex; align-items: center; gap: 8px;
+  color: #57606a; font-size: 14px;
+}
+/* 三个点轮流呼吸：比转圈轻，比静态文字有生命感 */
+.ch-progress-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #2f6feb; flex: none;
+  animation: ch-progress-pulse 1.2s ease-in-out infinite;
+}
+@keyframes ch-progress-pulse {
+  0%, 100% { opacity: .25; transform: scale(.85); }
+  50%      { opacity: 1;   transform: scale(1); }
+}
+/* 动效减弱偏好：不要呼吸，静态圆点 + 文案就够表达「在跑」 */
+@media (prefers-reduced-motion: reduce) {
+  .ch-progress-dot { animation: none; opacity: .8; }
+}
 
 /* ---- Markdown（E1）：块级标签分别排版，不用 pre-wrap 一把梭 ---- */
 .ch-md { overflow-wrap: anywhere; word-break: break-word; }

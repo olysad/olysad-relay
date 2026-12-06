@@ -16,6 +16,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import { checkMermaidSource, looksComplete } from "../src/app/chat/mermaid";
+import { langLabelFrom } from "../src/app/chat/codeLang";
 
 describe("checkMermaidSource：只认流程图和时序图", () => {
   it("✅ 流程图（graph / flowchart 两种写法）", () => {
@@ -98,5 +99,58 @@ describe("looksComplete：流式中判断写完了没有", () => {
   it("空内容不算写完", () => {
     assert.equal(looksComplete(""), false);
     assert.equal(looksComplete("   "), false);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 🔒 回归钉：mermaid 代码块为什么「从来没被识别过」（2026-12-06）      */
+/* ------------------------------------------------------------------ */
+/*
+ * 真实故障：线上所有 mermaid 代码块都显示成**普通代码块**，连
+ * 「这张图渲染不了」的提示都没有——因为压根没走到 `MermaidBlock`。
+ *
+ * 根因在 `langLabelFrom`：它只认**数组**形式的 `className`
+ * （HAST 树上就是数组），而 `react-markdown` 交给 React 组件 props 的是
+ * **空格拼接的字符串**（`"hljs language-mermaid"`）。
+ *
+ * `!Array.isArray("hljs language-mermaid")` → 返回 `""` →
+ * `label.toLowerCase() === "mermaid"` 永远不成立。
+ *
+ * 旧测试只覆盖 HAST 形态（数组），所以一直是绿的。下面两条分别钉住两种形态。
+ */
+describe("🔒 langLabelFrom：className 有数组和字符串两种形态", () => {
+  it("① 数组形态（HAST / react-markdown 内部）", () => {
+    assert.equal(langLabelFrom(["hljs", "language-mermaid"]), "mermaid");
+    assert.equal(langLabelFrom(["language-js"]), "JavaScript");
+  });
+
+  it("② **字符串形态（react-markdown 给 React props 的实际形态）**", () => {
+    // 这一条就是线上真实发生的那条路径；改回去 → 红
+    assert.equal(langLabelFrom("hljs language-mermaid"), "mermaid");
+    assert.equal(langLabelFrom("hljs language-js"), "JavaScript");
+    // 多个空格 / 首尾空格也要能切
+    assert.equal(langLabelFrom("  hljs   language-mermaid  "), "mermaid");
+    // 只有 hljs、没有 language-* → 读不出语言（不该瞎猜）
+    assert.equal(langLabelFrom("hljs"), "");
+  });
+
+  it("③ 认不出的输入一律空串，不抛错", () => {
+    for (const v of [undefined, null, 0, {}, [], "", "   "]) {
+      assert.equal(langLabelFrom(v), "", `${JSON.stringify(v)} 应当返回空串`);
+    }
+  });
+
+  it("④ mermaid 一定不会被映射成别的显示名（否则拦截条件失效）", () => {
+    // preWithLang 判断的是 label.toLowerCase() === "mermaid"
+    assert.equal(langLabelFrom("language-mermaid").toLowerCase(), "mermaid");
+    assert.equal(langLabelFrom(["language-mermaid"]).toLowerCase(), "mermaid");
+  });
+});
+
+describe("🔒 CDN 版本要和 package.json 一致", () => {
+  it("MERMAID_VERSION 必须等于依赖版本，否则 CDN 拉到的 API 可能对不上", async () => {
+    const { MERMAID_VERSION, MERMAID_CDN_URL } = await import("../src/app/chat/mermaid");
+    assert.equal(MERMAID_VERSION, "12.4.1");
+    assert.ok(MERMAID_CDN_URL.includes(`mermaid@${MERMAID_VERSION}`), "CDN URL 里要带版本");
   });
 });

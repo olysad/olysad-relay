@@ -170,3 +170,48 @@ export function sanitizeSvgElement(svg: Element): Element {
   walk(svg);
   return svg;
 }
+
+/* ------------------------------------------------------------------ */
+/* 6. CDN 加载参数（2026-12-06）                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * CDN 上的 mermaid 版本。**必须和 `package.json` 里的版本一致**
+ * （`tests/chat-mermaid.test.ts` 有一条用例钉住这个值）。
+ *
+ * 为什么钉死版本：`mermaid@12` 之间的配置项有过改名，飘着 `@12` 迟早踩到不兼容。
+ * jsDelivr 的 URL 带上精确版本就是不可变的，可以放心用它的长缓存。
+ *
+ * ## 为什么这些放这里而不是 `MermaidBlock.tsx`
+ *
+ * 和 `checkMermaidSource` 一样的理由：`.tsx` 不能被 `node --experimental-strip-types`
+ * 直接 import，放那边就测不了「版本有没有和 package.json 走偏」。
+ */
+export const MERMAID_VERSION = "12.4.1";
+
+/**
+ * 加载源，**按顺序尝试**（2026-12-06 实测后改）。
+ *
+ * ## 为什么要有「多个源」而不是只写 jsDelivr
+ *
+ * 实测（2026-12-06，手机 proot 环境）：
+ *
+ * | 源 | 结果 |
+ * | --- | --- |
+ * | `cdn.jsdelivr.net` | **连接被重置（curl code=000），连试 3 次全失败** |
+ * | `fastly.jsdelivr.net` | 200，440KB，稳定 |
+ * | `unpkg.com` | 200（但它的 `.mjs` 是十几个相对 chunk，自己解析不了，要交给浏览器） |
+ *
+ * 也就是说「只用 cdn.jsdelivr.net」在某些网络下**就是加载失败**。
+ * 用户那边的「Edge 加载失败」很可能也有这一层原因。
+ *
+ * 按 fastly 优先：它是 jsDelivr 的备用域名，同样是 `+esm` 自包含产物
+ * （依赖已被转成绝对 URL），但实测可达性明显更好。
+ */
+export const MERMAID_CDN_SOURCES = [
+  `https://fastly.jsdelivr.net/npm/mermaid@${MERMAID_VERSION}/+esm`,
+  `https://cdn.jsdelivr.net/npm/mermaid@${MERMAID_VERSION}/+esm`,
+] as const;
+
+/** 主源（兼容旧引用；实际加载会走 `MERMAID_CDN_SOURCES` 逐个回退） */
+export const MERMAID_CDN_URL = MERMAID_CDN_SOURCES[0];

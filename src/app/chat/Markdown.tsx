@@ -9,6 +9,8 @@ import "katex/dist/katex.min.css";
 // 只从门面取，不碰 markdownPipeline 的内部实现（见那边的 markdownRenderer 注释）
 import { markdownRenderer } from "./markdownPipeline";
 import { MermaidBlock } from "./MermaidBlock";
+// 语言标记解析挪到了纯 .ts 文件（能从 Node 直接单测），见 codeLang.ts 的说明
+import { langLabelFrom } from "./codeLang";
 
 /**
  * 对话气泡里的 **Markdown 渲染 + 代码高亮**（TECH-DEBT E1）。
@@ -99,68 +101,6 @@ const components: Components = {
     );
   },
 };
-
-/** 人看的语言名：`js` → `JavaScript`，没有映射就用原样（小写） */
-const LANG_LABEL: Record<string, string> = {
-  js: "JavaScript",
-  javascript: "JavaScript",
-  ts: "TypeScript",
-  typescript: "TypeScript",
-  py: "Python",
-  python: "Python",
-  sh: "Shell",
-  bash: "Bash",
-  zsh: "Zsh",
-  json: "JSON",
-  jsonc: "JSON",
-  html: "HTML",
-  xml: "XML",
-  css: "CSS",
-  scss: "SCSS",
-  sql: "SQL",
-  go: "Go",
-  golang: "Go",
-  rust: "Rust",
-  rs: "Rust",
-  java: "Java",
-  kt: "Kotlin",
-  kotlin: "Kotlin",
-  c: "C",
-  cpp: "C++",
-  "c++": "C++",
-  cs: "C#",
-  csharp: "C#",
-  rb: "Ruby",
-  ruby: "Ruby",
-  yml: "YAML",
-  yaml: "YAML",
-  md: "Markdown",
-  markdown: "Markdown",
-  diff: "Diff",
-  ini: "INI",
-  toml: "TOML",
-  dockerfile: "Dockerfile",
-  vue: "Vue",
-};
-
-/**
- * 从 `<pre>` 下的 `<code>` 里读出语言标记，给人看的标签。
- *
- * 返回空串表示「没标语言 / 标了不认识的语言」——**那时不显示右上角的角标**，
- * 因为标一个错的语言名比不标更误导。
- */
-export function langLabelFrom(className: unknown): string {
-  if (!Array.isArray(className)) return "";
-  for (const raw of className) {
-    const v = String(raw);
-    if (v.startsWith("language-")) {
-      const name = v.slice("language-".length).toLowerCase();
-      if (!name) return "";
-      return LANG_LABEL[name] ?? name.slice(0, 12);
-    }
-  }
-  return "";
-}
 
 /**
  * 代码块的一层包装：右上角标语言名，`pre` 本身可横向滚动（样式在 `styles.ts`）。
