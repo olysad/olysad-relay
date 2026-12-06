@@ -685,6 +685,12 @@ https://afdian.com/order/create?user_id=<创作者user_id>
 - [ ] 端到端：付款时**改小金额**（付一半）→ 到账 = 目标本金 × 实付/应付（向下取整 4 位，不超过本金）
 - [ ] 端到端：取消一笔已支付订单 → 被拒（变 `credited`）
 - [ ] 端到端：付款后**不点**「我已支付」，等订单超 24h 变 `expired` 再点「我已支付（补查）」→ 能补入账
+- [x] **「测试连接」按钮修好（2026-12-06）**：之前点它报
+      `{"ec":400003,"em":"params was not valid json string","data":{"explain":"params must be json string"}}`。
+      根因是 `pingAfdian()` 传了**空的 params `{}`**，而 ping 接口要求 params 里必须有 `user_id`。
+      那句报错文案极具误导性——看着像 JSON 序列化坏了，实际是「内容缺字段」。
+      修完实测返回 `{"ok":true,"ec":200}`。
+      **凭据和签名本身一直没问题**，真正的查单链路（`query-order`）也没受影响。
 - [ ] 爱发电创作者认证（认证后做 Webhook，可去掉「点按钮」这一步）
 
 > 👉 **本文件末尾那 4 项未实测的端到端场景，已登记为

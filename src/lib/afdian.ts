@@ -116,14 +116,34 @@ interface AfdianEnvelope<T> {
  * md5(token + "params" + params + "ts" + ts + "user_id" + user_id)，
  * 服务端会拿请求体里的 params 原样重算，多一次 JSON.stringify 可能改键序/空格导致验签失败。
  */
-async function postOpenApi<T>(path: string, params: Record<string, unknown>): Promise<AfdianEnvelope<T>> {
+async function postOpenApi<T>(
+  path: string,
+  params: Record<string, unknown>,
+  /**
+   * 可选的 params 后处理器：拿到已读取的配置，返回要真正发出去的 params。
+   *
+   * 2026-12-06 加。原因是 **ping 接口要求 params 里必须带 `user_id`**：
+   * 传 `{}` 会被爱发电回 `ec:400003 "params was not valid json string"`
+   * （`data.explain` 写着 "params must be json string"）。那句话**极具误导性**——
+   * 看着像 JSON 序列化坏了，其实是「内容不合法，缺 user_id」。
+   * 实测 `{"user_id": "..."}` 立刻回 `ec:200 "pong"`。
+   *
+   * 而 `user_id` 在 `postOpenApi` 内部才读得到（`getAfdianSettings()`），
+   * 所以只能在这里回调给调用方补，而不是让调用方自己去读一遍配置拼参数。
+   */
+  buildParams?: (settings: { userId: string; token: string }) => Record<string, unknown>,
+): Promise<AfdianEnvelope<T>> {
   const settings = await getAfdianSettings();
   if (!settings.userId || !settings.token) {
     // 错误信息里带 "afdian" 是给调用方做可识别判断用的（未配置 ≠ 查单失败）
     throw new Error("afdian 未配置：缺少创作者 user_id 或 API Token（管理员可在后台「收费管理」里补）");
   }
   const ts = Math.floor(Date.now() / 1000);
-  const paramsJson = JSON.stringify(params);
+  const finalParams = buildParams
+    ? buildParams({ userId: settings.userId, token: settings.token })
+    : params;
+  // ⚠️ 签名和请求体必须用**同一个**字符串（见函数头注释），所以只 stringify 一次
+  const paramsJson = JSON.stringify(finalParams);
   const body = {
     user_id: settings.userId,
     params: paramsJson,
@@ -205,7 +225,20 @@ export async function queryOrders(params: { page?: number; outTradeNo?: string }
  */
 export async function pingAfdian(): Promise<{ ok: boolean; ec?: number; em?: string }> {
   try {
-    const env = await postOpenApi<unknown>("ping", {});
+    /*
+     * ⚠️ params 里**必须带 `user_id`**（2026-12-06 修）。
+     *
+     * 以前传的是 `{}`，爱发电回：
+     *   {"ec":400003,"em":"params was not valid json string",
+     *    "data":{"explain":"params must be json string"}}
+     * 后台「测试连接」就显示这句话。但它不是在说序列化坏了，
+     * 而是在说**内容里没有它要的字段**。实测补上 user_id 后立刻 `ec:200 em:"pong"`。
+     *
+     * 用户当时配的凭据本身是好的，签名也对——只有这一个按钮走错分支。
+     */
+    const env = await postOpenApi<unknown>("ping", {}, (settings) => ({
+      user_id: settings.userId,
+    }));
     if (env.ec === 200) return { ok: true, ec: env.ec };
     return { ok: false, ec: env.ec, em: env.em || "签名或凭据不正确" };
   } catch (e) {

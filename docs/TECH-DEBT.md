@@ -55,6 +55,7 @@
 | [E3](#e3) | 网页对话不能删单条 / 不能多开 | 🟡 中 | ✅ 已修 |
 | [E4](#e4) | `/chat` 的体积闸门在 `content-length` 缺失时仍会读满 | ⚪ 低 | ✅ 不修（有意保留） |
 | [F1](#f1) | 爱发电 4 项端到端场景未实测 | 🟡 中 | ⏳ 待修 |
+| [F2](#f2) | 「测试连接」恒报 `params was not valid json string` | 🟡 中 | ✅ 已修 |
 | [H1–H9](#h1) | 联网搜索 + 图片审查后遗留（9 条） | 🟡 中 | 见 H 节 |
 | [I1](#i1) | **push 不触发部署，线上停在旧版** | 🔴 高 | ⏳ 待修 |
 | [I2](#i2) | 联网搜索 Key 未配到生产 | 🟡 中 | ⏳ 待办 |
@@ -545,6 +546,24 @@
 - [ ] 爱发电创作者认证（认证后做 Webhook，可去掉「点按钮」这一步）
 
 明细：[AFDIAN.md](AFDIAN.md)。
+
+### F2. 「测试连接」按钮恒报 `params was not valid json string` ✅ 已修（2026-12-06）
+
+- **现象**：管理员在后台点「收费管理 → 爱发电充值 → 测试连接」，稳定报
+  `{"ec":400003,"em":"params was not valid json string","data":{"explain":"params must be json string"}}`。
+- **根因**：`pingAfdian()` 调 `postOpenApi("ping", {})` —— **params 是空对象**。
+  爱发电 ping 接口要求 params 里必须有 `user_id`。
+- **为什么难查**：那句报错**文案本身在误导**。代码明明 `JSON.stringify` 过了，
+  「was not valid json string」看着像序列化坏了，实际是「内容里缺它要的字段」。
+  真正的线索是响应里的 `data.explain: "params must be json string"`——
+  一起看才明白是「params 这个位置要给一段**含有 user_id 的** JSON 字符串」。
+- **验证**：补上 `{"user_id": "..."}` 后立刻 `ec:200, em:"pong"`。
+  **用户的凭据和签名一直是对的**，只有这一个按钮走错分支；
+  真正的查单链路（`query-order`，params 是 `{page:1}`）**不受影响**。
+- **修法**：`postOpenApi` 加一个可选的 `buildParams` 回调（`user_id` 在它内部才读得到），
+  `pingAfdian` 用它补上 `user_id`。签名和请求体仍然只用**同一个** `paramsJson`（函数头那条硬约束）。
+- **回归测试**：`tests/afdian.test.ts` 的「🔒 pingAfdian 的 params 必须带 user_id」。
+  因为 `pingAfdian` 会真连爱发电 + 读 Supabase，单测不能真调，所以用源码断言钉住调用形状。
 
 ---
 

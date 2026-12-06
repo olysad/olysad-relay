@@ -230,3 +230,46 @@ describe("proRateUsd：按实付/应付比例折算到账本金", () => {
     assert.equal(proRateUsd(10, 79.2, NaN), 0);
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* 🔒 ping 的 params 里必须带 user_id（2026-12-06 真实故障）             */
+/* ------------------------------------------------------------------ */
+/*
+ * 真实故障：后台「测试连接」按钮报
+ *   {"ec":400003,"em":"params was not valid json string",
+ *    "data":{"explain":"params must be json string"}}
+ *
+ * 根因：`pingAfdian()` 调 `postOpenApi("ping", {})` —— params 是**空对象**。
+ * 爱发电 ping 接口要求 params 里必须有 `user_id`，传空就被拒。
+ *
+ * 那句话极具误导性：看着像 JSON 序列化坏了（我们明明 stringify 过），
+ * 实际是「内容里缺它要的字段」。实测补上 user_id 立刻 `ec:200 em:"pong"`。
+ *
+ * 用户当时凭据和签名都是对的，只有这一个按钮走错分支。
+ *
+ * ## 为什么用源码断言而不是真调用
+ *
+ * `pingAfdian()` 会真连爱发电 + 读 Supabase（见本文件头），单测里不能调。
+ * 所以改成读源码断言调用形状——丑但有效：这几行错了立刻红。
+ */
+describe("🔒 pingAfdian 的 params 必须带 user_id", () => {
+  it("源码里 ping 调用带上了 user_id，而不是空对象", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const src = await readFile(new URL("../src/lib/afdian.ts", import.meta.url), "utf8");
+    // 取出 pingAfdian 函数体（从 export async function pingAfdian 到下一个顶层 export）
+    const start = src.indexOf("export async function pingAfdian");
+    assert.ok(start > 0, "找不到 pingAfdian，函数是不是改名了？");
+    const rest = src.slice(start);
+    const end = rest.indexOf("\n}\n");
+    const body = rest.slice(0, end > 0 ? end : undefined);
+
+    assert.match(body, /postOpenApi[^(]*\(\s*"ping"/, "应当调用 postOpenApi(\"ping\", ...)");
+    // 关键：必须出现 user_id，且**不能**是光秃秃的空对象
+    assert.match(body, /user_id/, "params 里必须带 user_id（否则 ec:400003）");
+    assert.doesNotMatch(
+      body,
+      /postOpenApi[^(]*\(\s*"ping"\s*,\s*\{\s*\}\s*\)/,
+      "不能传空 params —— 那正是 2026-12-06 那次故障的写法",
+    );
+  });
+});
