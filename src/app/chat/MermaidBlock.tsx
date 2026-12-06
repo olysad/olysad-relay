@@ -37,7 +37,7 @@
  *    模型输出是不可信输入，`Markdown.tsx` 文件头那条禁令同样适用于这里。
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   MERMAID_CDN_SOURCES,
   checkMermaidSource,

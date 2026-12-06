@@ -173,6 +173,60 @@ async function readJson(res: Response): Promise<unknown> {
 }
 
 /* ------------------------------------------------------------------ */
+/* 带超时的 fetch（2026-12-06 晚加）                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 首屏那几个请求的超时时间。
+ *
+ * 手机 4G 下正常几十毫秒到两三秒，20 秒已经很宽裕；再久就是真的挂了。
+ */
+export const BOOT_FETCH_TIMEOUT_MS = 20_000;
+
+/**
+ * **带超时的 fetch**。
+ *
+ * ## 为什么必须有超时（这是「页面卡在加载中」的根因，2026-12-06）
+ *
+ * 用户实测：Edge 里打开 `/chat` 一直停在「加载中…」，X 浏览器正常。
+ *
+ * 排查结论：`fetchModels()` / `fetchQuota()` 的 `fetch` **没有设超时**。
+ * 移动网络（尤其经过运营商 NAT / 代理）偶尔会出现「TCP 连接建立了，
+ * 但响应永远不来」——`fetch` 这时**既不 resolve 也不 reject**，会一直挂。
+ *
+ * 于是 `loadModels` 里的 `await fetchModels()` 永不返回，`phase` 永远停在
+ * `loading`，整页就是那句「加载中…」。**用户只能干等，没有任何出路。**
+ *
+ * ⚠️ 注意这**不是**「慢」的问题：慢会在几秒后返回；挂住是永远不返回。
+ * 用 `AbortSignal.timeout()` 兜住，让最坏情况变成「20 秒后显示错误 + 重试」，
+ * 而不是「永远转圈」。
+ */
+export async function withTimeout<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  ms: number = BOOT_FETCH_TIMEOUT_MS,
+): Promise<T> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    return await run(ctl.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Response> {
+  return withTimeout((signal) => fetch(url, { ...init, signal }));
+}
+
+/** 把 fetch 的异常翻译成一句人话（超时和网络错误要分开说） */
+function bootNetworkMessage(e: unknown): string {
+  if (e instanceof DOMException && e.name === "AbortError") {
+    return "请求超时了，检查一下网络再试";
+  }
+  return "网络错误，检查一下连接再试";
+}
+
+/* ------------------------------------------------------------------ */
 /* 模型清单                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -185,14 +239,15 @@ async function readJson(res: Response): Promise<unknown> {
 export async function fetchModels(): Promise<ModelsInfo> {
   let res: Response;
   try {
-    res = await fetch("/api/me/models", {
+    res = await fetchWithTimeout("/api/me/models", {
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
       headers: { accept: "application/json" },
     });
-  } catch {
-    throw new Error("网络错误，检查一下连接再试");
+  } catch (e) {
+    // 超时和网络错误分开说：前者是「网络挂了」，后者可能只是慢了一拍
+    throw new Error(bootNetworkMessage(e));
   }
 
   if (res.status === 401) throw new UnauthorizedError();
@@ -233,14 +288,14 @@ function num(v: unknown): number {
 export async function fetchQuota(): Promise<QuotaInfo> {
   let res: Response;
   try {
-    res = await fetch("/api/me/quota", {
+    res = await fetchWithTimeout("/api/me/quota", {
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
       headers: { accept: "application/json" },
     });
-  } catch {
-    throw new Error("网络错误，检查一下连接再试");
+  } catch (e) {
+    throw new Error(bootNetworkMessage(e));
   }
 
   if (res.status === 401) throw new UnauthorizedError();
