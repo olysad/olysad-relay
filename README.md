@@ -34,10 +34,10 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 | 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
 | 查审计日志 / 加审计动作 | [docs/AUDIT.md](docs/AUDIT.md) |
 | **充值 / 订单 / 爱发电** | [docs/AFDIAN.md](docs/AFDIAN.md)（V1 已实施并实付验证） |
-| **看以后想做成什么样（未实施）** | [docs/future/](docs/future/)（天一支付已放弃；兑换码规划；爱发电 Webhook 设想在 [docs/AFDIAN.md](docs/AFDIAN.md) 文末） |
+| **看以后想做成什么样（未实施）** | [docs/future/](docs/future/)（天一支付已放弃；兑换码规划；网页对话图片存 R2 是草案；爱发电 Webhook 设想在 [docs/AFDIAN.md](docs/AFDIAN.md) 文末） |
 | **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
 | 搞懂代码结构、模块依赖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| **看已知技术债 / 打算重构** | [docs/ARCHITECTURE.md 的「2026-12-05 全局审查留下的技术债」](docs/ARCHITECTURE.md#2026-12-05-全局审查留下的技术债)（另有安全类在 [SECURITY.md](docs/SECURITY.md) 的已知局限、计费类在 [BILLING.md](docs/BILLING.md) 的已知局限） |
+| **看已知技术债 / 打算重构** | **[docs/TECH-DEBT.md](docs/TECH-DEBT.md)**（全项目技术债的唯一汇总处，「修没修」只以它为准） |
 | 动手前扫一眼别踩已知的坑 | [docs/PITFALLS.md](docs/PITFALLS.md) |
 
 ## 它做什么
@@ -92,6 +92,10 @@ README 只讲到「怎么跑起来」。细节都在 `docs/` 里，按你要改�
 - **Vercel Hobby 函数上限 5 分钟**：转发路由 `maxDuration = 300`（`vercel.json` 和
   `src/app/[...path]/route.ts` 两处都写了），内部 `fetch` 上游的超时是 290 秒——
   留 10 秒给记账和回包。正常 LLM 调用远到不了，接特别慢的模型要留意。
+- **网页对话 `/chat` 的图片不落库**：用户发的图只在当前页面内存里，落库的只有
+  `[N 张图片]` 一行字。重新打开会话看不到图，模型也看不到（追问历史图片它答不上来）。
+  方案见 [docs/future/R2-CHAT-IMAGES.md](docs/future/R2-CHAT-IMAGES.md)，
+  技术债见 [docs/TECH-DEBT.md 的 H0](docs/TECH-DEBT.md#h0)。
 
 ## 调用方式
 

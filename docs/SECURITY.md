@@ -216,7 +216,7 @@ API 路径不传，沿用老规则 `keyId != null ? relay:key:<id> : relay:globa
 
 | 能力 | 调用方只能说 | 服务端做什么 |
 | --- | --- | --- |
-| 图片 | `content` 里放 `{type:"image_url"}` | 严格白名单：只收 `data:` base64、只认 png/jpeg/webp/gif、单张 4MB、每条 4 张、每次 6 张；**拒绝远程 URL**（SSRF 面） |
+| 图片 | `content` 里放 `{type:"image_url"}` | 严格白名单：只收 `data:` base64、只认 png/jpeg/webp/gif、单张 4MB、每条 4 张、每次 6 张；**拒绝远程 URL**（SSRF 面）。**图片目前不落库**，历史里只剩占位文字（[TECH-DEBT H0](TECH-DEBT.md#h0)） |
 | 联网 | `webSearch: true` | 工具定义、工具名、搜索执行**全在服务端**，有每日次数闸门 |
 
 **仍然一律拒绝的字段**（`guard.ts` 的 `FORBIDDEN_TOP_LEVEL_FIELDS`）：
@@ -244,8 +244,19 @@ API 路径不传，沿用老规则 `keyId != null ? relay:key:<id> : relay:globa
 
 ### 对话内容存在浏览器 localStorage：一个已知的、待修的边界不一致（2026-12-05）
 
+> **2026-12-06 进展**：对话正文已经搬到服务端 `relay_chats` / `relay_chat_messages`
+> （V2），本节描述 localStorage 的那部分**已不再适用**，保留作历史分析。
+> **仍然适用的只有最后两条「必须守住」**——它们对新加的图片存储同样有效。
+
 > 👉 **已登记为 [TECH-DEBT.md 的 A3](TECH-DEBT.md#a3)**（含服务端建表设计）。
 > 本节保留安全视角的分析，**修没修以 TECH-DEBT.md 为准**。
+
+> 🖼️ **图片的现状（2026-12-06 核实）**：图片**完全不落库、也不落任何存储**——
+> 浏览器只把 base64 放在**内存**里（没有写 localStorage，A3 之后历史已全部走服务端），
+> 落库的只有 `[N 张图片]` 这行字。所以本节「不要再给本地存储加敏感内容」那条**没有被违反**；
+> 但要改成 R2 存储时，必须同时解决三个新边界，方案写在
+> [future/R2-CHAT-IMAGES.md](future/R2-CHAT-IMAGES.md)：桶不公开、读图走鉴权代理、
+> 删会话要连对象一起删。
 
 **这是目前安全模型里最自相矛盾的一处，先记下来，别再扩大它。**
 
