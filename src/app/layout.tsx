@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import SiteShell from "./_components/SiteShell";
+import { ChunkReloadGuard } from "./_components/ChunkReloadGuard";
 
 /*
  * 根布局只做三件事：中文 lang、全局重置、给页面套上站点外壳（左上角菜单 + 侧边栏）。
@@ -51,6 +52,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body>
         <SiteShell>{children}</SiteShell>
+        {/* 部署后旧页面自愈：资源加载失败时自动刷新一次，见组件文件头 */}
+        <ChunkReloadGuard />
       </body>
     </html>
   );
