@@ -22,6 +22,7 @@ import {
   type ChatMessage,
 } from "./sse";
 import { Markdown } from "./Markdown";
+import { IMAGE_ACCEPT, IMAGE_MAX_PER_MESSAGE, fileToDataUri } from "./images";
 import { MESSAGE_MAX_CHARS } from "../../lib/chatLimits";
 
 /**
@@ -220,6 +221,20 @@ export default function ChatClient({ username }: Props) {
   const [live, setLive] = useState<Live | null>(null);
   const [opening, setOpening] = useState(false);
   const [input, setInput] = useState("");
+  /**
+   * 这一轮待发送的图片（2026-12-06），存的是已经处理好、可以直接发的 data URI。
+   *
+   * 为什么不在发送那一刻才处理：压缩是异步且可能要重编码的，放在点击「发送」时做
+   * 会让用户多等好几百毫秒，而且失败时那一轮已经开始了。选完立刻处理，
+   * 用户看到缩略图就已经知道「这张能发」。
+   */
+  const [pendingImages, setPendingImages] = useState<string[]>([]);
+  /** 选图正在处理（压缩中），用来禁用按钮防止连点 */
+  const [pickingImage, setPickingImage] = useState(false);
+  /** 选图失败的原因，显示在输入区上方，下一次选图 / 发送时清掉 */
+  const [imageError, setImageError] = useState<string | null>(null);
+  /** 隐藏的 <input type="file">：按钮点它，系统相册 / 拍照面板由浏览器弹 */
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState(false);
   /** 这一轮的提示（裁掉了 / 没存上 / 删除结果）。下一轮开始时清掉 */
   const [notice, setNotice] = useState<SendNotice | null>(null);
@@ -477,6 +492,40 @@ export default function ChatClient({ username }: Props) {
   /* ③ 模型选择（A6 记忆）                                                */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * 选图 → 压缩 → 放进待发列表（2026-12-06）。
+   *
+   * 三件事都在这里做完，用户点「发送」时就不用再等：
+   *   1. 逐个文件转成 data URI（`images.ts`，超 4MB 会自动压缩）；
+   *   2. 超过每条上限的**直接不进列表**，并告诉用户被跳过了几张；
+   *   3. 任何一个文件失败都**不中断整批**——能发几张先发几张，失败原因合并成一句提示。
+   *
+   * 为什么失败不中断：用户一次选了 3 张，其中 1 张是损坏的，不该让另外 2 张也白选。
+   */
+  const onPickImages = useCallback(async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setImageError(null);
+    setPickingImage(true);
+    try {
+      const picked: string[] = [];
+      const errors: string[] = [];
+      for (const file of Array.from(files)) {
+        // 到上限就停，剩下的明确告诉用户「没选上」，而不是悄悄丢掉
+        if (pendingImages.length + picked.length >= IMAGE_MAX_PER_MESSAGE) {
+          errors.push(`一条消息最多 ${IMAGE_MAX_PER_MESSAGE} 张图，多出的部分没有添加`);
+          break;
+        }
+        const r = await fileToDataUri(file);
+        if (r.ok) picked.push(r.dataUri);
+        else errors.push(r.message);
+      }
+      if (picked.length > 0) setPendingImages((prev) => [...prev, ...picked]);
+      if (errors.length > 0) setImageError([...new Set(errors)].join("；"));
+    } finally {
+      setPickingImage(false);
+    }
+  }, [pendingImages.length]);
+
   const onPickModel = useCallback((next: string) => {
     setModel(next);
     // 记住它。写不进去就算了（隐私模式），不影响本次对话
@@ -523,7 +572,12 @@ export default function ChatClient({ username }: Props) {
   /* ------------------------------------------------------------------ */
 
   /** 用户这一句能不能发出去。注意 `model === ""` 在 loading 阶段为真，天然把发送也挡住 */
-  const canSend = phase === "ready" && !busy && !opening && input.trim() !== "" && model !== "";
+  /*
+   * 能发送的条件：有文字**或**有图片（2026-12-06）。
+   * 「只发一张图不写字」是合法用法——后端对空文本的图片消息是放行的。
+   */
+  const canSend =
+    phase === "ready" && !busy && !opening && (input.trim() !== "" || pendingImages.length > 0) && model !== "";
 
   const submit = useCallback(async () => {
     if (!canSend) return;
@@ -535,16 +589,32 @@ export default function ChatClient({ username }: Props) {
       return;
     }
 
-    // 这一刻的上下文：界面上已有的对话 + 这次用户说的
+    /*
+     * 这一刻的上下文：界面上已有的对话 + 这次用户说的。
+     *
+     * 本轮新选的图挂在**最后那条 user 消息**上，历史里已有的图由
+     * `buildOutgoing` 自己从 messages 里带出来（追问「这张图里还有什么」时要用）。
+     */
     const outgoing = buildOutgoing(messages, text);
+    if (pendingImages.length > 0) {
+      outgoing[outgoing.length - 1] = {
+        ...outgoing[outgoing.length - 1]!,
+        images: pendingImages,
+      };
+    }
     // 当前会话 id（第一轮可能是 null：那就省略 chatId，让后端新建）
     const sendingChatId = chatIdRef.current;
     // 这一轮是不是这段对话的第一句（决定标题要不要立刻更新）
     const isFirstRound = messages.length === 0;
     const modelAtSend = model;
 
-    // 界面：用户那句追加进去，流式回答单独放在 `live`（不进 messages 数组）
-    setMessages([...messages, { role: "user", content: text }]);
+    // 界面：用户那句追加进去（带图，气泡里要显示出来），流式回答单独放在 `live`
+    setMessages([
+      ...messages,
+      { role: "user", content: text, ...(pendingImages.length > 0 ? { images: pendingImages } : {}) },
+    ]);
+    setPendingImages([]);
+    setImageError(null);
     setLive({ text: "" });
     setInput("");
     setError(null);
@@ -810,7 +880,10 @@ export default function ChatClient({ username }: Props) {
   /* ------------------------------------------------------------------ */
 
   /** 消息列表渲染用的小对象：只把真正会变的字段传下去，便于 `memo` 生效 */
-  const rendered = useMemo(() => messages.map((m) => ({ role: m.role, content: m.content })), [messages]);
+  const rendered = useMemo(
+    () => messages.map((m) => ({ role: m.role, content: m.content, images: m.images })),
+    [messages],
+  );
 
   /* ---- 首屏加载中：下拉框**不能**先渲染默认值（A6） ---- */
   if (phase === "loading") {
@@ -925,6 +998,7 @@ export default function ChatClient({ username }: Props) {
                 key={i}
                 role={m.role}
                 content={m.content}
+                images={m.images}
                 note={errHere}
                 streaming={false}
               />
@@ -940,6 +1014,45 @@ export default function ChatClient({ username }: Props) {
 
       {/* ───── 输入区：模型选择 + 额度在输入框**下面**（拇指够得着的地方） ───── */}
       <div className="ch-composer">
+        {/*
+          隐藏的文件选择器 + 待发图片预览条（2026-12-06）。
+          预览条在输入框**上方**：用户发之前要能看清自己选了哪几张，
+          放在下面会被键盘挡住。
+        */}
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept={IMAGE_ACCEPT}
+          multiple
+          hidden
+          onChange={(e) => {
+            void onPickImages(e.target.files);
+            // 清空 value：否则连续选同一张图不会触发 change
+            e.target.value = "";
+          }}
+        />
+
+        {(pendingImages.length > 0 || imageError) && (
+          <div className="ch-attach">
+            {pendingImages.map((src, i) => (
+              <div className="ch-thumb" key={i}>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={src} alt={`待发送图片 ${i + 1}`} />
+                <button
+                  type="button"
+                  className="ch-thumb-x"
+                  onClick={() => setPendingImages((prev) => prev.filter((_, j) => j !== i))}
+                  aria-label={`移除第 ${i + 1} 张图片`}
+                  title="移除"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            {imageError && <span className="ch-attach-err">{imageError}</span>}
+          </div>
+        )}
+
         <div className="ch-row">
           <textarea
             ref={inputRef}
@@ -1068,10 +1181,24 @@ export default function ChatClient({ username }: Props) {
                   3) 历史消息渲染要处理带图的 user 消息。
                   后端校验（格式 / 单张 4MB / 每条 4 张 / 本次 6 张）已经就位，不用动。
                 */}
-                <button type="button" className="ch-feat" disabled title="前端选图还没做">
+                <button
+                  type="button"
+                  className={"ch-feat" + (pendingImages.length > 0 ? " on" : "")}
+                  onClick={() => imageInputRef.current?.click()}
+                  disabled={busy || pickingImage}
+                  title={
+                    pendingImages.length > 0
+                      ? `已选 ${pendingImages.length} 张，可以继续添加`
+                      : "从相册选图或拍照"
+                  }
+                >
                   <ImageIcon />
-                  <span>上传图片</span>
-                  <em>即将开放</em>
+                  <span>{pickingImage ? "处理中…" : "上传图片"}</span>
+                  <em>
+                    {pendingImages.length > 0
+                      ? `${pendingImages.length}/${IMAGE_MAX_PER_MESSAGE}`
+                      : "添加"}
+                  </em>
                 </button>
                 {/*
                   联网：**已接通**。点一下切换这一轮是否带 `webSearch`，
@@ -1206,13 +1333,15 @@ function countRounds(list: { role: string }[]): number {
 interface BubbleProps {
   role: ChatMessage["role"];
   content: string;
+  /** 用户消息带的图片（data URI）。assistant 永远没有 */
+  images?: string[];
   /** 这一条要显示的错误（只在最后一条 assistant 上可能出现） */
   note: ErrorNote | null;
   /** 是不是「正在生成」的那一条（显示光标） */
   streaming: boolean;
 }
 
-function MessageBubbleImpl({ role, content, note, streaming }: BubbleProps) {
+function MessageBubbleImpl({ role, content, note, streaming, images }: BubbleProps) {
   const isAssistant = role === "assistant";
   // 失败且没有内容：气泡里直接显示错误；有内容就只在下面加一句
   const showErrorBubble = Boolean(note) && !content;
@@ -1228,6 +1357,20 @@ function MessageBubbleImpl({ role, content, note, streaming }: BubbleProps) {
         </div>
       ) : (
         <>
+          {/*
+            用户消息的图片（2026-12-06）。
+            用 data URI 直接当 img src：不需要额外请求、不需要对象 URL，
+            也就没有「URL 什么时候 revoke」这类泄漏点。
+            `alt` 写成「第 N 张图片」而不是空串——读屏用户也要知道这里有图。
+          */}
+          {images && images.length > 0 && (
+            <div className="ch-bubble-imgs">
+              {images.map((src, i) => (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img key={i} src={src} alt={`图片 ${i + 1}`} className="ch-bubble-img" />
+              ))}
+            </div>
+          )}
           {content && (
             <div className="ch-bubble">
               {/* 只渲染 assistant 的 Markdown；用户输入保持纯文本（E1 第 4 个坑） */}
@@ -1267,8 +1410,23 @@ const MessageBubble = memo(
     a.content === b.content &&
     a.streaming === b.streaming &&
     a.note?.text === b.note?.text &&
-    a.note?.needOrders === b.note?.needOrders,
+    a.note?.needOrders === b.note?.needOrders &&
+    /*
+     * images 也要比（2026-12-06）。漏了它 = 带图的消息永远停在旧图
+     * 或一直不显示——memo 会认为 props 没变。数组内容浅比即可：
+     * data URI 是不可变字符串，同一张图永远同一个值。
+     */
+    sameImages(a.images, b.images),
 );
+
+/** 两个图片数组是不是同一批（都空也算相同） */
+function sameImages(a?: string[], b?: string[]): boolean {
+  const x = a ?? [];
+  const y = b ?? [];
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+  return true;
+}
 
 /** 402 专用：「去充值」入口。上面那句解释完全来自后端的 detail，这里只给出路 */
 function OrdersLink() {

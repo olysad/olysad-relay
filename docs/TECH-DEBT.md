@@ -56,6 +56,9 @@
 | [E4](#e4) | `/chat` 的体积闸门在 `content-length` 缺失时仍会读满 | ⚪ 低 | ✅ 不修（有意保留） |
 | [F1](#f1) | 爱发电 4 项端到端场景未实测 | 🟡 中 | ⏳ 待修 |
 | [H1–H9](#h1) | 联网搜索 + 图片审查后遗留（9 条） | 🟡 中 | 见 H 节 |
+| [I1](#i1) | **push 不触发部署，线上停在旧版** | 🔴 高 | ⏳ 待修 |
+| [I2](#i2) | 联网搜索 Key 未配到生产 | 🟡 中 | ⏳ 待办 |
+| [J](#j1) | **规划：Mermaid 图表渲染** | 🟡 中 | 📋 规划中 |
 
 > 严重度：🔴 高 = 会影响钱 / 安全 / 用户直接用不了；🟡 中 = 会难受或埋雷；
 > ⚪ 低 = 代码组织 / 可维护性。
@@ -657,6 +660,103 @@
   `result__a` 命中 0 次。现行实现是 DeepSeek Search。
 - **保留原因**：站长明确决定先留着对照。**不要再写新的调用方**。
   教训已进 [PITFALLS.md](PITFALLS.md)：「网页抓取型搜索源会被反爬挡掉」。
+
+---
+
+## I. 部署链路（2026-12-06 发现的阻塞项）
+
+<a id="i1"></a>
+### I1. 仓库 push 不触发部署，线上会一直停在旧版本 🔴 高 ⏳ 待修
+
+- **现象（2026-12-06 实测）**：`8ab962a` 已推到 `origin/main`，
+  GitHub Actions 的 typecheck / test / build **全部 success**，
+  但线上 `olysad-relay.site` 仍是**上一个版本**：
+  - 线上 `layout-128f191288c88c09.js` ≠ 本地构建的 `layout-8dd636eb1052a3d6.js`；
+  - 线上新 chunk `/app/chat/page-2a5284567fded5cf.js` → **404**；
+  - GitHub API 查 `/deployments` → **0 条**。
+- **原因**：仓库里**没有任何自动部署配置**——
+  `.github/workflows/ci.yml` 文件头明确写着「只做检查……**不含任何部署步骤**」，
+  本地也没有 `.vercel` 项目关联。所以 Vercel 很可能**没有连这个 GitHub 仓库**，
+  或者连了但没开自动部署。
+- **后果**：`git push` 成功 ≠ 上线。**这是最容易被误判成「改好了」的地方**——
+  代码、测试、CI 全绿，用户看到的却还是老页面。
+- **修法（二选一）**：
+  1. 在 Vercel 项目设置里关联本仓库并开启 Production 分支自动部署；
+  2. 或在 CI 里加上 `vercel deploy --prod`（需要 `VERCEL_TOKEN` 等 secrets）。
+- **在那之前的操作约定**：部署要么在 Vercel 后台手动点，要么用 CLI。
+  **每次「改完了」都要用这条命令确认真的上线了**：
+  ```bash
+  # 线上产物 hash 必须和本地 build 出来的一致
+  curl -s https://olysad-relay.site/ | grep -oE 'layout-[a-z0-9]+\.js' | head -1
+  ls .next/static/chunks/app/ | grep layout
+  ```
+
+<a id="i2"></a>
+### I2. 联网搜索 Key 还没配到生产 🟡 中 ⏳ 待办
+
+- 代码从 `relay_settings.web_search_key` 读（加密存储）。
+  **没配时用户点联网会明确看到「暂未开放」**（fail-closed，不是 bug）。
+- 配法：`/admin` →「网站设置」→「联网搜索」填 Key → 保存。
+  本地那份在 `secrets/websearch.key`，**不要把内容贴进聊天或提交进仓库**。
+
+---
+
+## J. 规划中：Mermaid 图表渲染（2026-12-06 用户提出，**尚未开始**）
+
+> 目标：assistant 回答里的 ` ```mermaid ` 代码块渲染成真正的图，而不是一段代码。
+
+<a id="j1"></a>
+### 现状与可复用的既有范式
+
+- **代码在** `src/app/chat/markdownPipeline.ts`（纯 TS，零 React 依赖，被测试直接跑）
+  + `src/app/chat/Markdown.tsx`（只负责把管线接到 React）。
+- **已有的同类先例是 KaTeX**（`remark-math` + `rehype-katex`），它把这套「特殊块」
+  做得很完整，**mermaid 应当照抄这个结构**，而不是另起一套：
+
+  | 环节 | KaTeX 现在怎么做 | mermaid 对应做法 |
+  | --- | --- | --- |
+  | 识别 | remark 插件识别 `$…$` | 识别 ```` ```mermaid ```` 代码块（`pre > code.language-mermaid`） |
+  | 渲染 | rehype-katex 在**服务端/解析期**转成 HTML | 必须在**客户端**跑（mermaid 依赖 DOM 和大量代码） |
+  | 安全 | sanitize 白名单放行 `katex-*` 类名 | 不能放行 mermaid 产出的 SVG（见下） |
+
+<a id="j2"></a>
+### 必须先想清楚的四个难点（按风险排）
+
+1. **体积**（最要命）：`mermaid` 压缩后仍有 ~1MB+，是 `/chat` 首包的数倍。
+   **必须动态 `import()` 且只在真的出现 mermaid 块时才加载**，
+   否则没画图的用户也得等它。已在 `Markdown.tsx` 里用动态 import 跳过下载的先例
+   （`fetchChatsForStart` 那段）。
+
+2. **安全**：mermaid 会生成 SVG，而 SVG **可以带脚本和外链**。
+   - KaTeX 现在的做法是「解析期生成 HTML + sanitize 白名单」，这对 mermaid **不适用**
+     （它要在浏览器里生成，sanitize 得在生成之后再做一次）；
+   - 必须开 `securityLevel: "strict"`（禁 HTML 标签、禁点击回调）；
+   - 生成后的 SVG **仍然要过一遍 sanitize**，只放行 mermaid 自己的元素与属性。
+   - 模型的输出是**不可信输入**（这条是 `Markdown.tsx` 文件头写死的禁令）。
+
+3. **流式**：`mermaid` 语法是**逐字增长**的，没写全时 `render()` 会抛错。
+   必须「语法看起来完整的块才渲染」，没写完就继续显示代码块
+   ——否则流式过程中会连续报错、闪一堆错误占位。
+
+4. **渲染时机与性能**：每帧重渲染 mermaid 会明显掉帧。
+   应只在块内容**稳定后**渲染（参照 A4 的 rAF 合并思路），并把结果缓存起来。
+
+<a id="j3"></a>
+### 建议的落地步骤
+
+1. `npm i mermaid`（精确版本，项目所有依赖都是精确版本）；
+2. **先只做「识别 + 惰性加载链路」**：识别 `language-mermaid` 块、动态加载、
+   语法不完整时降级成代码块——**不接真实渲染**，先确认体积与流式行为；
+3. 接 `mermaid.render()`，`securityLevel: "strict"`，结果过 sanitize；
+4. 补测试：识别逻辑、语法不完整的降级、sanitize 白名单是否放行了不该放的元素；
+5. 文档同步 `CHAT-UI.md` 的 Markdown 一节。
+
+<a id="j4"></a>
+### 前置条件
+
+- **必须先解决 [I1](#i1)**（当前 push 不部署，改了也上不去）；
+- 建议**先手工在真机上验一遍**流式时 mermaid 块的表现再动手——
+  这类「渲染器 + 流式」的组合，纸面设计容易漏掉实际的抖动观感。
 
 ---
 

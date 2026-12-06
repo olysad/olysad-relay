@@ -30,6 +30,7 @@
  * - `messages` 不再是「全量重发」：现在是**这一轮**的消息（用户刚说的那句 + 需要的上下文由
  *   服务端按 `chatId` 自己拼），前端只负责把「用户这一句」和「界面上已有的对话」发出去。
  */
+import { buildContent } from "./images";
 import {
   SSELineParser,
   describeFailure,
@@ -497,6 +498,17 @@ export async function sendMessage(opts: SendOptions): Promise<SendResult> {
   const cleaned: ChatMessage[] = [];
   for (const m of messages) {
     if (m.role !== "user" && m.role !== "assistant" && m.role !== "system") continue;
+    // 带图的消息：文字 + 图片块拼成上游要的形状（2026-12-06）
+    if (m.role === "user" && m.images && m.images.length > 0) {
+      cleaned.push({
+        role: "user",
+        content: buildContent(
+          typeof m.content === "string" ? clampContent(m.content) : "",
+          m.images,
+        ) as unknown as string,
+      });
+      continue;
+    }
     /*
      * ⚠️ 2026-12-06：**数组 content（带图片）不能再被静默丢弃**。
      *

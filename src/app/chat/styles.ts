@@ -119,6 +119,59 @@ export const chatCss = `
   flex: none; font-size: 12px; font-weight: 400; color: #656d76;
 }
 
+/* ---- 待发图片预览条（输入框上方，2026-12-06）----
+   用户在发送前要能看清选了哪几张；放在输入框上方而不是下方，
+   是因为手机键盘弹出时下方的元素会被挡住。 */
+.ch-attach {
+  display: flex; align-items: center; gap: 8px;
+  margin-bottom: 8px;
+  overflow-x: auto;
+  /* 横向滚动不显示滚动条，免得在输入框上方多一条灰线 */
+  scrollbar-width: none;
+}
+.ch-attach::-webkit-scrollbar { display: none; }
+
+.ch-thumb {
+  position: relative; flex: none;
+  width: 56px; height: 56px;
+  border-radius: 10px; overflow: hidden;
+  background: #f6f8fa; border: 1px solid #e5e8ec;
+}
+.ch-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* 缩略图右上角的移除键：44px 热区做不到（图才 56px），给 24px + 足够对比度 */
+.ch-thumb-x {
+  position: absolute; top: 2px; right: 2px;
+  width: 22px; height: 22px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 50%;
+  background: rgba(31, 35, 40, .72); color: #fff;
+  font-size: 15px; line-height: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.ch-thumb-x:hover { background: rgba(31, 35, 40, .9); }
+
+/* 选图失败的原因：不弹窗打断，挂在预览条同一行 */
+.ch-attach-err {
+  flex: 0 0 auto; font-size: 12px; color: #cf222e;
+  max-width: 60%; line-height: 1.4;
+}
+
+/* ---- 气泡里的图片（用户消息）---- */
+.ch-bubble-imgs {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+.ch-bubble-img {
+  max-width: 180px; max-height: 180px;
+  border-radius: 10px; object-fit: cover;
+  display: block;
+  /* 图片压在气泡外侧，和气泡同样的边距感 */
+  border: 1px solid #e5e8ec;
+}
+
 /* ---- 「+」展开的吸底面板 ----
    在 .ch-composer 内部、底栏上方；不用 fixed 遮罩，键盘弹出时自然跟着输入区走。 */
 .ch-sheet {

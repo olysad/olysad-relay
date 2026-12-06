@@ -45,6 +45,16 @@ import { chatTitleFrom, MESSAGE_MAX_CHARS } from "../../lib/chatLimits";
 export interface ChatMessage {
   role: "user" | "assistant" | "system";
   content: string;
+  /**
+   * 这条消息带的图片（2026-12-06）。
+   *
+   * 存的是 `data:image/...;base64,...` 形式的完整 URI——**和发给上游的完全一样**，
+   * 不另外做缩略图缓存：一张图在内存里两三种形态，迟早会有一处忘了同步。
+   * 气泡渲染直接用它当 `<img src>`（data URI 不需要额外请求）。
+   *
+   * 只有用户消息会有；assistant 永远不带。
+   */
+  images?: string[];
 }
 
 /**
@@ -849,7 +859,15 @@ export function buildOutgoing(history: ChatMessage[], text: string): ChatMessage
   for (const m of history) {
     if (m.role === "system") continue;
     if (typeof m.content !== "string" || m.content === "") continue;
-    out.push({ role: m.role, content: m.content });
+    /*
+     * 历史里的图片要一起带上（2026-12-06）：用户上一轮发了图，下一轮追问
+     * 「这张图里还有什么」时，上游必须还能看到那张图，否则它会答非所问。
+     * 只把 images 挂回消息对象，真正拼成 `[{type:"text"},{type:"image_url"}]`
+     * 在 `api.ts` 的 sendMessage 里做（那里才需要形状）。
+     */
+    const item: ChatMessage = { role: m.role, content: m.content };
+    if (m.images && m.images.length > 0 && m.role === "user") item.images = m.images;
+    out.push(item);
   }
   out.push({ role: "user", content: text });
   return out;
