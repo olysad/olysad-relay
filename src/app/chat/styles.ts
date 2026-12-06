@@ -119,6 +119,48 @@ export const chatCss = `
   flex: none; font-size: 12px; font-weight: 400; color: #656d76;
 }
 
+/* ---- Mermaid 图（2026-12-06）----
+   渲染成功时是一段 SVG（已过白名单清理），失败 / 流式中显示源码。 */
+.ch-mermaid {
+  /* 图可能在气泡里比气泡宽：横向滚动，别撑破布局 */
+  overflow-x: auto;
+  margin: 8px 0;
+  /* 白色底 + 细边框，和 .ch-md pre 的观感一致 */
+  background: #fff;
+  border: 1px solid #e5e8ec;
+  border-radius: 8px;
+  padding: 10px;
+}
+.ch-mermaid svg {
+  /* mermaid 会给 SVG 写固定 max-width，这里放开让它在窄屏上缩小 */
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+/* 渲染不了 / 还在写：按代码块显示 */
+.ch-mermaid-src {
+  /* 复用代码块的样子，但不套 ch-code-lang 角标 */
+  margin: 8px 0;
+  padding: 10px 12px;
+  background: #f6f8fa;
+  border: 1px solid #e5e8ec;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre;
+}
+.ch-mermaid-bad {
+  display: block;
+  margin-top: 6px;
+  font-family: system-ui, sans-serif;
+  font-size: 11.5px;
+  color: #8b949e;
+}
+
 /* ---- 待发图片预览条（输入框上方，2026-12-06）----
    用户在发送前要能看清选了哪几张；放在输入框上方而不是下方，
    是因为手机键盘弹出时下方的元素会被挡住。 */

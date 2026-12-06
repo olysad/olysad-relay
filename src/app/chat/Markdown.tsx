@@ -8,6 +8,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import "katex/dist/katex.min.css";
 // 只从门面取，不碰 markdownPipeline 的内部实现（见那边的 markdownRenderer 注释）
 import { markdownRenderer } from "./markdownPipeline";
+import { MermaidBlock } from "./MermaidBlock";
 
 /**
  * 对话气泡里的 **Markdown 渲染 + 代码高亮**（TECH-DEBT E1）。
@@ -170,15 +171,41 @@ export function langLabelFrom(className: unknown): string {
  *
  * 如果读不出语言就不渲染角标——宁可简单一点，也不要标错。
  */
-function preWithLang(props: React.HTMLAttributes<HTMLPreElement>) {
+function makePre(streaming: boolean) {
+  return function preWithLang(props: React.HTMLAttributes<HTMLPreElement>) {
   const { children, ...rest } = props;
   const label = readLangLabel(children);
+
+  /*
+   * mermaid 块拦截（2026-12-06）。
+   *
+   * 只拦「语言标记是 mermaid」的代码块，且**只拦我们支持的两种图**——
+   * `MermaidBlock` 内部会再判一次，判断不出来就安静地当普通代码块显示。
+   * 这里先取源码：`react-markdown` 把围栏内容放进 `<code>` 的 children。
+   */
+  if (label.toLowerCase() === "mermaid") {
+    const src = readCodeText(children);
+    if (src) return <MermaidBlock source={src} streaming={streaming} />;
+  }
+
   return (
     <pre {...rest} data-lang={label || undefined}>
       {label && <span className="ch-code-lang">{label}</span>}
       {children}
     </pre>
   );
+  };
+}
+
+/** 把 `<pre><code>` 里的纯文本取出来（高亮之后是元素树，需要递归拼） */
+function readCodeText(node: React.ReactNode): string {
+  if (typeof node === "string") return node;
+  if (Array.isArray(node)) return node.map(readCodeText).join("");
+  if (node && typeof node === "object" && "props" in node) {
+    const props = (node as { props?: { children?: React.ReactNode } }).props;
+    return readCodeText(props?.children);
+  }
+  return "";
 }
 
 /** 从 `<pre>` 的 children 里找出那个 `<code>` 的语言标签 */
@@ -194,7 +221,14 @@ function readLangLabel(children: React.ReactNode): string {
   return "";
 }
 
-const componentsWithCode: Components = { ...components, pre: preWithLang };
+/*
+ * 带代码块包装的组件表。**按 streaming 缓存两份**：
+ * 每帧新建对象会让 react-markdown 认为组件变了、整棵树重渲染。
+ */
+const preFinal = makePre(false);
+const preStreaming = makePre(true);
+const componentsFinal: Components = { ...components, pre: preFinal };
+const componentsStreaming: Components = { ...components, pre: preStreaming };
 
 /**
  * ⚠️ `remarkPlugins` / `rehypePlugins` **必须是模块级常量**，不能写成内联数组字面量。
@@ -274,7 +308,7 @@ const Settled = memo(function SettledImpl({ source, final }: { source: string; f
       rehypePlugins={REHYDE_PLUGINS}
       // 和测试管线一致：GFM 表格 / 删除线 / 自动链接
       remarkPlugins={REMARK_PLUGIN_LIST}
-      components={componentsWithCode}
+      components={final ? componentsFinal : componentsStreaming}
       // 源文里的原始 HTML 直接丢弃，不解析、不显示
       skipHtml
     >

@@ -11,7 +11,8 @@
 >
 > - **对话存在服务端**，按账号归属，换设备能接着聊（[TECH-DEBT A3](TECH-DEBT.md#a3)）；
 > - **多会话**：会话列表、新建、切换都在站点抽屉里；删除是**硬删**（[E3](TECH-DEBT.md#e3)）；
-> - **Markdown 渲染 + 代码高亮 + 数学公式（KaTeX）**，只渲 assistant 消息（[E1](TECH-DEBT.md#e1)）；
+> - **Markdown 渲染 + 代码高亮 + 数学公式（KaTeX）+ Mermaid 图**，只渲 assistant 消息（[E1](TECH-DEBT.md#e1)）；
+>   Mermaid 只支持流程图和时序图，按需加载（首包 +4KB），实现见 [TECH-DEBT J](TECH-DEBT.md#j0)；
 > - **模型选择会被记住**，刷新不再静默打回第一个（[A6](TECH-DEBT.md#a6)）；
 > - **流式不卡、也有逐字效果**：增量按帧合并（[A4](TECH-DEBT.md#a4)），再按帧匀速吐出（打字机）；
 > - **上下文有上限**：最多 40 条 / 4 万字符，裁了会告诉用户（[E2](TECH-DEBT.md#e2)，部分修）；

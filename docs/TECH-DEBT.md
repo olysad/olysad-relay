@@ -701,11 +701,27 @@
 
 ---
 
-## J. 规划中：Mermaid 图表渲染（2026-12-06 用户提出，**尚未开始**）
+## J. Mermaid 图表渲染（2026-12-06 **已实现**，只支持流程图和时序图）
 
-> 目标：assistant 回答里的 ` ```mermaid ` 代码块渲染成真正的图，而不是一段代码。
+> 下面的「现状」一节是**动手前**写的分析，留着说明当时的取舍；
+> 实际落地结果见 J0。
 
 <a id="j1"></a>
+<a id="j0"></a>
+### J0. 落地结果（2026-12-06）
+
+- **文件**：`src/app/chat/mermaid.ts`（纯判断：识别 / 流式判定 / SVG 白名单，15 条测试）
+  + `src/app/chat/MermaidBlock.tsx`（渲染，动态 import）。
+- **体积实测**：首包 `/chat` 293kB → **297kB**（+4KB）；
+  mermaid 实现在异步 chunk `619.*.js`（312KB 未压缩 / ~90KB gzip），
+  **只在真的出现图时才下载**。这是「能不能放心上」的决定性数据。
+- **安全**：`securityLevel: "strict"` + 产物过 `sanitizeSvgElement()`。
+  `MermaidBlock.tsx` 的 `dangerouslySetInnerHTML` 是**全项目唯一一处**。
+- **流式**：`looksComplete()` 挡住半截语法，写完才渲染；不完整时显示代码块。
+- **仍待验证**：真机上的实际观感（流式时「代码→图」的切换是否突兀）还没人眼看过。
+
+### 动手前的分析（保留作背景）
+
 ### 现状与可复用的既有范式
 
 - **代码在** `src/app/chat/markdownPipeline.ts`（纯 TS，零 React 依赖，被测试直接跑）
