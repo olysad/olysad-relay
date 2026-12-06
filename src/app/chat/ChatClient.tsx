@@ -622,7 +622,22 @@ export default function ChatClient({ username }: Props) {
     ]);
     setPendingImages([]);
     setImageError(null);
-    setLive({ text: "" });
+    /*
+     * 联网时**立刻**显示进度提示，不等服务端（2026-12-06 晚修）。
+     *
+     * ⚠️ 这里踩过一个坑：第一版只靠服务端在流里插入 `progress` 帧。
+     * 但服务端的搜索循环是同步 await 的，那些帧只能**攒齐后和正文一起发**——
+     * 浏览器拿到时搜索早就结束了，前端虽然按顺序先 setProgress 再 setText，
+     * 两次 setState 落在同一个微任务里被 React 批处理合并，**用户什么动效都看不到**。
+     *
+     * 现在的做法：**点发送的这一刻就先把提示挂上去**。
+     *   - 开了联网 → 「正在联网搜索中…」；
+     *   - 没开联网 → 不发提示（普通问答首字很快，一直转圈反而干扰）。
+     *
+     * 服务端后来的进度帧仍然有效：会把它更新成「第 N 轮」。
+     * 正文一到就清掉（见下面的 onDelta）。
+     */
+    setLive({ text: "", ...(webSearch ? { progress: "正在联网搜索中…" } : {}) });
     setInput("");
     setError(null);
     setNotice(null);
@@ -699,7 +714,18 @@ export default function ChatClient({ username }: Props) {
          * 正文一来就清掉（见下面 onDelta）。
          */
         onProgress: (text) => {
-          setLive((prev) => (prev ? { ...prev, progress: text } : { text: "", progress: text }));
+          setLive((prev) => {
+            if (!prev) return { text: "", progress: text };
+            /*
+             * **已经出字了就不再显示进度**（2026-12-06 晚加的保护）。
+             *
+             * 联网可能有多个搜索轮次，如果第二轮之后又来了进度帧，
+             * 而正文已经吐出一部分，这时把「正在搜索」盖上去会让用户
+             * 以为回答被打断了。正文一旦开始，进度就永远不再回来。
+             */
+            if (prev.text) return prev;
+            return { ...prev, progress: text };
+          });
         },
         onDelta: (piece) => {
           streamed += piece;
