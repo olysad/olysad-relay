@@ -949,9 +949,10 @@
      旅程图改走原生 `<text>`；
   2. **sanitize 兜底**：foreignObject **换不出坐标就删掉**，不再硬塞一个原点 `<text>`。
      宁可少几个字（`.ch-mermaid` 里还剩方框和布局），也不要整张图废掉。
-- **⚠️ 别用 `"tspan"`**：它同样不产出 foreignObject，但那个分支会给标签**硬编码
-  `fill="#fff"`**（实测 `text.task fill="#fff"`），`theme: "default"` 是浅底，白字基本看不见。
-  `"old"` 不写 fill，靠 `.task-type-N` / `.section-type-N` 的类名继承主题色——视觉正确。
+- **⚠️ 别用 `"tspan"`**：它同样不产出 foreignObject，但那个分支会给标签写
+  `fill=<sectionColours>`（默认 `["#fff"]`；实测 `text.task fill="#fff"`），
+  `theme: "default"` 是浅底，白字基本看不见。`"old"` 不写 fill，靠
+  `.task-type-N` / `.section-type-N` 的类名继承主题色——视觉正确。
 - **验证**：`tests/chat-mermaid.test.ts` 新增「🔒 旅程图文字不能糊在左上角」4 条：
   ① `MERMAID_CONFIG.journey.textPlacement === "old"`（删掉 / 改 fo / 改 tspan 全红）；
   ② sanitize 遇到无坐标 foreignObject 必须删掉，且不留下没有定位属性的 `<text>`；
@@ -959,6 +960,13 @@
   另用 Playwright + 真实 mermaid 12.4.1 端到端核对：修复前所有 `<text>` **没有任何定位属性**
   （截图里全部叠在左上角），修复后 `foreignObject` 0 个、`text.task` 3 个，
   标签分散在各自方框内（如「起床」`(163,116)`、「刷牙」`(319,116)`）。
+  顺带实测白名单里其余 12 种图：**只有 journey 会产出 foreignObject**，
+  timeline / gantt / pie / mindmap / quadrant 全为 0，没有同类隐患。
+  - 独立复核（另一家模型只读审 diff）补了三条测试强度缺口，都已修并验证：
+    坐标断言从「有属性就算过」改成钉住具体值 `(325,75)`；补 `<switch>` 包裹的真实层级用例
+    （钉住 `closest("g")` 不能被改回 `parentElement`）；`x/y/width/height` 非数字时
+    不再写 NaN 进属性。这四条变异（`/2`→`*2`、漏加半宽、closest→parentElement、去掉 NaN 防护）
+    现在都会红。
 - **教训**：**「关掉了全局开关」不等于「这套逻辑对所有图生效」。** 每种图有自己的
   标签实现，配完要看产物结构验证，别只看 `getConfig()` 读出来对不对（J3 已经栽过一次）。
 

@@ -240,6 +240,11 @@ describe("🔒 旅程图文字不能糊在左上角", () => {
     // 完全没坐标的那个必须被删掉，而不是变成不留定位属性的 <text>
     assert.equal(texts.length, 1, `只该留下有坐标的那一个，实际 ${texts.length} 个`);
     assert.equal(texts[0]!.textContent, "早上");
+    // 🔒 坐标要真的算出盒子中心，不是「有属性就算过」：
+    //    foreignObject x=150 y=50 w=350 h=50 → 中心 (325, 75)
+    //    漏加半宽半高 / 把 /2 写成 *2 都必须红
+    assert.equal(texts[0]!.getAttribute("x"), "325");
+    assert.equal(texts[0]!.getAttribute("y"), "75");
   });
 
   it("③ transform 路径照旧工作：父 g 有 translate 时文字按 transform 放回去", () => {
@@ -251,6 +256,31 @@ describe("🔒 旅程图文字不能糊在左上角", () => {
     assert.equal(texts.length, 1);
     assert.equal(texts[0]!.textContent, "节点", "文字要保留");
     assert.equal(texts[0]!.getAttribute("transform"), "translate(10,20)");
+  });
+
+  it("⑤ 父级是 <switch> 时也要顺着往上找到 <g> 的 transform（journey / timeline 的真实结构）", () => {
+    // mermaid 的 fo 标签层级是 g > switch > foreignObject：父节点是 switch 且自己
+    // 没有 transform，用 parentElement 会取不到 g 上的定位。改回 parentElement → 红。
+    const doc = miniDom(
+      `<svg><g transform="translate(8,9)"><switch><foreignObject><div>任务</div></foreignObject></switch></g></svg>`,
+    );
+    sanitizeSvgElement(doc.documentElement as unknown as Element);
+    const texts = collect(doc.documentElement, "text");
+    assert.equal(texts.length, 1);
+    assert.equal(texts[0]!.textContent, "任务");
+    assert.equal(texts[0]!.getAttribute("transform"), "translate(8,9)");
+    // 有 transform 时不该再画蛇添足写 x/y
+    assert.equal(texts[0]!.getAttribute("x"), null);
+  });
+
+  it("⑥ 坐标属性非数字时不写 NaN（NaN 会让文字落回原点）", () => {
+    const doc = miniDom(`<svg><g><foreignObject x="10" y="20" width="auto" height="bad"></foreignObject></g></svg>`);
+    (doc.documentElement.children[0]!.children[0] as MiniEl).textContent = "坏值";
+    sanitizeSvgElement(doc.documentElement as unknown as Element);
+    const texts = collect(doc.documentElement, "text");
+    assert.equal(texts.length, 1, "有 x/y 就该保留文字");
+    assert.equal(texts[0]!.getAttribute("x"), "10", "宽度读不出来时按 0 算，不能是 NaN");
+    assert.equal(texts[0]!.getAttribute("y"), "20", "高度读不出来时按 0 算，不能是 NaN");
   });
 
   it("④ 安全清理照旧：script / 事件属性 / javascript: 链接", () => {

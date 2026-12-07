@@ -276,9 +276,17 @@ export function sanitizeSvgElement(svg: Element): Element {
     if (transform) {
       t.setAttribute("transform", transform);
     } else {
-      // 只有 x / y：加半宽半高，把文字挪到盒子中心
-      t.setAttribute("x", String(Number(x ?? 0) + Number(el.getAttribute("width") ?? 0) / 2));
-      t.setAttribute("y", String(Number(y ?? 0) + Number(el.getAttribute("height") ?? 0) / 2));
+      /*
+       * 只有 x / y：加半宽半高，把文字挪到盒子中心。
+       * ⚠️ 不能用裸 `Number(getAttribute(...))`：属性**存在但不是数字**（如 `width="auto"`）
+       * 会得到 NaN，写进 SVG 属性后文字又落回原点。非有限数一律当 0。
+       */
+      const num = (name: string): number => {
+        const n = Number(el.getAttribute(name));
+        return Number.isFinite(n) ? n : 0;
+      };
+      t.setAttribute("x", String(num("x") + num("width") / 2));
+      t.setAttribute("y", String(num("y") + num("height") / 2));
     }
     t.textContent = text;
     el.replaceWith(t);
@@ -336,8 +344,9 @@ export function sanitizeSvgElement(svg: Element): Element {
  *   - `journey.textPlacement: "old"`：旅程图**不看** `htmlLabels`（TECH-DEBT J4），
  *     默认 `"fo"` 时它的文字位置藏在 div 的表格布局里，剥壳后全糊在左上角。
  *     ⚠️ **必须是 `"old"`，不能用 `"tspan"`**：两者都不产出 foreignObject，
- *     但 `"tspan"` 分支会给标签硬编码 `fill="#fff"`（白字配浅底，
- *     `theme: "default"` 下基本看不见），而 `"old"` 不写 fill、靠类名继承主题色。
+ *     但 `"tspan"` 分支会给标签写上 `fill=<sectionColours>`（默认 `["#fff"]`，
+ *     `theme: "default"` 下是浅底白字，基本看不见），而 `"old"` 不写 fill、
+ *     靠类名继承主题色。
  *   - `startOnLoad: false`：图在聊天里是静态内容，由我们显式 `render()`；
  *   - `fontFamily: "inherit"`：mermaid 要求显式给值，字体会跟着 SVG 走。
  */
