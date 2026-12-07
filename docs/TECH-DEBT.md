@@ -60,7 +60,7 @@
 | [H1–H9](#h1) | 联网搜索 + 图片审查后遗留（9 条） | 🟡 中 | 见 H 节 |
 | [I1](#i1) | **push 不触发部署，靠手动发布维持**（2026-12-06 复查：线上是最新版，但自动部署仍未开） | 🔴 高 | ⏳ 待修 |
 | [I2](#i2) | 联网搜索 Key 未配到生产 | 🟡 中 | ⏳ 待办 |
-| [J](#j1) | Mermaid 图表渲染 | 🟡 中 | ✅ 已修（见 [J1](#j1) 的事故记录） |
+| [J](#j1) | Mermaid 图表渲染（J1 className 形态 / J2 foreignObject 被删 / J3 `+esm` 构建不认 `htmlLabels`） | 🟡 中 | ✅ 已修（见 [J1](#j1) / [J2](#j2) / [J3](#j3)） |
 | [K1](#k1) | 本轮新发的图没有体积闸门（6×4MB 可超 30MB 上限） | 🟡 中 | ⏳ 待修 |
 | [K2](#k2) | `trimHistory` 对图片按固定 2000 字符折算（低估两千多倍） | 🟡 中 | ⏳ 待修 |
 | [K3](#k3) | **上游间歇性丢图**：图发出去了但模型说看不到，且失败是静默的 | 🟡 中 | ⏳ 待修 |
@@ -819,6 +819,7 @@
 - **教训**：**测试跑的是数据层（HAST），线上跑的是渲染层（React props），
   两者形状可以不同。** 只测前者等于没测这条链路。
 
+<a id="j2"></a>
 ### J2. **「流程图方框里一个字都没有」——`<foreignObject>` 被 sanitize 连壳带字删掉** ✅ 已修（2026-12-07）
 
 > 线上真实反馈（用户截图）：**方框、箭头、布局全对，框里全是空白**；
@@ -836,6 +837,8 @@
   - ⚠️ 写法：12.4.1 里 `flowchart.htmlLabels` **已废弃**（控制台有 `ConfigWarning`），
     生效的是**顶层** `htmlLabels`。`node_modules/mermaid/dist/` 的
     `getEffectiveHtmlLabels` 可查证（`config.htmlLabels ?? config.flowchart?.htmlLabels ?? true`）。
+  - 🔴 **⚠️ 这一版修法其实没修好线上 —— 见 J3。** 配置传进去了、`console` 里读得到
+    `htmlLabels: false`，线上 SVG 仍然是 `<foreignObject>`。J3 才是真根因。
 - **同轮扩展**：支持类型从「流程图 + 时序图」扩到 13 种白名单
   （类图 / 状态图 / ER / 饼图 / 甘特 / 旅程 / 思维导图 / 时间线 / 四象限 /
   需求图 / Git 图），见 `src/app/chat/mermaid.ts` 文件头的表。
@@ -843,6 +846,44 @@
   真机观感仍需人眼确认（本地 jsdom 跑不了 mermaid 的 `getBBox` 布局）。
 - **教训**：**sanitize 的白名单是按「能执行代码」设计的，但删掉的元素可能承载内容。**
   删之前先问一句：这元素里有没有用户想看的文字？
+
+<a id="j3"></a>
+### J3. **「改了 `htmlLabels` 还是白框」——jsDelivr `+esm` 构建不认这个配置** ✅ 已修（2026-12-07）
+
+> 用户明确要求「给个准数，到底是库的问题还是别的问题」。查清了：**是这个 CDN 构建的问题。**
+
+- **现象**：J2 的 `htmlLabels: false` 推送上线后，用户反馈流程图 / 类图 / 状态图**仍然没文字**；
+  时序图和饼图正常。
+- **线上取证（Playwright 真实登录 `test` + 拦截 `DOMParser`）**：
+  - 线上 bundle 里确实是 `initialize({securityLevel:"strict",htmlLabels:!1,...})`；
+  - 页面里 `mermaidAPI.getConfig()` 读出来 `htmlLabels: false`（**配置真的生效了**）；
+  - 但 `sanitizeSvgElement()` **之前**的原始 SVG 里仍是
+    `<foreignObject><div><span class="nodeLabel"><p>开始</p></span></div></foreignObject>`；
+  - sanitize 之后 `foreignObject` 归零、文字也归零。
+- **对照实验（同版本 12.4.1、同一句配置）**：
+
+  | 加载方式 | `getConfig().htmlLabels` | render 出的标签 |
+  | --- | --- | --- |
+  | `dist/mermaid.esm.min.mjs` | `false` | 原生 `<text>` ×4 ✅ |
+  | `+esm`（线上当时用的） | `false` | `<foreignObject>` ×2 ❌ |
+
+  **`+esm` 是 jsDelivr 的转译构建：配置读得出来，渲染时不认。** 换 `fontFamily` / 写法
+  / `initialize` 次数都不影响（A/B/C/D 四种写法全试过，全是 `foreignObject`）。
+- **修法（两层，缺一不可）**：
+  1. **换加载源**：`MERMAID_CDN_SOURCES` 首选 `dist/mermaid.esm.min.mjs`
+     （fastly → cdn 各一条），`+esm` 降为最后兜底；
+  2. **`sanitizeSvgElement()` 剥壳不连坐**：遇到 `<foreignObject>` 不再整个删，
+     而是取其中 `textContent`（自动丢掉全部 HTML 标签）转成原生 `<text>` 放回原位。
+     这样即使以后回落到 `+esm`、或某个图类型仍走 foreignObject，**文字也不会丢**。
+- **验证**：`tests/chat-mermaid.test.ts` 新增「首选源必须是 dist/，且排在 `+esm` 前面」
+  （把源改回 `+esm` 立即红）；剥壳逻辑用 Playwright 实跑真实 `+esm` 产物验证：
+  剥壳前 `foreignObject` 4 个、`<text>` 0 个 → 剥壳后 `<text>` 4 个（内容「是/开始/判断/结束」），
+  `<span>` / `<div>` 归零。
+- **教训（两条）**：
+  1. **测的构建必须和线上跑的是同一个。** 第一次做对照实验时我用了 `dist/`，
+     而线上用的是 `+esm`，同一句配置在两者结果相反，差点把「库没问题」写进结论。
+  2. **配置类修复只能解决「配置生效」这一层；内容丢失类问题的兜底应该放在
+     自己的代码里**（这里就是 sanitize），不要指望第三方库的内部实现。
 
 ### 动手前的分析（保留作背景）
 
@@ -859,7 +900,6 @@
   | 渲染 | rehype-katex 在**服务端/解析期**转成 HTML | 必须在**客户端**跑（mermaid 依赖 DOM 和大量代码） |
   | 安全 | sanitize 白名单放行 `katex-*` 类名 | 不能放行 mermaid 产出的 SVG（见下） |
 
-<a id="j2"></a>
 ### 必须先想清楚的四个难点（按风险排）
 
 1. **体积**（最要命）：`mermaid` 压缩后仍有 ~1MB+，是 `/chat` 首包的数倍。
@@ -881,7 +921,6 @@
 4. **渲染时机与性能**：每帧重渲染 mermaid 会明显掉帧。
    应只在块内容**稳定后**渲染（参照 A4 的 rAF 合并思路），并把结果缓存起来。
 
-<a id="j3"></a>
 ### 建议的落地步骤
 
 1. `npm i mermaid`（精确版本，项目所有依赖都是精确版本）；

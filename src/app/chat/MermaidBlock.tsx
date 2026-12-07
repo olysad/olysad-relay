@@ -81,8 +81,12 @@ let renderChain: Promise<unknown> = Promise.resolve();
  *      **不会往 `window` 上挂任何东西**（实测 `grep window.mermaid` 命中 0），
  *      script 跑完拿不到对象；
  *   3. **`import(url)` 直接传绝对 URL** ✅ —— 浏览器的模块解析器以该 URL 为 base，
- *      `/npm/...` 被解析成 `https://fastly.jsdelivr.net/npm/...`，正确。
+ *      `dist/mermaid.esm.min.mjs` 里的相对 chunk 被解析成同 CDN 域下的绝对 URL，正确。
  *      这是我们采用的方案。
+ *
+ * ⚠️ 2026-12-07 起首选源是 `dist/` 而不是 `+esm`（`+esm` 的 `htmlLabels` 不生效，
+ * 见 `mermaid.ts` 的 `MERMAID_CDN_SOURCES` 注释）；上面 1 / 2 两条说的 `+esm`
+ * 特性只在兜底源上还成立。
  *
  * 超时：`import()` 不接受 AbortSignal，所以用 `Promise.race` 兜一个计时器。
  * 超时之后**不能取消**那次 import（模块图里已经登记了），但至少让 UI 能走降级。

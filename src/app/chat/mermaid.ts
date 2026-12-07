@@ -195,19 +195,66 @@ export function looksComplete(source: string): boolean {
  * 也不保证以后版本行为不变。模型输出是不可信输入，这里按「反正要再过一次」处理。
  *
  * 做法很保守：**只删不认的元素和属性**，不改结构。删掉的东西：
- *   - `<script>` / `<foreignObject>` / `<iframe>` / `<object>` / `<embed>`；
+ *   - `<script>` / `<iframe>` / `<object>` / `<embed>`；
  *   - 任何以 `on` 开头的事件属性（`onclick` / `onload` …）；
  *   - `href` / `xlink:href` 的值里带 `javascript:` 的。
  *
  * 在**浏览器 DOM** 里做（不是字符串正则）：解析成 DOM 后按节点删，
  * 比正则可靠得多，也不会误伤 SVG 里的文本内容。
+ *
+ * ## 🚨 `<foreignObject>` 必须「剥壳」，不能整个删（2026-12-07 线上故障）
+ *
+ * 这个元素**承载着节点文字**：mermaid 在 `htmlLabels` 生效时把标签包成
+ * `<foreignObject><div><span class="nodeLabel"><p>开始</p></span></div></foreignObject>`。
+ * 原来把它直接 `remove()`，**壳和字一起没了**——用户看到方框、箭头、布局全对，
+ * 框里一个字都没有（线上真实反馈，流程图 / 类图 / 状态图 / ER 图全中，
+ * 时序图和饼图因为用原生 `<text>` 才正常）。
+ *
+ * 现在改成：**删掉 foreignObject 这个容器，但把里面的文字提出来**，
+ * 转成 SVG 原生 `<text>` 放回原位。这样：
+ *   - 安全上等价于删掉 foreignObject（HTML 容器不在了，只剩纯文本）；
+ *   - 文字不丢，而且不再依赖 mermaid 的 `htmlLabels` 配置是否生效
+ *     （jsDelivr `+esm` 构建里这个配置**读得出来但不生效**，见
+ *     `MERMAID_CDN_SOURCES` 的注释——所以这层剥壳是必需的兜底，不是可选项）。
  */
 export function sanitizeSvgElement(svg: Element): Element {
-  const BANNED = new Set(["SCRIPT", "FOREIGNOBJECT", "IFRAME", "OBJECT", "EMBED"]);
+  const BANNED = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED"]);
+
+  /**
+   * 把一个 `<foreignObject>` 换成一个 `<text>`：取它内部的纯文本，按位置塞回去。
+   *
+   * 取文字用 `textContent` 而不是 `innerHTML`：**只要文字，不要任何标签**，
+   * 这本身就完成了「去 HTML 化」。字体继承 SVG 根上的 `#id{font-family:...}`，
+   * 所以不额外写 font-family（写了反而可能和主题的 `[data-look]` 规则打架）。
+   */
+  const unwrapForeignObject = (el: Element): void => {
+    const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+    const doc = el.ownerDocument;
+    if (!doc) {
+      el.remove();
+      return;
+    }
+    const g = el.parentElement;
+    // 位置：foreignObject 自己没坐标时，退到父 <g> 上的 transform（mermaid 把
+    // translate 写在包着 label 的 <g> 上，foreignObject 是它的子节点）
+    const transform = el.getAttribute("transform") ?? g?.getAttribute("transform") ?? "";
+    const t = doc.createElementNS("http://www.w3.org/2000/svg", "text");
+    t.setAttribute("dominant-baseline", "middle");
+    t.setAttribute("text-anchor", "middle");
+    // 居中对齐：mermaid 的 label 容器里，文字是水平居中的；不带 transform 时靠 x/y 居中
+    if (transform) t.setAttribute("transform", transform);
+    t.textContent = text;
+    el.replaceWith(t);
+  };
 
   const walk = (el: Element): void => {
     for (const child of Array.from(el.children)) {
-      if (BANNED.has(child.tagName.toUpperCase())) {
+      const tag = child.tagName.toUpperCase();
+      if (tag === "FOREIGNOBJECT") {
+        unwrapForeignObject(child);
+        continue;
+      }
+      if (BANNED.has(tag)) {
         child.remove();
         continue;
       }
@@ -246,25 +293,44 @@ export function sanitizeSvgElement(svg: Element): Element {
 export const MERMAID_VERSION = "12.4.1";
 
 /**
- * 加载源，**按顺序尝试**（2026-12-06 实测后改）。
+ * 加载源，**按顺序尝试**。
+ *
+ * ## 🚨 首选 `dist/` 而不是 `+esm`（2026-12-07 实测改）
+ *
+ * 同一个 mermaid 12.4.1、同一句 `initialize({ htmlLabels: false })`：
+ *
+ * | 加载方式 | `getConfig().htmlLabels` | render 出的标签 |
+ * | --- | --- | --- |
+ * | `dist/mermaid.esm.min.mjs` | `false` | **原生 `<text>`** ✅ |
+ * | `+esm`（jsDelivr 转译构建） | `false` | **`<foreignObject>`** ❌ |
+ *
+ * 也就是说 `+esm` 这个构建**读得出配置、但渲染时不认它**。图表文字因此
+ * 一直被包在 `foreignObject` 里，再被 sanitize 剥掉——**线上「方框里没文字」
+ * 的根因就是这个源**。换成 `dist/` 的 ESM 入口后标签走原生 `<text>`。
+ *
+ * `+esm` 保留作最后兜底：它是自包含产物（依赖已转成绝对 URL），
+ * 在 `dist/` 拉了但 chunk 解析失败的情况下至少还有东西可用。注意即使落到
+ * `+esm`，`sanitizeSvgElement()` 的「剥壳保留文字」也能兜住文字，不会白框。
  *
  * ## 为什么要有「多个源」而不是只写 jsDelivr
  *
  * 实测（2026-12-06，手机 proot 环境）：
  *
- * | 源 | 结果 |
+ * | 域 | 结果 |
  * | --- | --- |
  * | `cdn.jsdelivr.net` | **连接被重置（curl code=000），连试 3 次全失败** |
- * | `fastly.jsdelivr.net` | 200，440KB，稳定 |
- * | `unpkg.com` | 200（但它的 `.mjs` 是十几个相对 chunk，自己解析不了，要交给浏览器） |
+ * | `fastly.jsdelivr.net` | 200，稳定 |
  *
  * 也就是说「只用 cdn.jsdelivr.net」在某些网络下**就是加载失败**。
  * 用户那边的「Edge 加载失败」很可能也有这一层原因。
  *
- * 按 fastly 优先：它是 jsDelivr 的备用域名，同样是 `+esm` 自包含产物
- * （依赖已被转成绝对 URL），但实测可达性明显更好。
+ * 顺序：fastly 的 `dist/` → cdn 的 `dist/` → fastly 的 `+esm` → cdn 的 `+esm`。
+ * `dist/` 入口内部用相对路径引自己的 chunk，浏览器会以该 URL 为 base 解析，
+ * 所以 chunk 请求也落在同一个 CDN 域上，不需要额外配置。
  */
 export const MERMAID_CDN_SOURCES = [
+  `https://fastly.jsdelivr.net/npm/mermaid@${MERMAID_VERSION}/dist/mermaid.esm.min.mjs`,
+  `https://cdn.jsdelivr.net/npm/mermaid@${MERMAID_VERSION}/dist/mermaid.esm.min.mjs`,
   `https://fastly.jsdelivr.net/npm/mermaid@${MERMAID_VERSION}/+esm`,
   `https://cdn.jsdelivr.net/npm/mermaid@${MERMAID_VERSION}/+esm`,
 ] as const;

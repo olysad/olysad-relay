@@ -174,4 +174,16 @@ describe("🔒 CDN 版本要和 package.json 一致", () => {
     assert.equal(MERMAID_VERSION, "12.4.1");
     assert.ok(MERMAID_CDN_URL.includes(`mermaid@${MERMAID_VERSION}`), "CDN URL 里要带版本");
   });
+
+  it("🚨 首选源必须是 dist/，不能是 +esm（+esm 的 htmlLabels 不生效，标签会包进 foreignObject）", async () => {
+    const { MERMAID_CDN_SOURCES } = await import("../src/app/chat/mermaid");
+    const first = MERMAID_CDN_SOURCES[0];
+    assert.ok(first.includes("/dist/mermaid.esm.min.mjs"), `首选源应当是 dist 入口，实际 ${first}`);
+    assert.ok(!first.endsWith("+esm"), "首选源不能是 +esm");
+    // dist 源必须排在所有 +esm 源前面
+    const firstPlusEsm = MERMAID_CDN_SOURCES.findIndex((u) => u.endsWith("+esm"));
+    const firstDist = MERMAID_CDN_SOURCES.findIndex((u) => u.includes("/dist/"));
+    assert.ok(firstDist >= 0, "至少要有一个 dist 源");
+    assert.ok(firstPlusEsm === -1 || firstDist < firstPlusEsm, "dist 源要排在 +esm 前");
+  });
 });
