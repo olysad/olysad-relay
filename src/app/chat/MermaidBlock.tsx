@@ -40,7 +40,7 @@
  *    配置放这边就没人能钉住它（旅程图糊在左上角就是这么漏的）。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { MermaidConfig } from "./mermaid";
 import {
   MERMAID_CDN_SOURCES,
@@ -183,6 +183,75 @@ export function MermaidBlock({ source, streaming }: Props) {
   /** 点「重试」时 +1，用来重跑下面的 effect */
   const [attempt, setAttempt] = useState(0);
   const idRef = useRef<string>("");
+  /*
+   * 全屏看图的 <dialog>。常驻挂载，用 showModal()/close() 控制显隐——
+   * 条件渲染的话 showModal() 会拿到 null（元素还没进 DOM）。
+   */
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  /*
+   * dialog 内容是否已挂载。**平时不渲染**：一张图两份 SVG 白白多一倍 DOM，
+   * 聊天里常有十几张图。只在第一次打开时挂上，之后留在 DOM 里（重复打开更快）。
+   */
+  const [dialogOpened, setDialogOpened] = useState(false);
+
+  /**
+   * 打开全屏时把 SVG 还原成**自然尺寸**。
+   *
+   * 为什么要手动改：mermaid 给根 SVG 写的是 `width="100%"` + `style="max-width:<自然宽>"`，
+   * 这是「缩略图」语义。直接拿到全屏里，CSS 的 width:auto 会退回 SVG 默认的 300px
+   * （实测量到 0 或 300），根本放不大。
+   * 真正的自然尺寸就在 viewBox 的第 3、4 个数上（mermaid 渲染时按 1:1 用的就是它），
+   * 改成 width/height 属性 + 去掉那条 max-width，图就按原尺寸铺开，超屏由外层滚动。
+   *
+   * 只动 dialog 里那一份 DOM（缩略图有自己的副本），不影响气泡里的显示。
+   */
+  const expandDialogSvg = (d: HTMLDialogElement) => {
+    const svg = d.querySelector(".ch-mermaid-dialog-inner svg");
+    if (!svg) return;
+    const vb = (svg.getAttribute("viewBox") ?? "").split(/[\s,]+/).map(Number);
+    const w = vb[2];
+    const h = vb[3];
+    // viewBox 缺项 / 非数字就别乱改，保持原样（至少还能看到图）
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
+    svg.removeAttribute("style");
+    svg.setAttribute("width", String(w));
+    svg.setAttribute("height", String(h));
+  };
+
+  const openDialog = useCallback(() => {
+    const d = dialogRef.current;
+    if (!d || d.open) return;
+    try {
+      d.showModal();
+      /*
+       * 内容可能是**这一次**才挂上去的（见下面的 dialogOpened），此时还量不到 SVG，
+       * 所以这里先试一次，真正的尺寸修正交给 contentMounted 那个 effect。
+       */
+      expandDialogSvg(d);
+      setDialogOpened(true);
+    } catch {
+      /* 打不开就算了，缩略图仍然可见 */
+    }
+  }, []);
+
+  /*
+   * dialog 内容挂上后（DOM 已就绪）再按 viewBox 还原自然尺寸。
+   * 只在真的打开过时才跑，平时不碰 DOM。
+   */
+  useEffect(() => {
+    const d = dialogRef.current;
+    if (!dialogOpened || !d || !d.open) return;
+    expandDialogSvg(d);
+  }, [dialogOpened]);
+
+  const closeDialog = useCallback(() => dialogRef.current?.close(), []);
+
+  /*
+   * 用户按 Esc 关闭时，浏览器直接关 dialog，**不会**经过我们的 closeDialog。
+   * 这里只是留个钩子：React 侧没有额外状态要同步（显隐完全由 dialog 自己管），
+   * 所以现在是空实现——但留着，免得以后加状态时忘了同步。
+   */
+  const syncClosed = useCallback(() => {}, []);
 
   useEffect(() => {
     const check = checkMermaidSource(source);
@@ -253,13 +322,51 @@ export function MermaidBlock({ source, streaming }: Props) {
 
   if (state.kind === "rendered") {
     return (
-      <div
-        className="ch-mermaid"
-        // 上面已过 sanitizeSvgElement（删脚本 / 事件属性 / javascript: 链接）。
-        // 这是全项目唯一一处 dangerouslySetInnerHTML —— 理由是 mermaid 只输出 SVG 字符串，
-        // 没有 React 组件形态可用。**改动这里必须同时改 mermaid.ts 的白名单。**
-        dangerouslySetInnerHTML={{ __html: state.svg }}
-      />
+      <>
+        <div
+          className="ch-mermaid"
+          // 缩略图：整张缩进容器、完整可见。点开看全屏大图（见下面的 dialog）。
+          // role/tabIndex/键盘：鼠标和键盘都能打开，不只有触屏。
+          role="button"
+          tabIndex={0}
+          aria-label="查看大图"
+          onClick={openDialog}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openDialog();
+            }
+          }}
+          // 上面已过 sanitizeSvgElement（删脚本 / 事件属性 / javascript: 链接）。
+          // 这是全项目唯一一处 dangerouslySetInnerHTML —— 理由是 mermaid 只输出 SVG 字符串，
+          // 没有 React 组件形态可用。**改动这里必须同时改 mermaid.ts 的白名单。**
+          dangerouslySetInnerHTML={{ __html: state.svg }}
+        />
+        {/*
+         * 全屏看图：**原生 <dialog>**（2026-12-08）。
+         * 用它而不是自己搭遮罩层，省掉一整堆容易写错的东西：焦点陷阱、Esc 关闭、
+         * 背景 inert、顶层渲染（z-index 打架）。我们只管内容和样式。
+         * 常驻挂载 + ref 控制显隐，不走条件渲染：showModal() 要求元素已在 DOM 里。
+         */}
+        <dialog ref={dialogRef} className="ch-mermaid-dialog" onClose={syncClosed}>
+          <div className="ch-mermaid-dialog-body">
+            {/*
+             * 这里再放一份 SVG：缩略图那份被 CSS 缩成容器宽，不能复用尺寸。
+             * 内容同源、同一份已 sanitize 的字符串，安全性和上面一致。
+             * **首次打开前不渲染**，避免每张图都常驻两份 DOM。
+             */}
+            {dialogOpened && (
+              <div
+                className="ch-mermaid-dialog-inner"
+                dangerouslySetInnerHTML={{ __html: state.svg }}
+              />
+            )}
+          </div>
+          <button type="button" className="ch-mermaid-dialog-close" onClick={closeDialog} aria-label="关闭">
+            ✕
+          </button>
+        </dialog>
+      </>
     );
   }
 

@@ -14,7 +14,8 @@
 > - **Markdown 渲染 + 代码高亮 + 数学公式（KaTeX）+ Mermaid 图**，只渲 assistant 消息（[E1](ledger/TECH-DEBT.md#e1)）；
 >   Mermaid 按白名单支持 13 种图（流程图 / 时序 / 类图 / 状态 / ER / 饼图 / 甘特 等），按需加载（首包 +4KB），
 >   从 CDN 的 **`dist/` 构建**动态加载（**不能用 `+esm`**，它不认 `htmlLabels`，会让节点文字被 sanitize 删掉，见 [TECH-DEBT J3](ledger/TECH-DEBT.md#j3)）；
->   渲染配置在 `chat/mermaid.ts` 的 `MERMAID_CONFIG`（**旅程图还要单独设 `journey.textPlacement: "old"`**，它不吃 `htmlLabels`，见 [TECH-DEBT J4](ledger/TECH-DEBT.md#j4)），实现见 [TECH-DEBT J](ledger/TECH-DEBT.md#j0)；
+>   渲染配置在 `chat/mermaid.ts` 的 `MERMAID_CONFIG`（**旅程图还要单独设 `journey.textPlacement: "old"`**，它不吃 `htmlLabels`，见 [TECH-DEBT J4](ledger/TECH-DEBT.md#j4)）；
+>   气泡里是**完整缩放的缩略图**，点一下用原生 `<dialog>` 看全屏大图（超屏才滚动），见 [TECH-DEBT J6](ledger/TECH-DEBT.md#j6)，实现见 [TECH-DEBT J](ledger/TECH-DEBT.md#j0)；
 > - **模型选择会被记住**，刷新不再静默打回第一个（[A6](ledger/TECH-DEBT.md#a6)）；
 > - **流式不卡、也有逐字效果**：增量按帧合并（[A4](ledger/TECH-DEBT.md#a4)），再按帧匀速吐出（打字机）；
 > - **上下文有上限**：最多 40 条 / 4 万字符，裁了会告诉用户（[E2](ledger/TECH-DEBT.md#e2)，部分修）；

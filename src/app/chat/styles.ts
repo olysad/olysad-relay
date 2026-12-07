@@ -122,29 +122,127 @@ export const chatCss = `
 /* ---- Mermaid 图（2026-12-06）----
    渲染成功时是一段 SVG（已过白名单清理），失败 / 流式中显示源码。 */
 .ch-mermaid {
-  /* 图可能在气泡里比气泡宽：横向滚动，别撑破布局 */
-  overflow-x: auto;
+  /* 气泡里的缩略图：**整张缩进容器、完整可见，不滚动不裁切**（2026-12-08 定）。
+     以前这里是 overflow-x:auto，把超宽的图从左切一刀——用户第一眼只看到左半截，
+     分不清是「图很宽」还是「渲染坏了」。现在完整缩进去，要看大图点开全屏。 */
   margin: 8px 0;
   /* 白色底 + 细边框，和 .ch-md pre 的观感一致 */
   background: #fff;
   border: 1px solid #e5e8ec;
   border-radius: 8px;
   padding: 10px;
+  /* 点了打开全屏：整块可点，光标提示 */
+  cursor: zoom-in;
+  /* 让右下角的「放大」角标能绝对定位 */
+  position: relative;
+  -webkit-tap-highlight-color: transparent;
 }
+.ch-mermaid:focus-visible { outline: 2px solid #4a7dff; outline-offset: 2px; }
+
+/* 缩略图本体：等比缩到容器宽度以内，**完整显示**。
+   mermaid 写的是 width="100%" + max-width:<自然宽度>，本身就会等比缩；
+   这里显式写成 100% 是为了不依赖库的具体写法。 */
 .ch-mermaid svg {
-  /* 🚨 不要缩宽度（2026-12-08 实测改）。
-     mermaid 给 SVG 写的是 width="100%" 加 max-width:<自然宽度>，意思是「能缩到比
-     自然宽度更窄」。这里以前又补了一条 max-width:100%，双重允许收缩——于是
-     2100px 宽的旅程图被塞进 340px 的容器，等比缩成 318x82，**文字高度只剩 4px**，
-     看上去就是「一整条空白」。
-     现在放开成自然尺寸，超宽的由外层 .ch-mermaid 横向滚动。宁可滚，也不要糊。 */
-  width: auto;
-  max-width: none;
+  width: 100%;
+  max-width: 100%;
   height: auto;
   display: block;
-  /* 自然尺寸小于容器时居中；大于容器时靠左（横向滚动从左边开始看） */
   margin: 0 auto;
 }
+
+/* 右下角「放大」角标：不写字，只画个图标——缩略图上字本来就小，再叠字更花。
+   纯装饰，点击靠外层 .ch-mermaid 兜住，所以 pointer-events:none 不挡事件。 */
+.ch-mermaid::after {
+  content: "";
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.92) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23656d76' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7'/%3E%3C/svg%3E") center / 14px 14px no-repeat;
+  border: 1px solid #e5e8ec;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+/* ---- 全屏看图（原生 dialog，2026-12-08）----
+   气泡里缩得太小的图，点开就是这里：按屏幕可用空间显示，还放不下就滚动。
+   用原生 dialog 而不是自己搭层：焦点陷阱、Esc 关闭、背景 inert 都由浏览器管。 */
+.ch-mermaid-dialog {
+  /* 铺满可视区，去掉浏览器默认的边框和留白 */
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  /* 让外层自绘，不要浏览器默认的居中框 */
+  overflow: hidden;
+}
+.ch-mermaid-dialog::backdrop {
+  background: rgba(15, 18, 22, 0.72);
+}
+.ch-mermaid-dialog-body {
+  /* 图铺满整个屏幕，白底，四周留一点边距 */
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  padding: 48px 12px 12px;
+  background: #fff;
+  /* 图比屏幕还宽/高时在**这里**滚动 */
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  /*
+   * 🚨 用 margin:auto 居中，**不要**用 justify-content:center（2026-12-08 实测）。
+   * flex 的 center 在内容超宽时会把内容顶到中间，**两端都被切掉**：实测 journey 图
+   * 打开后左边「浏览阶段」、右边「支付」都看不见，只剩中间一节。
+   * margin:auto 的居中只在不溢出时生效，溢出时内容从左/上边缘开始，滚动才顺手。
+   */
+  display: flex;
+  align-items: flex-start;
+}
+/* 图自然尺寸小于屏幕时居中；大于屏幕时从左上角开始，配合上面的滚动 */
+.ch-mermaid-dialog-inner {
+  /* 让 SVG 自己决定大小，别被 flex 容器压缩 */
+  flex: none;
+  /* 不溢出时水平居中；溢出时这个 auto 变成 0，从左边开始 */
+  margin: auto;
+}
+/* 🚨 不能只写 width:auto（2026-12-08 实测）。
+   SVG 没有固有尺寸时，width:auto 取的是**默认 300px**，不是 viewBox 的宽度——
+   实测 gantt / timeline 都量到 0 宽。
+   真正的做法在 MermaidBlock.tsx：打开 dialog 时把根上的 width/height 改成 viewBox 的
+   自然宽高（那才是 mermaid 渲染时的「1:1 尺寸」），并去掉它写的 style="max-width"。
+   这里只负责「别被容器压回去」和「超屏交给 body 滚动」。 */
+.ch-mermaid-dialog-inner svg {
+  max-width: none;
+  max-height: none;
+  display: block;
+}
+.ch-mermaid-dialog-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 1;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid #d8dee4;
+  border-radius: 50%;
+  background: #fff;
+  color: #1f2328;
+  font: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.ch-mermaid-dialog-close:hover { background: #f3f4f6; }
+.ch-mermaid-dialog-close:focus-visible { outline: 2px solid #4a7dff; outline-offset: 2px; }
+
 /* ---- 旅程图 section 标题看不见（2026-12-08）----
     mermaid 12.4.1 把 .section-type-N 的 fill 同时挂在 rect 和 text 上：rect 上色
     是对的，但 text 也上了和它自己底色完全一样的颜色（实测都是 rgb(236,236,255)），
@@ -155,7 +253,8 @@ export const chatCss = `
          特异性 (1,1,0)，比任何类组合都高。实测「提高特异性（双 class）」「:is() 提权」
          全都压不过它，只有 !important 和写内联 style 有效。
       2) **必须用 text[class*=] 限定**，别写成 .section-type-N —— 那会把 rect 的底色也改掉。 */
-.ch-mermaid svg text[class*="section-type-"] {
+.ch-mermaid svg text[class*="section-type-"],
+.ch-mermaid-dialog svg text[class*="section-type-"] {
   fill: #1f2328 !important;
 }
 

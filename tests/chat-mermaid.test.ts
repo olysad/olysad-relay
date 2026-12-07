@@ -297,65 +297,79 @@ describe("🔒 旅程图文字不能糊在左上角", () => {
   });
 });
 
-describe("🔒 旅程图 section 标题不能隐形（字色 = 底色）", () => {
-  /*
-   * mermaid 12.4.1 的样式把 .section-type-N 的 fill 同时挂在 rect 和 text 上，
-   * 于是 section 标题被染成和它自己底色完全相同的颜色（实测都是 rgb(236,236,255)）。
-   * 任务框文字走 .task 类、命不中这条规则，所以只有 section 标题隐形。
-   * 修法在 CSS（docs/chat/styles.ts），这里钉住它还在、且选择器没写宽。
-   */
-  it("① chatCss 里必须有一条给 section 文字重新着色的规则", async () => {
-    const { chatCss } = await import("../src/app/chat/styles");
-    assert.match(
-      chatCss,
-      /\.ch-mermaid\s+svg\s+text\[class\*=["']section-type-["']\]\s*\{[^}]*fill:/,
-      "缺少 section 文字配色规则，section 标题又会隐形",
-    );
-  });
+describe("🔒 Mermaid 图：缩略图完整可见 + 点击全屏（2026-12-08 定）", () => {
+  /** 去注释：注释里会提到「曾经写错」的例子，不该被当成违规 */
+  const stripComments = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "");
+  /** 取某条选择器的规则体（去注释后） */
+  const ruleOf = (css: string, selectorRe: RegExp): string => {
+    const m = new RegExp(`\\n${selectorRe.source}\\s*\\{([^}]*)\\}`).exec(stripComments(css));
+    return m ? m[1]! : "";
+  };
 
-  it("② 规则必须带 !important：mermaid 用的是 #<svgid> ID 选择器，不加就压不过", async () => {
+  it("① 缩略图必须缩进容器、完整显示（不能裁切、不能横向滚动）", async () => {
     /*
-     * 线上真实回归（2026-12-08 第二轮）：第一版写了不带 !important 的规则，
-     * 本地看着对，线上却完全无效——因为 mermaid 注入的规则是
-     *   #mmd-8 .task-type-0, #mmd-8 .section-type-0 { fill: rgb(236,236,255) }
-     * 特异性 (1,1,0)，比任何类组合都高。实测「双 class」「:is() 提权」都压不过，
-     * 只有 !important 有效。
+     * 用户明确要求：气泡里的图统一缩到容器宽完整显示。
+     * 以前是 overflow-x:auto 把超宽的图从左切一刀——用户第一眼只看到左半截，
+     * 分不清「图很宽」还是「渲染坏了」。改回去 → 红。
      */
     const { chatCss } = await import("../src/app/chat/styles");
-    const m = /\n\s*\.ch-mermaid\s+svg\s+text\[class\*=["']section-type-["']\]\s*\{([^}]*)\}/.exec(chatCss);
-    assert.ok(m, "找不到 section 文字配色规则");
-    assert.match(m![1]!, /fill:\s*#1f2328\s*!important/, "fill 必须带 !important，否则被 mermaid 的 ID 规则覆盖");
-  });
-
-  it("③ SVG 不能被压扁：不允许 max-width:100% 之类把图缩到容器宽", async () => {
-    /*
-     * 线上真实回归（2026-12-08 第二轮）：2100px 宽的旅程图被塞进 340px 容器后
-     * 等比缩成 318x82，文字高度只剩 4px，看起来就是「一条空白」。
-     * 规则应该是 width:auto + max-width:none，超宽交给 .ch-mermaid 横向滚动。
-     */
-    const { chatCss } = await import("../src/app/chat/styles");
-    /** 去注释：注释里会提到 max-width:100% 这个「曾经写错」的例子，不该被当成违规 */
-    const stripComments = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "");
-    const m = /\n\.ch-mermaid\s+svg\s*\{([^}]*)\}/.exec(stripComments(chatCss));
-    assert.ok(m, "找不到 .ch-mermaid svg 规则");
-    const body = m![1]!;
-    assert.match(body, /max-width:\s*none/, "必须 max-width:none，放开 mermaid 写的自然宽度");
-    assert.match(body, /width:\s*auto/, "必须 width:auto，不然 SVG 会被拉满/压缩");
-    assert.doesNotMatch(body, /max-width:\s*100%/, "不能保留 max-width:100%（这就是压扁图的原因）");
-    // 外层容器必须能横向滚动，否则放宽后会撑破布局
-    const box = /\n\.ch-mermaid\s*\{([^}]*)\}/.exec(stripComments(chatCss));
+    const box = ruleOf(chatCss, /\.ch-mermaid/);
     assert.ok(box, "找不到 .ch-mermaid 规则");
-    assert.match(box![1]!, /overflow-x:\s*auto/, ".ch-mermaid 必须 overflow-x:auto，超宽的图靠滚动看");
+    assert.doesNotMatch(box, /overflow-x:\s*auto/, "缩略图不能横向滚动，要完整缩进容器");
+    const svg = ruleOf(chatCss, /\.ch-mermaid svg/);
+    assert.ok(svg, "找不到 .ch-mermaid svg 规则");
+    // ⚠️ 不能只断言「存在 width:100%」：规则里同时还有 max-width:100%，
+    //    把 width 改成 auto 也会绿。所以单独钉住 width 这一行必须是 100%。
+    assert.match(svg, /(^|[;{\s])width:\s*100%;/, "缩略图的 width 必须是 100%，按容器宽等比缩");
+    assert.doesNotMatch(svg, /(^|[;{\s])width:\s*auto/, "缩略图不能用 width:auto（SVG 会退回 300px 默认宽）");
+    assert.match(svg, /max-width:\s*100%/, "缩略图最大不超过容器");
   });
 
-  it("④ 选择器必须限定到 text：写宽了会把 rect 的底色也改掉", async () => {
+  it("② 全屏 dialog 里图要按自然尺寸铺开，超屏滚动", async () => {
+    /*
+     * 全屏的意义就是「放大到看得清」：图不能被再次缩进屏幕宽度。
+     * 实测 `width:auto` 对 SVG 会退回默认 300px（量到 0 宽），所以尺寸由
+     * MermaidBlock.tsx 的 expandDialogSvg() 按 viewBox 写死，CSS 只负责别压回去。
+     */
     const { chatCss } = await import("../src/app/chat/styles");
-    const rules = [...chatCss.matchAll(/([^{}]*section-type[^{}]*)\{([^}]*)\}/g)];
+    const inner = ruleOf(chatCss, /\.ch-mermaid-dialog-inner svg/);
+    assert.ok(inner, "找不到 .ch-mermaid-dialog-inner svg 规则");
+    assert.match(inner, /max-width:\s*none/, "全屏里不能把图压回屏幕宽");
+    assert.match(inner, /max-height:\s*none/, "全屏里不能把图压回屏幕高");
+    const body = ruleOf(chatCss, /\.ch-mermaid-dialog-body/);
+    assert.ok(body, "找不到 .ch-mermaid-dialog-body 规则");
+    assert.match(body, /overflow:\s*auto/, "超屏要靠 body 滚动");
+    /*
+     * 🚨 不能 justify-content:center：flex 居中在内容超宽时会把两端都切掉，
+     * 实测 journey 打开后左右两边都看不见。改回去 → 红。
+     */
+    assert.doesNotMatch(body, /justify-content:\s*center/, "超宽时居中会把两端切掉");
+  });
+
+  it("③ 全屏 dialog 用原生 <dialog>：Esc / 焦点陷阱由浏览器负责", async () => {
+    // 组件源码里的实现断言（这是 .tsx，跑不了运行时，只能读文件）
+    const fs = await import("node:fs");
+    const src = fs.readFileSync(new URL("../src/app/chat/MermaidBlock.tsx", import.meta.url), "utf8");
+    assert.match(src, /<dialog\b/, "必须用原生 <dialog>");
+    assert.match(src, /\.showModal\(\)/, "用 showModal() 打开，才有焦点陷阱与背景 inert");
+    assert.match(src, /className="ch-mermaid-dialog"/, "dialog 类名要和 CSS 对上");
+  });
+
+  it("④ 旅程图 section 标题不能隐形：字色规则仍在且带 !important", async () => {
+    const { chatCss } = await import("../src/app/chat/styles");
+    const m = /text\[class\*=["']section-type-["']\][^{}]*\{([^}]*)\}/.exec(stripComments(chatCss));
+    assert.ok(m, "缺少 section 文字配色规则");
+    assert.match(m![1]!, /fill:\s*#1f2328\s*!important/, "必须带 !important，否则被 mermaid 的 ID 规则覆盖");
+  });
+
+  it("⑤ section 配色选择器必须限定 text：写宽了会把 rect 底色也改掉", async () => {
+    const { chatCss } = await import("../src/app/chat/styles");
+    const rules = [...stripComments(chatCss).matchAll(/([^{}]*section-type[^{}]*)\{([^}]*)\}/g)];
     const wide = rules.filter(([, sel]) => !/\btext\[/.test(sel!));
     assert.deepEqual(
       wide.map(([, sel]) => sel!.trim()),
       [],
-      "所有 section-type 相关规则都必须用 text[...] 限定",
+      "所有 section-type 规则都必须用 text[...] 限定",
     );
   });
 });
