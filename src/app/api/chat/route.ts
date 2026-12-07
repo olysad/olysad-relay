@@ -87,7 +87,7 @@ export const dynamic = "force-dynamic";
  *    （`delta.content` → `finish_reason` → `[DONE]`），`chat/sse.ts` 照常解析。
  *    ⚠️ 合成出来的那一帧里的 `usage` 只作展示，**对账请看 `relay_usage`**。
  *
- * ## 这一版的两个新增（2026-12-05，docs/CHAT-V2-CONTRACT.md 3.5）
+ * ## 这一版的两个新增（2026-12-05，docs/CHAT-UI.md 「接口契约」3.6）
  *
  * - **会话落库**：历史从浏览器 localStorage 搬到服务端（`relay_chats`）。
  *   用户拍板「旧历史直接丢弃」，所以**不做迁移**。
@@ -377,7 +377,7 @@ async function runSearchTool(
 /**
  * 准备「发送时快照」：**真正发给上游的那份上下文**，而不是用户这一句。
  *
- * 需求原文（CHAT-V2-CONTRACT / TECH-DEBT A3 细节 1）：出账单纠纷、复现 bug 全靠它。
+ * 需求原文（TECH-DEBT A3 细节 1）：出账单纠纷、复现 bug 全靠它。
  * 注意它和 `content` 不一定一样：system prompt、裁剪、模型替换都会让两者不同。
  *
  * 存的是裁剪后的 `messages` + 模型名 + stream 标记：**照着它重放，就能还原

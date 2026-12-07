@@ -16,7 +16,7 @@
 --
 -- 不存字节的理由：一张 4MB 的图 base64 之后是 5MB+ 文本，几百条就能把
 -- Supabase 免费版的 500MB 拖死，备份和迁移也会跟着遭殃。
--- 方案全文见 `docs/future/R2-CHAT-IMAGES.md`。
+-- 方案全文见 `docs/CHAT-IMAGES.md`。
 --
 -- ## 三个刻意的决定（改之前先读）
 --
@@ -44,7 +44,7 @@
 --
 -- 新库只跑 `schema.sql`，老库按迁移。**两处必须一起改**——
 -- 只改一处的结果是「新部署一开对话就 500」或者「老库里没有这一列」，
--- 这个坑在 session_version / allocated_usd 上各踩过一次（见 docs/PITFALLS.md）。
+-- 这个坑在 session_version / allocated_usd 上各踩过一次（见 docs/ledger/PITFALLS.md）。
 -- 本次 `supabase/schema.sql` 的 `relay_chat_messages` 已同步加上 `images jsonb`。
 --
 -- ## 安全

@@ -16,7 +16,7 @@ export const dynamic = "force-dynamic";
  *   500  → { error: "读取会话失败" } / { error: "删除会话失败" }
  *   405  → 其余方法（带 allow 头）
  *
- * 契约见 `docs/CHAT-V2-CONTRACT.md` 3.3 / 3.4，字段名和状态码**不要自己发挥**。
+ * 契约见 `docs/CHAT-UI.md` 「接口契约」3.3 / 3.5，字段名和状态码**不要自己发挥**。
  *
  * ## 🚨 越权红线（改这个文件前先读）
  *

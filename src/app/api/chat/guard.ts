@@ -178,7 +178,7 @@ export type ChatBodyCheck =
       body: Record<string, unknown>;
       model: string;
       /**
-       * 这一轮要落进哪个会话（2026-12-05 新增，`docs/CHAT-V2-CONTRACT.md` 3.5）。
+       * 这一轮要落进哪个会话（2026-12-05 新增，`docs/CHAT-UI.md` 「接口契约」3.6）。
        *
        *   - `null`：请求体没带 `chatId`（或带了 null）→ **新建一个会话**
        *     （第一轮就是这种：前端还没有 id 可用，要靠响应头 `x-chat-id` 拿回来）；

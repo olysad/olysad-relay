@@ -2,21 +2,21 @@
 
 > **状态：已实施，2026-12-05 落地；同日 V2 把历史搬进服务端。**
 > 这一版能跑通主流程，**多会话 / 删除 / Markdown / 代码高亮 / 模型记忆都已补齐**，
-> 但仍有明确不满意的部分，写在下面。**修没修以 [TECH-DEBT.md](TECH-DEBT.md) 为准**——
+> 但仍有明确不满意的部分，写在下面。**修没修以 [TECH-DEBT.md](ledger/TECH-DEBT.md) 为准**——
 > 本节只记「现在真实是什么样」。
 >
 > ## 现在的真实状态
 >
 > 已经做掉的（V2，2026-12-05）：
 >
-> - **对话存在服务端**，按账号归属，换设备能接着聊（[TECH-DEBT A3](TECH-DEBT.md#a3)）；
-> - **多会话**：会话列表、新建、切换都在站点抽屉里；删除是**硬删**（[E3](TECH-DEBT.md#e3)）；
-> - **Markdown 渲染 + 代码高亮 + 数学公式（KaTeX）+ Mermaid 图**，只渲 assistant 消息（[E1](TECH-DEBT.md#e1)）；
+> - **对话存在服务端**，按账号归属，换设备能接着聊（[TECH-DEBT A3](ledger/TECH-DEBT.md#a3)）；
+> - **多会话**：会话列表、新建、切换都在站点抽屉里；删除是**硬删**（[E3](ledger/TECH-DEBT.md#e3)）；
+> - **Markdown 渲染 + 代码高亮 + 数学公式（KaTeX）+ Mermaid 图**，只渲 assistant 消息（[E1](ledger/TECH-DEBT.md#e1)）；
 >   Mermaid 按白名单支持 13 种图（流程图 / 时序 / 类图 / 状态 / ER / 饼图 / 甘特 等），按需加载（首包 +4KB），
->   从 CDN 的 **`dist/` 构建**动态加载（**不能用 `+esm`**，它不认 `htmlLabels`，会让节点文字被 sanitize 删掉，见 [TECH-DEBT J3](TECH-DEBT.md#j3)），实现见 [TECH-DEBT J](TECH-DEBT.md#j0)；
-> - **模型选择会被记住**，刷新不再静默打回第一个（[A6](TECH-DEBT.md#a6)）；
-> - **流式不卡、也有逐字效果**：增量按帧合并（[A4](TECH-DEBT.md#a4)），再按帧匀速吐出（打字机）；
-> - **上下文有上限**：最多 40 条 / 4 万字符，裁了会告诉用户（[E2](TECH-DEBT.md#e2)，部分修）；
+>   从 CDN 的 **`dist/` 构建**动态加载（**不能用 `+esm`**，它不认 `htmlLabels`，会让节点文字被 sanitize 删掉，见 [TECH-DEBT J3](ledger/TECH-DEBT.md#j3)），实现见 [TECH-DEBT J](ledger/TECH-DEBT.md#j0)；
+> - **模型选择会被记住**，刷新不再静默打回第一个（[A6](ledger/TECH-DEBT.md#a6)）；
+> - **流式不卡、也有逐字效果**：增量按帧合并（[A4](ledger/TECH-DEBT.md#a4)），再按帧匀速吐出（打字机）；
+> - **上下文有上限**：最多 40 条 / 4 万字符，裁了会告诉用户（[E2](ledger/TECH-DEBT.md#e2)，部分修）；
 > - **默认 system prompt 由服务端注入**，前端不拼（见「上下文与默认 system prompt」）。
 >
 > 仍然不满意的：
@@ -24,16 +24,16 @@
 > - **模型名的可信度没有保障**。白名单写什么就是什么，代码**不验证上游认不认**，
 >   名字填错了用户只会看到「HTTP 400」，要等人来投诉才发现。
 >   （**2026-12-05 勘误**：默认那 18 个名字**实测全可用**，这里说的缺口是「不校验」，
->   不是「名字错了」。见 [TECH-DEBT.md 的 A5](TECH-DEBT.md#a5)。）
+>   不是「名字错了」。见 [TECH-DEBT.md 的 A5](ledger/TECH-DEBT.md#a5)。）
 > - **没有 token 预算**，只有条数 / 字符上限，不同模型的实际预算可能差一倍
->   （见 [E2](TECH-DEBT.md#e2) 的「还没做的」）。
+>   （见 [E2](ledger/TECH-DEBT.md#e2) 的「还没做的」）。
 > - **图片只在当前会话里活着，重新打开就没了**（2026-12-06 核实）。库表
 >   `relay_chat_messages` **没有图片列**，只存 `content` 文本；发图那一轮落库的是
 >   `[N 张图片]` 占位（`/api/chat/route.ts` 的 `userTextForDb()`）。
 >   界面上看到的图来自浏览器内存里的 data URI，一刷新或从侧边栏重新打开就消失。
 >   **连带后果：模型也看不到历史图**——追问「我前面发的那张图」它只能说不知道。
 >   图和附件都不是「缺功能」，是**存了但没存图**，方案见
->   [future/R2-CHAT-IMAGES.md](future/R2-CHAT-IMAGES.md)。
+>   [CHAT-IMAGES.md](CHAT-IMAGES.md)。
 > - **没有附件 / 语音**：这两样仍是有意排除的。
 > - **没有重新生成 / 编辑消息 / 复制按钮**这类基础交互。
 > - **模型下拉只有白名单那几个**，不是「500 个模型自由选」。
@@ -54,20 +54,20 @@
 >    **读不到配置 / 配成空数组 = 关闭**，不是「全部放行」。
 >    ⚠️ 这 18 个名字**实测全部可用**（34 次实测），缺口是「代码不校验」。
 >    历史上那几条 400 的真实原因未查明——当时的报错正文没落库；
->    现在会落了（`relay_usage.error_body`）。见 [TECH-DEBT.md 的 A5](TECH-DEBT.md#a5)。
+>    现在会落了（`relay_usage.error_body`）。见 [TECH-DEBT.md 的 A5](ledger/TECH-DEBT.md#a5)。
 > 3. **2026-12-06 起图片和联网都已开放**，但形状仍由服务端定：图片只收 `data:` 内联图，
 >    联网只能传 `webSearch: boolean`（工具由服务端注入）。原「只做纯文本」的边界已作废。
 >    **但图片不落库**：`relay_chat_messages` 没有图片列，历史里只留 `[N 张图片]` 一行字，
 >    重新打开的会话看不到图，模型也看不到。这是现状不是设计，见
->    [future/R2-CHAT-IMAGES.md](future/R2-CHAT-IMAGES.md)。
+>    [CHAT-IMAGES.md](CHAT-IMAGES.md)。
 >
 > 演变过程：2026-12-04 首稿是方案 A（派生 key + 内部 HTTP），当天否决，
 > 原文与其他被否方案一起留在文末「被否掉的方案」里（有考古价值，别重复讨论）。
 > V2 的来龙去脉（为什么从 localStorage 搬到服务端、硬删是谁的决定）
-> 在 [HISTORY.md](HISTORY.md) 的「网页对话 V2」一条里。
+> 在 [HISTORY.md](ledger/HISTORY.md) 的「网页对话 V2」一条里。
 
 > 相关：[限额模型](QUOTA.md)、[网站页面与接口](WEB.md)、[架构](ARCHITECTURE.md)、
-> [踩坑记录](PITFALLS.md)、[金额结算](BILLING.md)。
+> [踩坑记录](ledger/PITFALLS.md)、[金额结算](BILLING.md)。
 >
 > **和 [多上游资源池](future/MULTI-UPSTREAM.md) 的关系**：不冲突、可并行（那个还在草案阶段）。
 > 网页对话改**请求进来时的鉴权入口**，资源池改**请求出去时的上游选择**。
@@ -333,7 +333,7 @@ const rateBucket = opts?.rateKey ?? (keyId != null ? `relay:key:${keyId}` : "rel
 > **这些名字上游是认的。** 那几条 400 的真实原因**至今未查明**，
 > 因为 `relay_usage` **不保存上游响应正文**——没有证据能把「名字问题」和
 > 「上游瞬时故障」区分开。真正的缺口是**观测能力**，不是数据。
-> 详见 [TECH-DEBT.md 的 A5](TECH-DEBT.md#a5)。
+> 详见 [TECH-DEBT.md 的 A5](ledger/TECH-DEBT.md#a5)。
 >
 > 挑选原则（当初的意图，供以后重配时参考）：
 ① 必须已在 `relay_pricing` 里配了单价；② 覆盖旗舰思考 / 日常快问 / 国内开源系 / 海外代表；
@@ -526,8 +526,8 @@ select distinct model from relay_usage
 > **2026-12-05 V2 改造完成。** 之前历史存在浏览器 `localStorage`（键 `relay-chat-history-v1`），
 > 那批数据按用户拍板**直接丢弃、不迁移**——旧键的读写代码已经删掉，
 > 挂载时还会主动 `removeItem` 清掉浏览器里的残留。
-> 完整的设计取舍、安全分析见 [TECH-DEBT.md 的 A3](TECH-DEBT.md#a3)；
-> 为什么改、迁移要跑什么见 [HISTORY.md](HISTORY.md) 的「网页对话 V2」。
+> 完整的设计取舍、安全分析见 [TECH-DEBT.md 的 A3](ledger/TECH-DEBT.md#a3)；
+> 为什么改、迁移要跑什么见 [HISTORY.md](ledger/HISTORY.md) 的「网页对话 V2」。
 
 **当前实际做法**：
 
@@ -565,7 +565,7 @@ select distinct model from relay_usage
 - **列表变了怎么同步**：收到 `relay:chat-changed` 事件带 title 就地改那一条，
   不带 title 则置空缓存、下次重拉。
 - **地址栏只有一个 owner：对话页的 `replaceUrl()`**。抽屉**不碰** `history`——
-  以前两处都写会打架，最后停在哪个 URL 取决于谁先跑（见 [PITFALLS.md](PITFALLS.md)）。
+  以前两处都写会打架，最后停在哪个 URL 取决于谁先跑（见 [PITFALLS.md](ledger/PITFALLS.md)）。
 - **删除是硬删**：连消息一起真删，**无回收站、无转储**（用户 2026-12-05 明确要求）。
   - 前端**二次确认**：第一次点垃圾桶 → 整行换红底「删除后无法恢复，确定？」，
     第二次才真删；4 秒不动或关抽屉自动收回。
@@ -574,10 +574,10 @@ select distinct model from relay_usage
     **「删的是不是当前会话」由对话页用 `chatIdRef` 自己判断**（判定通过才清空界面并 `replaceUrl(null)`）。
     为什么不能由抽屉判断：抽屉的 `activeChat` 只在挂载时读一次地址栏，靠事件增量更新，
     **可能过时**——过时会导致删了当前会话却不通知，用户接着发消息带一个已删的 id、
-    这一轮**静默不落库**。详见 [PITFALLS.md](PITFALLS.md) 的「跨组件事件别拿自己那份状态当派发条件」。
+    这一轮**静默不落库**。详见 [PITFALLS.md](ledger/PITFALLS.md) 的「跨组件事件别拿自己那份状态当派发条件」。
   - 列表超过 200 条时提示「**还有更早的对话，在对话页里翻**」——**不报具体条数**，
     因为超出的部分拿不到真实数量，报数会低报。
-  - 为什么真删不软删、内部怎么保证删干净：见 [PITFALLS.md](PITFALLS.md) 的「硬删没有后悔药」。
+  - 为什么真删不软删、内部怎么保证删干净：见 [PITFALLS.md](ledger/PITFALLS.md) 的「硬删没有后悔药」。
 - **接口语义**（不在这里重复字段表，只记边界）：
   - 「不存在」「不是你的」「id 不合法」**一律 404，响应逐字节一致**——区分等于泄露 id 是否存在；
   - id 只认 `/^[1-9]\d*$/`（**无前导零**）且不超安全整数，其余 404。
@@ -614,7 +614,7 @@ select distinct model from relay_usage
 - 裁了就通过响应头 `x-chat-truncated` 告诉前端，界面显示「前面的对话被裁掉了 N 条」——
   **必须告诉**，否则用户会以为 AI 失忆。
 - 这是「条数 / 字符」上限，**不是 token 预算**：不同模型分词不同，同样的字符数可能差一倍。
-  真正的 token 预算还没做，见 [TECH-DEBT.md 的 E2](TECH-DEBT.md#e2)。
+  真正的 token 预算还没做，见 [TECH-DEBT.md 的 E2](ledger/TECH-DEBT.md#e2)。
 
 
 ## 用量怎么区分网页版 / API
@@ -755,15 +755,15 @@ select distinct model from relay_usage
 18. **`react-markdown` 需要 `remark-gfm`**，没有它表格不解析——这是那个「表格显示成一行竖线」的来源。
 19. **给流式响应加响应头，不能 `res.clone()` 再包一层**，必须
     `new Response(res.body, { status, headers })`。`clone()` 是「一条流分成两半」，
-    两个 Response 各持一半，谁先被 GC 谁的流就断。见 [PITFALLS.md](PITFALLS.md)。
+    两个 Response 各持一半，谁先被 GC 谁的流就断。见 [PITFALLS.md](ledger/PITFALLS.md)。
 20. **裁剪完 body 必须删掉 `content-length`。** 裁剪改变了 body 长度，留着会让
     `forward()` 的体积闸门把本该能过的大请求仍判 413，等于白裁；而且 fetch 可能因长度不符报错。
 21. **`injectDefaultSystemPrompt()` 必须在 `trimHistory()` 之前。** 反过来 `sent_payload`
     的顺序会和真正发出去的对不上，而快照存在的意义就是「能一字不差重建那次请求」。
 22. **硬删没有后悔药。** 删会话必须显式先删消息再删会话（不靠级联），
-    `deleted_at` 不读不写。原因见 [PITFALLS.md](PITFALLS.md) 的「硬删没有后悔药」。
+    `deleted_at` 不读不写。原因见 [PITFALLS.md](ledger/PITFALLS.md) 的「硬删没有后悔药」。
 23. **源码守卫测试要先剥注释再扫。** 用整份源码跑 `assert.match` 时，注释里的说明文字
-    会被当成代码（实测假红两次：注释里写 `adminClient()`、`.from(`）。见 [PITFALLS.md](PITFALLS.md)。
+    会被当成代码（实测假红两次：注释里写 `adminClient()`、`.from(`）。见 [PITFALLS.md](ledger/PITFALLS.md)。
 
 ---
 
@@ -811,26 +811,125 @@ select distinct model from relay_usage
 
 ---
 
+## 接口契约（前端和后端必须以这份为准）
+
+统一约定：全部要求登录（`requireApiUser`）；错误体一律 `{ error, detail? }`；
+**「不存在」和「不是你的」一律回 404，不许区分**（区分等于泄露 id 是否存在）。
+
+### 3.1 `GET /api/me/chats`
+
+列表，按 `updated_at desc, id desc`，最多 200 条。
+
+```jsonc
+200 → { "chats": [
+  { "id": 12, "title": "帮我看看这段报错", "model": "claude-sonnet-5",
+    "created_at": "2026-12-05T09:00:00Z", "updated_at": "2026-12-05T09:05:00Z" }
+] }
+401 → { error: "未登录" }
+500 → { error: "读取对话列表失败" }
+```
+
+### 3.2 `POST /api/me/chats`
+
+新建一个空会话。请求体 `{ "model": string | null }`（可省略）。
+响应 `201 { "chat": { id, title: "新对话", model, created_at, updated_at } }`。
+> 实际用不到可以不做——`/api/chat` 在第一轮时会自动建会话（见 3.6）。
+> **本版要求做**，因为前端「新建对话」希望立刻拿到 id 而不必先发一条消息。
+
+### 3.3 `GET /api/me/chats/[id]`
+
+```jsonc
+200 → { "chat": { id, title, model, created_at, updated_at,
+                  "messages": [ { "seq": 1, "role": "user", "content": "...",
+                                  "sent_payload": ..., "created_at": "..." } ] } }
+404 → { error: "会话不存在" }        // 不存在 / 不是你的，同一个响应
+500 → { error: "读取会话失败" }
+```
+
+### 3.4 `[id]` 的解析规则（实现定稿，按这个写文档）
+
+路径参数只认 **`/^[1-9]\d*$/`**，且不超过 `Number.MAX_SAFE_INTEGER`：
+- `12` → 正常
+- `000012`（前导零）、`0`、`-1`、`1e3`、`0x10`、` 12 `、`9007199254740993` → **一律 404**
+
+理由：路径参数是**字符串**，「是不是正整数」必须先定义解析规则，而每种额外写法都是
+「同一个 id 的第二条路径」。放行它们不增加用户价值（前端永远发 `String(chat.id)`），
+只给探测面多加分支。**不要为了「宽容」把它改宽。**
+
+### 3.5 `DELETE /api/me/chats/[id]`
+
+**硬删**，连同全部消息。成功 `200 { "ok": true }`，并写一条审计 `chat.delete`。
+
+```jsonc
+404 → { error: "会话不存在" }
+500 → { error: "删除会话失败" }
+```
+
+> 幂等性：删第二次会得到 404（因为记录真的没了）。前端据此把本地状态也删掉。
+
+### 3.6 `POST /api/chat`（**已有接口，只扩不破**）
+
+请求体在原来 `{ model, messages, stream }` 基础上**新增两个可选字段**：
+
+```jsonc
+{
+  "model": "deepseek-v4-flash",
+  "messages": [ { "role": "user", "content": "..." } ],   // 仍必须是完整的「这一轮」消息
+  "stream": true,
+  "chatId": 12        // 可选。省略/为 null = 新建会话（第一轮）
+}
+```
+
+响应：**SSE 流原样透传，不做任何包装**（不要改这个！）。前端唯一的额外信息来源是
+**响应头**：
+
+| 头 | 说明 |
+| --- | --- |
+| `x-chat-id` | 这一轮落库的会话 id。**第一轮前端靠它把临时会话换成真 id**。存库失败时**不带这个头**（前端据此显示「这轮没存上」）。 |
+| `x-chat-truncated` | 被裁掉的历史条数，`0` 或省略 = 没裁。前端据此显示「前面的对话被裁掉了 N 条」。 |
+
+> 为什么不用 SSE 里插一个自定义帧：那会破坏「响应原样透传」这条从第一天就定死的规矩，
+> 前端解析也会多一个分支。响应头没有这些问题。
+> ⚠️ `forward()` 现在返回的 Response 不能直接加头——**必须**改成
+> `new Response(res.body, { status, headers })` 复制一份，并在流式路径上保留
+> `res.body` 不动（body 是流，不能读）。
+
+### 3.7 `GET /api/me/models`（不变）
+
+## 已知边界（已决定接受，不要当 bug 修）
+
+1. **会话列表最多 200 条**（`chatStore.LIST_LIMIT`），超出静默截断、不分页。
+   单账号超过 200 个会话时侧边栏看不全——出现真实用户再说，别提前做分页。
+2. **`POST /api/me/chats` 返回的 `created_at` / `updated_at` 是应用进程的 `now()`**，
+   不是数据库里的值。前端**不得**拿它做「是否已同步」之类的判断；
+   下次 `GET` 列表时会被库里的真值覆盖。
+3. **删除是硬删、没有转储**：用户 2026-12-05 的决定，不是遗漏。
+   `relay_chats.deleted_at` 列存在但代码不读不写。
+4. **审计 `chat.delete` 只记会话 id**，不记标题不记内容——否则硬删就是自欺欺人。
+   审计写库失败不影响删除结果（`logAudit` 内部吞异常）。
+
+---
+
 ## 已知问题清单 → 已迁入 TECH-DEBT.md
 
 > 本节原来按 A/B/C/D 四档列了 2026-12-05 收尾时的全部已知问题。
-> **现在全文在 [TECH-DEBT.md](TECH-DEBT.md)**，编号对应关系：
+> **现在全文在 [TECH-DEBT.md](ledger/TECH-DEBT.md)**，编号对应关系：
 
 | 原编号 | 内容 | 现在在哪 |
 | --- | --- | --- |
-| A1 | 白名单模型名上游不认（实测 400） | [TECH-DEBT.md A5](TECH-DEBT.md#a5) |
-| A2 / A3 | 不验证模型名可用性 / 管理端不做校验 | [TECH-DEBT.md A5](TECH-DEBT.md#a5) 的「配套缺失」 |
-| — | **刷新后模型选择丢失、显示与实际发送不一致**（2026-12-05 用户报告） | [TECH-DEBT.md A6](TECH-DEBT.md#a6) |
-| B1 / B2 / B3 | ~~不支持联网搜索 / 图片~~ | ◐ **联网已做**（2026-12-06）；**图片只做了发送和当轮显示，历史不存** → [future/R2-CHAT-IMAGES.md](future/R2-CHAT-IMAGES.md)；附件 / 语音仍未做 |
-| B4 / B5 | 不支持删单条 / 不支持多开 | [TECH-DEBT.md E3](TECH-DEBT.md#e3)（✅ 已修） |
+| A1 | 白名单模型名上游不认（实测 400） | [TECH-DEBT.md A5](ledger/TECH-DEBT.md#a5) |
+| A2 / A3 | 不验证模型名可用性 / 管理端不做校验 | [TECH-DEBT.md A5](ledger/TECH-DEBT.md#a5) 的「配套缺失」 |
+| — | **刷新后模型选择丢失、显示与实际发送不一致**（2026-12-05 用户报告） | [TECH-DEBT.md A6](ledger/TECH-DEBT.md#a6) |
+| B1 / B2 / B3 | ~~不支持联网搜索 / 图片~~ | ◐ **联网已做**（2026-12-06）；**图片只做了发送和当轮显示，历史不存** → [CHAT-IMAGES.md](CHAT-IMAGES.md)；附件 / 语音仍未做 |
+| B4 / B5 | 不支持删单条 / 不支持多开 | [TECH-DEBT.md E3](ledger/TECH-DEBT.md#e3)（✅ 已修） |
 | B6 | 没有重新生成 / 编辑 / 复制 | 仍未做——不在本轮范围，没登记成技术债 |
 | B7 | 模型下拉只有白名单那几个 | 与 A5 一起决定范围 |
-| C1 | 上下文不裁剪 | [TECH-DEBT.md E2](TECH-DEBT.md#e2)（◐ 部分修） |
-| C2 / C3 | 换设备就丢 / 两标签互相覆盖 | [TECH-DEBT.md A3](TECH-DEBT.md#a3)（✅ 已修） |
+| C1 | 上下文不裁剪 | [TECH-DEBT.md E2](ledger/TECH-DEBT.md#e2)（◐ 部分修） |
+| C2 / C3 | 换设备就丢 / 两标签互相覆盖 | [TECH-DEBT.md A3](ledger/TECH-DEBT.md#a3)（✅ 已修） |
 | C4 | 移动端软键盘布局 | 未登记为技术债（需实机复现后再定） |
-| C5 | 没有 Markdown / 代码高亮 | [TECH-DEBT.md E1](TECH-DEBT.md#e1)（✅ 已修，**代码高亮是 V2 一起补的**） |
+| C5 | 没有 Markdown / 代码高亮 | [TECH-DEBT.md E1](ledger/TECH-DEBT.md#e1)（✅ 已修，**代码高亮是 V2 一起补的**） |
 | D1 | CF 前置下 Origin 校验只做过推演 | 未登记为技术债（属「待验证」，上线后遇 403 先查这里） |
-| D2 | `content-length` 缺失时体积闸门会读满 | [TECH-DEBT.md E4](TECH-DEBT.md#e4)（✅ 有意保留） |
+| D2 | `content-length` 缺失时体积闸门会读满 | [TECH-DEBT.md E4](ledger/TECH-DEBT.md#e4)（✅ 有意保留） |
 | D3 | `STATS_HARD_CAP` 超出只打日志 | 未登记为技术债（试点期接受） |
 
 > ⚠️ **这条只对附件 / 语音成立**。联网和图片已经开了；

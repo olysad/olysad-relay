@@ -2,7 +2,7 @@
 
 > **状态：✅ 已实施（2026-12-06），已上线到生产库（迁移 `20261218` 已执行）。**
 > 起因：用户实测发现「重新打开会话后问模型『我前面发的那张图是什么』，它答不上来」。
-> 技术债登记：[../TECH-DEBT.md 的 H0](../TECH-DEBT.md#h0)（已含落地结果）。
+> 技术债登记：[TECH-DEBT.md 的 H0](ledger/TECH-DEBT.md#h0)（已含落地结果）。
 > 本文件上半部分是**设计依据**（为什么这么设计、最容易错在哪），
 > 末尾的「实施差异」一节记**实际做出来和原计划不一样的地方**——以代码和那节为准。
 
@@ -186,7 +186,7 @@ alter table public.relay_chat_messages
 整个功能关闭（历史里回到 `[N 张图片]`，**不报错、不白屏**）。
 
 > ⚠️ **漏登记 `SECRET_KEYS` 不会报错，只会静悄悄地明文落库**——
-> 这是 [../PITFALLS.md](../PITFALLS.md) 记过的坑，加配置时第一件事就是登记。
+> 这是 [PITFALLS.md](ledger/PITFALLS.md) 记过的坑，加配置时第一件事就是登记。
 
 **管理页要加的**：一张「图片存储」卡片，五个输入框 + 一个「测试连接」按钮
 （复用 `lib/r2.ts` 的 `headBucket()`，只验证签名，不写任何东西）+ 开启/关闭开关。
@@ -215,12 +215,12 @@ alter table public.relay_chat_messages
 6. **`content-length` 与体积闸门**：`/api/chat` 的请求体本来就有 data URI，
    带图请求会很大。加取回历史图之后**请求体不会变大**（取回是服务端行为），
    但要确认 `forward()` 的体积闸门算的是**发往上游的体**，不是收到的体。
-7. **`contentWeight()` 要改**：现在图片一律记 2000 字符（[../TECH-DEBT.md H5](../TECH-DEBT.md#h5)）。
+7. **`contentWeight()` 要改**：现在图片一律记 2000 字符（[TECH-DEBT.md H5](ledger/TECH-DEBT.md#h5)）。
    改存 key 之后，历史图的真实成本是「取回后发给上游的字节」，权重得跟着重算，
    否则裁剪会裁错。
 8. **`trimHistory()` 可能把带图消息裁掉**：裁掉之后追问就看不到图了。
    要么给带图消息更高保留优先级，要么在「前面的对话被裁掉了 N 条」的提示里说明。
-9. **`/api/chat` 已经 1000 行**（[../TECH-DEBT.md H1](../TECH-DEBT.md#h1)）。
+9. **`/api/chat` 已经 1000 行**（[TECH-DEBT.md H1](ledger/TECH-DEBT.md#h1)）。
    这次**必须**只留一行调用，逻辑全进 `lib/r2.ts`，不要再往 route 里塞。
 
 ## 六、改动清单

@@ -441,7 +441,7 @@ $$;
 -- ==============================================================
 -- 站内网页对话（/chat）的服务端存储，见 migrations/20261215_relay_chats.sql
 --
--- 字段名与 docs/CHAT-UI.md、docs/TECH-DEBT.md 的 A3 **完全一致，不要改名**。
+-- 字段名与 docs/CHAT-UI.md、docs/ledger/TECH-DEBT.md 的 A3 **完全一致，不要改名**。
 -- 三件事必须同时成立（少一件这张表就裸奔，见 20261213 / 20261214 的教训）：
 --   1. RLS 开启且**不写任何 policy**（默认拒绝）；
 --   2. revoke anon / authenticated 的表级权限（双层防护，RLS 被误关也读不到）；

@@ -46,7 +46,7 @@ import {
   requestHost,
   validateChatBody,
 } from "../src/app/api/chat/guard";
-// chatLimits 是 V2 契约里的共享限额与纯函数（Lead 落盘，见 docs/CHAT-V2-CONTRACT.md）。
+// chatLimits 是 V2 契约里的共享限额与纯函数（Lead 落盘，见 docs/CHAT-UI.md「接口契约」）。
 // 这些函数被 guard / route / chatStore / 前端四处共用，数字只在这里定义一次，
 // 所以测试直接对着真实现打，不 mock。
 import {

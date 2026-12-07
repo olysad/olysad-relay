@@ -22,7 +22,7 @@ export const dynamic = "force-dynamic";
  * 聊天图是私密内容。桶是私有的，前端如果拿到签名 URL，等于「拿到链接谁都能看」，
  * 而且 URL 会进浏览器历史、进 referer、被中间代理缓存。代理这一跳多花的是我们
  * 自己的出口流量（R2 出口免费），换来的是**只有本人能看到自己的图**。
- * 详细取舍见 `docs/future/R2-CHAT-IMAGES.md` 3.3。
+ * 详细取舍见 `docs/CHAT-IMAGES.md` 3.3。
  *
  * ## 🚨 越权红线（改这个文件前先读）
  *

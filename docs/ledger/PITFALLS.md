@@ -234,7 +234,7 @@ Vercel 上就别指望它精确。现在的做法：`ratelimit.hitLoginRateLimit
 > （见下面「CDN 前置后按首段取 IP」）。现在**不再由谁「实测过所以可信」来兜**，
 > 而是由后台的 `ip_trust_mode` **显式声明**信任来源，拿不到可信值就 fail-closed。
 > 「靠部署环境保证」改成「靠配置声明」，改部署架构就得同步改配置。
-> 结论见 [SECURITY.md](SECURITY.md) 的「可信客户端 IP」与「按 IP 做限流键」两节。
+> 结论见 [SECURITY.md](../SECURITY.md) 的「可信客户端 IP」与「按 IP 做限流键」两节。
 
 **公网上的登录页一定会被扫（2026-12-03）**。被刷不说明被针对：首页 curl 示例里就写着域名，
 扫全网的机器人撞上来、看到 `/login` 就试，很正常。这次字典里的 `olysad-relay`、`olysad`
@@ -276,7 +276,7 @@ Vercel 上就别指望它精确。现在的做法：`ratelimit.hitLoginRateLimit
   3. 拿不到可信 IP → `null`，登录退化成只按用户名限流（宁可少拦，不误封）；
   4. 外加一道自检：5 分钟内单 IP 占登录请求 **> 50% 且样本 ≥ 20** 打 `console.warn`，
      让下一次同类问题**至少有个信号**，不用再等人工排查。
-  配置步骤与**四种**模式各信任谁，见 [SECURITY.md](SECURITY.md) 的「[可信客户端 IP](SECURITY.md#可信客户端-ip2026-12-04)」。
+  配置步骤与**四种**模式各信任谁，见 [SECURITY.md](../SECURITY.md) 的「[可信客户端 IP](../SECURITY.md#可信客户端-ip2026-12-04)」。
   模式全集是 `cloudflare` / `vercel` / `direct` / `none`，**`direct` 和 `none` 都返回 `null`**
   （`direct` 是「明确声明这是直连、谁都不信」，`none` 是「没声明」），效果一样、语义不同，
   写部署文档时别把它们混成一种。
@@ -414,7 +414,7 @@ Cookie 是 `SameSite=Lax`（`auth.ts:201,213`），它只挡跨站 POST——
   `Sec-Fetch-Site` 只认 `same-origin` / `none`，**`same-site` 一律拒**——那正是 Lax 挡不住的子域攻击。
 - **拒绝原因只进日志**，响应里不写「你差哪个头」；状态码用 **403** 不用 401
   （401 会让人以为是登录问题而去刷会话）。
-- 细节与自检清单见 [SECURITY.md](SECURITY.md) 的「`/api/chat` 的 CSRF 防线」。
+- 细节与自检清单见 [SECURITY.md](../SECURITY.md) 的「`/api/chat` 的 CSRF 防线」。
 
 **网页版记录 `key_id` 为 null，按密钥筛选会漏（2026-12-05 上线当天就踩到，且第一版修出了越权）**。
 网页对话不产生密钥，于是它在 `relay_usage` 里的 `key_id` **恒为 null**。而控制台的筛选器
@@ -437,7 +437,7 @@ Cookie 是 `SameSite=Lax`（`auth.ts:201,213`），它只挡跨站 POST——
   加这类筛选前先跑一句基数统计（`where key_id is null` 有几行、其中 `user_id is null` 有几行），
   别假设「null 就是新功能产生的」。
 - 回归测试：`tests/usage-scope.test.ts` 里有一条**越权回归对照**——手写修复前的筛选条件
-  必须能筛出那条别人的记录，证明测试真能抓到 bug。细节见 [QUOTA.md](QUOTA.md)。
+  必须能筛出那条别人的记录，证明测试真能抓到 bug。细节见 [QUOTA.md](../QUOTA.md)。
 
 **`setWebModelWhitelist([])` 会「删配置 → 回退默认名单 → 全开」，不是「关闭」（2026-12-05，很隐蔽）**。
 网页对话模型白名单（`relay_settings.web_model_whitelist`）的读取有**三级回退**：

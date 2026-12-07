@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
  * 现在只回「活没活 + 统计开没开」，这两个不敏感；
  * 上游地址只有管理员在 /admin（要登录）里才看得到。
  *
- * 2026-12-04 加了 `ipTrust`（见 docs/PITFALLS.md 里 CDN 前置那条）：
+ * 2026-12-04 加了 `ipTrust`（见 docs/ledger/PITFALLS.md 里 CDN 前置那条）：
  * 现在「拿到的客户端 IP 可不可信」由后台的 `ip_trust_mode` 决定，
  * 这值配错了的表现是**静默降级**——限流照样回 200，只是按 CF 节点 IP 计数、
  * 等于没生效。放在这个公开健康检查里，是为了让部署完成后一条 curl 就能确认

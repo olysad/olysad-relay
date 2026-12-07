@@ -8,7 +8,7 @@
  * 改成服务端存。这个文件就是那次迁移的对陆地。
  *
  * 设计背景、取舍、为什么硬删，见 `docs/CHAT-UI.md` 的「对话历史」一节和
- * `docs/TECH-DEBT.md` 的 A3。
+ * `docs/ledger/TECH-DEBT.md` 的 A3。
  *
  * ## 两条铁律（改这个文件前先看）
  *
@@ -58,7 +58,7 @@ export type ChatRole = "user" | "assistant" | "system";
 /**
  * 一条历史图片引用（服务端 R2 里的对象）。
  *
- * 形状是契约（docs/future/R2-CHAT-IMAGES.md 1.1 + /tmp 契约 1.1）定死的：
+ * 形状是契约（docs/CHAT-IMAGES.md 1.1）定死的：
  * **只有** `key` / `mime` / `bytes` 三个字段。不要加 `w` / `h`——
  * 落库前不说解码，加了就得为一个展示细节引一个图像库。
  */

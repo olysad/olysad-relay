@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
  *   500  → { error: "读取对话列表失败" } / { error: "新建会话失败" }
  *   405  → 其余方法（带 allow 头）
  *
- * 契约见 `docs/CHAT-V2-CONTRACT.md` 3.1 / 3.2，字段名和状态码**不要自己发挥**。
+ * 契约见 `docs/CHAT-UI.md` 「接口契约」3.1 / 3.2，字段名和状态码**不要自己发挥**。
  *
  * ## 为什么要这个接口
  *

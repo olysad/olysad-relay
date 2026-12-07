@@ -12,7 +12,7 @@ import { getIpTrustMode, getOriginVerifyKey, type IpTrustMode } from "./settings
  * 审计里记成 162.158.14.22 / 162.158.19.23 两个不同的 CF 节点，登录 IP 限流的两条请求
  * 落进了两个不同的桶，等于**彻底失效**。这不是猜的，是扒生产日志看出来的。
  *
- * 实测出来的三个路径（见 docs/PITFALLS.md 里「CDN 前置后按首段取 IP」那条）：
+ * 实测出来的三个路径（见 docs/ledger/PITFALLS.md 里「CDN 前置后按首段取 IP」那条）：
  *
  *   | 路径              | CF-Connecting-IP | X-Forwarded-For 首段        |
  *   | ----------------- | ---------------- | --------------------------- |
@@ -41,7 +41,7 @@ import { getIpTrustMode, getOriginVerifyKey, type IpTrustMode } from "./settings
  * ## 头名大小写
  *
  * 一律用 `headers.get("小写名")`。`Headers` 自己就把头名归一化成小写，
- * 别写成比较大小写（见 docs/PITFALLS.md「别在 Route Handler 里指望头名严格区分大小写」）。
+ * 别写成比较大小写（见 docs/ledger/PITFALLS.md「别在 Route Handler 里指望头名严格区分大小写」）。
  */
 
 /** IP 是从哪条路拿到的。`none` = 不可信 / 没拿到。 */

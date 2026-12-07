@@ -8,7 +8,7 @@
  * 这里只回答四件事：「现在有哪些模型」「发送后到了什么增量」「这次为什么失败」
  * 「我的会话列表长什么样」。
  *
- * ## 五个接口（契约见 `docs/CHAT-V2-CONTRACT.md` 第 3 节，都不是这里定的）
+ * ## 五个接口（契约见 `docs/CHAT-UI.md` 「接口契约」，都不是这里定的）
  *
  *   GET    /api/me/models         → { models: string[], open: boolean }
  *   GET    /api/me/quota          → { limit, spent, remaining, percent, over }

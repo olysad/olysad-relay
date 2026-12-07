@@ -142,7 +142,7 @@
 
 - **充值口径是美元本金**：顶部输入「目标本金（美元）」（默认 $10），
   输入时 debounce 调 `GET /api/pay/afdian/quote` 实时显示报价：
-  **服务费**（后台分段累进阶梯，默认 0 起 10%、$10 起 8%、$30 起 5%）、
+  **服务费**（后台可配的分段累进阶梯，规则见 [BILLING.md](BILLING.md#充值服务费阶梯表--分段累进)）、
   **应付人民币** =（本金 + 服务费）× 汇率。
   点「去爱发电支付」= **POST 建单**：当前页先弹遮罩模态「正在创建订单」（至少 2.5 秒），
   建单成功后模态切换成订单信息（订单号 / 目标额度 / 服务费 / 应付 +
@@ -505,7 +505,7 @@ curl "https://你的域名/api/balance?days=7" \
 > 你发的图只在**当前这次打开的会话页面里**能看到；从侧边栏重新打开同一个会话，
 > 图片位置只剩一行「[N 张图片]」的字。而且这时候问模型「我前面发的那张图是什么」，
 > **它答不上来**——因为图根本没存，服务端只有那行占位文字。
-> 方案已经写好，见 [future/R2-CHAT-IMAGES.md](future/R2-CHAT-IMAGES.md)。
+> 方案已经写好，见 [CHAT-IMAGES.md](CHAT-IMAGES.md)。
 
 > ⚠️ **仍然不够好的地方**（多会话 / 删除 / Markdown / 代码高亮都已经有了，
 > 下面这些是还没做的）：
@@ -518,7 +518,7 @@ curl "https://你的域名/api/balance?days=7" \
 > | **列表最多 200 条会话** | 更早的会话不会出现在列表里，没有翻页、也没有搜索 |
 > | **附件 / 语音** | 还没做，没有入口 |
 >
-> 完整清单见 [TECH-DEBT.md](TECH-DEBT.md)（修没修以它为准）；
+> 完整清单见 [TECH-DEBT.md](ledger/TECH-DEBT.md)（修没修以它为准）；
 > 设计与取舍见 [CHAT-UI.md](CHAT-UI.md)。
 
 ### 不产生任何密钥
@@ -549,9 +549,9 @@ curl "https://你的域名/api/balance?days=7" \
 > 单价表是从 llm24.net 人工抄的，不是上游的模型列表。
 > 上线当天 `deepseek-v4-flash` 每次都返回 **HTTP 400**，而它是默认名单里的第一个。
 > **加模型要同时确认两件事**：① 上游真实可用；② 单价表里有非零价。
-> 详见 [CHAT-UI.md](CHAT-UI.md) 的「模型名的可信度」和 [PITFALLS.md](PITFALLS.md)。
+> 详见 [CHAT-UI.md](CHAT-UI.md) 的「模型名的可信度」和 [PITFALLS.md](ledger/PITFALLS.md)。
 
-> 管理员改名单的地方和坑（**清空 ≠ 关闭**，见 [PITFALLS.md](PITFALLS.md)）在
+> 管理员改名单的地方和坑（**清空 ≠ 关闭**，见 [PITFALLS.md](ledger/PITFALLS.md)）在
 > `/admin` →「网站设置」；接口形状见下面「接口一览」的 `web_models` 一行。
 
 ### 出错了看到什么

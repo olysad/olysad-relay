@@ -6,7 +6,7 @@
  * 2026-12-06 之前网页对话只把图片数压成 `[N 张图片]` 写进 `content` 列——
  * 刷新页面后图就没了，追问「我前面发的那张图是什么」模型也答不上来。
  * 现在图落到 R2，`relay_chat_messages.images` 只存 `{key, mime, bytes}`。
- * 完整方案见 `docs/future/R2-CHAT-IMAGES.md`。
+ * 完整方案见 `docs/CHAT-IMAGES.md`。
  *
  * ## 依赖方向（重要）
  *

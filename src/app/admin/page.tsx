@@ -583,7 +583,7 @@ function AdminView({ username }: { username: string }) {
         {/*
           ===== 可信客户端 IP（2026-12-04 加界面）=====
           背景：前置 Cloudflare 后 X-Forwarded-For 首段变成 CF 节点 IP，登录 IP 限流和
-          审计来源 IP 一起失真（见 docs/PITFALLS.md）。取哪个头由 ip_trust_mode 声明，
+          审计来源 IP 一起失真（见 docs/ledger/PITFALLS.md）。取哪个头由 ip_trust_mode 声明，
           不再由代码猜；cloudflare 模式下还要用 origin_verify_key 校验「请求真的过了 CF」。
 
           这两个键**原先只有接口、没有界面**（README 里教管理员用 curl 手打 POST），

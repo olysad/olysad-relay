@@ -149,7 +149,7 @@ grep -rin "aihubmix" src/app --include=*.tsx --include=*.ts
 | --- | --- | --- |
 | 配置键名（数据契约） | `src/app/admin/pageScript.ts` 的 `payload.aihubmix_api_key`、`clearField('aihubmix_api_key', …)` | ✅ 允许 |
 | 服务端注释 / 类型 / 报错文案 | `src/app/api/admin/settings/route.ts`（注释 + `badRequest("aihubmix_api_key 必须是字符串")`） | ⚠️ 报错文案理论上会给管理员看到，但它是字段名不是厂商名，可接受 |
-| **界面可见文案** | `src/app/admin/page.tsx:171`：「AIHubMix 的 `/v1/models` 不返回价格……」 | ❌ **当前违规，待修**（已登记为 [TECH-DEBT.md 的 D2](TECH-DEBT.md#d2)） |
+| **界面可见文案** | `src/app/admin/page.tsx:171`：「AIHubMix 的 `/v1/models` 不返回价格……」 | ❌ **当前违规，待修**（已登记为 [TECH-DEBT.md 的 D2](ledger/TECH-DEBT.md#d2)） |
 
 > `page.tsx:171` 这段是 JSX 里的普通段落，**会直接渲染给管理员看**，违反上面这条规则。
 > 而且它同时泄露了「上游不返回价格」这个事实 + 上游名字。
@@ -333,9 +333,9 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
 
 > **技术债已集中汇总，本文件不再展开。**
 > 全项目技术债（含本节原「未结算记录自检指标」、`/api/pricing` 路由层写 SQL 等）
-> 见 **[TECH-DEBT.md](TECH-DEBT.md)**：
-> - 管理页「未结算记录」自检指标 → [TECH-DEBT.md 的 A2](TECH-DEBT.md#a2) 相关段落
-> - `/api/pricing` 在路由层写 SQL → [TECH-DEBT.md 的 D1](TECH-DEBT.md#d1)
+> 见 **[TECH-DEBT.md](ledger/TECH-DEBT.md)**：
+> - 管理页「未结算记录」自检指标 → [TECH-DEBT.md 的 A2](ledger/TECH-DEBT.md#a2) 相关段落
+> - `/api/pricing` 在路由层写 SQL → [TECH-DEBT.md 的 D1](ledger/TECH-DEBT.md#d1)
 >
 > 新代码按上面的规矩来；有空时按 TECH-DEBT.md 写的方案逐个清掉。
 > **「修没修」只以 TECH-DEBT.md 为准。**
@@ -365,15 +365,15 @@ if (error) return error;   // ← 判 error，绝不能写 if (!user)
 > 审查结论：整体「好」偏上——类型纪律干净（无 `any`、无 `@ts-ignore`、无 `TODO` 欠账）、
 > 无循环依赖、注释质量是强项。
 >
-> **本节的 A/B/C/D 条目已全部迁入 [TECH-DEBT.md](TECH-DEBT.md)**，编号保持一致：
+> **本节的 A/B/C/D 条目已全部迁入 [TECH-DEBT.md](ledger/TECH-DEBT.md)**，编号保持一致：
 >
 > | 原编号 | 内容 | 现在在哪 |
 > | --- | --- | --- |
-> | A1 | `.limit(5000)` 静默截断 | [TECH-DEBT.md A1](TECH-DEBT.md#a1)（**✅ 已修**，本节原文已过时） |
-> | A2 | 「分不出去的钱」只打 warn | [TECH-DEBT.md A2](TECH-DEBT.md#a2) |
-> | B1–B5 | `pageScript.ts` 前端脚本层 | [TECH-DEBT.md B1–B5](TECH-DEBT.md#b1) |
-> | C1–C3 | 结构与测试 | [TECH-DEBT.md C1–C3](TECH-DEBT.md#c1) |
-> | D | 明确「不用改」的 | [TECH-DEBT.md 的 G 节](TECH-DEBT.md#g-明确不用改的免得以后有人当成问题去优化) |
+> | A1 | `.limit(5000)` 静默截断 | [TECH-DEBT.md A1](ledger/TECH-DEBT.md#a1)（**✅ 已修**，本节原文已过时） |
+> | A2 | 「分不出去的钱」只打 warn | [TECH-DEBT.md A2](ledger/TECH-DEBT.md#a2) |
+> | B1–B5 | `pageScript.ts` 前端脚本层 | [TECH-DEBT.md B1–B5](ledger/TECH-DEBT.md#b1) |
+> | C1–C3 | 结构与测试 | [TECH-DEBT.md C1–C3](ledger/TECH-DEBT.md#c1) |
+> | D | 明确「不用改」的 | [TECH-DEBT.md 的 G 节](ledger/TECH-DEBT.md#g-明确不用改的免得以后有人当成问题去优化) |
 >
 > ⚠️ **A1 的原文曾写「待修」，但代码在 2026-12-05 已经改好了**
 > （`usage.ts` 已翻页到底，提交 `f98447e`）。这类「文档和代码对不上」正是
