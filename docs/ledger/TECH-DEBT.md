@@ -967,7 +967,8 @@
     （钉住 `closest("g")` 不能被改回 `parentElement`）；`x/y/width/height` 非数字时
     不再写 NaN 进属性。这四条变异（`/2`→`*2`、漏加半宽、closest→parentElement、去掉 NaN 防护）
     现在都会红。
-- **同轮追问（2026-12-08）**：用户截图反馈「任务框有字了，但上面的 section 条还是空白」。
+- **同轮追问 ①（2026-12-08）**：用户截图反馈「任务框有字了，但上面的 section 条还是空白」。
+  ⚠️ 这一条的 CSS 修法**实际没生效**，真正原因见 [J5](#j5)。
   查出来是**另一个独立问题**：mermaid 12.4.1 的样式把 `.section-type-N` 的 fill
   **同时挂在 `rect` 和 `text` 上**，section 标题因此被染成和它自己底色完全一样的颜色
   （实测两者都是 `rgb(236,236,255)`）。任务框文字走 `.task` 类，命不中这条规则，
@@ -979,6 +980,59 @@
   标签实现，配完要看产物结构验证，别只看 `getConfig()` 读出来对不对（J3 已经栽过一次）。
   另一半教训：**库的样式 bug 也会伪装成「我们的渲染坏了」。** 排查时先量
   `getComputedStyle`，别急着怀疑自己的 sanitize / 配置。
+
+<a id="j5"></a>
+### J5. **section 标题仍空白 + 整张图被压扁** —— CSS 特异性与 SVG 宽度 ✅ 已修（2026-12-08）
+
+> J4 的修复上线后用户**再次**截图反馈：任务框文字正常，但 section 条依旧空白。
+> 这次**没有直接改代码**，先在 Playwright + 线上登录态下抓真实 DOM，量出两条独立原因。
+
+- **取证方法**：Playwright 登录线上（`test` 账号）→ `/chat?chat=28` → 轮询到
+  `svg#mmd-8`（真实的 journey 图）→ 读 `getComputedStyle` 和 `document.styleSheets`
+  里每条命中的规则。
+- **原因 1：CSS 被 mermaid 的 ID 规则压过（J4 的修法没生效）**
+  - 我们的：`.ch-mermaid svg text[class*="section-type-"] { fill: #1f2328 }`，特异性 (0,2,1)
+  - mermaid：`#mmd-8 .task-type-0, #mmd-8 .section-type-0 { fill: rgb(236,236,255) }`，特异性 (1,1,0)
+  - **ID 选择器赢**，section 文字仍被染成和底色相同的颜色。
+  - J4 的验证失败在**只看产物字符串里有这条规则**，没看它**在浏览器里是否胜出**——
+    典型的「断言账面数，不是结果」。
+- **原因 2：整张图被压扁（用户没提，但更严重）**
+  - mermaid 给 SVG 写 `width="100%"` + `max-width:<自然宽度>`，意思是「能缩到比自然宽度更窄」；
+    `chat/styles.ts` 里又补了 `max-width: 100%`，双重允许收缩。
+  - 结果：2100×540 的旅程图被塞进 340px 容器 → **等比缩成 318×82，文字高度只剩 4px**，
+    看上去就是「一整条空白」。
+- **实测对比（本地 127.0.0.1 + 真实 chatCss + tsc 编译的真实 sanitize + 真实 mermaid）**：
+
+  | CSS 写法 | section 文字计算出的 fill | 是否生效 |
+  | --- | --- | --- |
+  | 原写法（无 !important） | `rgb(236,236,255)` | ❌ |
+  | 提高特异性（双 class） | `rgb(236,236,255)` | ❌ |
+  | `:is()` 提权 | `rgb(236,236,255)` | ❌ |
+  | **`!important`** | `rgb(31,35,40)` | ✅ |
+  | 内联 style 属性 | `rgb(31,35,40)` | ✅（但要改 sanitize，没采用） |
+
+- **修法**：
+  1. section 文字规则加 `!important`（`.ch-mermaid svg text[class*="section-type-"] { fill: #1f2328 !important }`）；
+  2. `.ch-mermaid svg` 改成 `width:auto; max-width:none`，放开自然尺寸，超宽由
+     `.ch-mermaid` 的 `overflow-x:auto` 横向滚动。
+- **试过但无效的方案**：`journey.sectionColours: ["#1f2328"]` —— mermaid 会把数组**追加**
+  而不是替换（实测变成 `["#fff","#1f2328"]`，仍取第 0 个 `#fff`），且 section 文字本来
+  就不消费这个配置，颜色完全来自内嵌 `<style>` 的 `.section-type-N` 规则。
+- **验证**：
+  - 本地 127.0.0.1 起 `next start`，加载真实页面样式表 + 线上同构的
+    `#mmd-8 .section-type-0` 规则：section 文字 `rgb(31,35,40)`、底色 `rgb(236,236,255)`、
+    `max-width: none`、`overflow-x: auto` 全部符合预期；
+  - 真实 mermaid 渲染：宽旅程图恢复 2100×540（原 318×82），文字高度 19px（原 4px）；
+    流程图 185×351 不超宽、不滚动，没有误伤；
+  - 4 条变异（去掉 `!important` / 恢复 `max-width:100%` / 去掉 `width:auto` /
+    容器去掉 `overflow-x`）全部变红。
+- **教训（三条）**：
+  1. **验证第三方库的样式覆盖，必须在浏览器里看 `getComputedStyle` 的最终值**，
+     不能只看「我写了这条规则」。CSS 特异性、注入顺序、`!important` 都只在运行时见分晓。
+  2. **用户的截图要当数据读**：他说「上面的方框空白」，实际是 2100px 的条被压成 82px 高，
+     字缩到 4px——「空白」和「压扁」在截图上长得一样。
+  3. **先在本地回环地址跑真实 DOM 验证，再推送**（用户明确要求）。这次本地复现出了
+     和线上完全一致的现象，才避免了第三次盲改。
 
 ### 前置条件
 

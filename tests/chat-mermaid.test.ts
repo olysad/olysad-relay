@@ -313,7 +313,42 @@ describe("🔒 旅程图 section 标题不能隐形（字色 = 底色）", () =>
     );
   });
 
-  it("② 选择器必须限定到 text：写宽了会把 rect 的底色也改掉", async () => {
+  it("② 规则必须带 !important：mermaid 用的是 #<svgid> ID 选择器，不加就压不过", async () => {
+    /*
+     * 线上真实回归（2026-12-08 第二轮）：第一版写了不带 !important 的规则，
+     * 本地看着对，线上却完全无效——因为 mermaid 注入的规则是
+     *   #mmd-8 .task-type-0, #mmd-8 .section-type-0 { fill: rgb(236,236,255) }
+     * 特异性 (1,1,0)，比任何类组合都高。实测「双 class」「:is() 提权」都压不过，
+     * 只有 !important 有效。
+     */
+    const { chatCss } = await import("../src/app/chat/styles");
+    const m = /\n\s*\.ch-mermaid\s+svg\s+text\[class\*=["']section-type-["']\]\s*\{([^}]*)\}/.exec(chatCss);
+    assert.ok(m, "找不到 section 文字配色规则");
+    assert.match(m![1]!, /fill:\s*#1f2328\s*!important/, "fill 必须带 !important，否则被 mermaid 的 ID 规则覆盖");
+  });
+
+  it("③ SVG 不能被压扁：不允许 max-width:100% 之类把图缩到容器宽", async () => {
+    /*
+     * 线上真实回归（2026-12-08 第二轮）：2100px 宽的旅程图被塞进 340px 容器后
+     * 等比缩成 318x82，文字高度只剩 4px，看起来就是「一条空白」。
+     * 规则应该是 width:auto + max-width:none，超宽交给 .ch-mermaid 横向滚动。
+     */
+    const { chatCss } = await import("../src/app/chat/styles");
+    /** 去注释：注释里会提到 max-width:100% 这个「曾经写错」的例子，不该被当成违规 */
+    const stripComments = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "");
+    const m = /\n\.ch-mermaid\s+svg\s*\{([^}]*)\}/.exec(stripComments(chatCss));
+    assert.ok(m, "找不到 .ch-mermaid svg 规则");
+    const body = m![1]!;
+    assert.match(body, /max-width:\s*none/, "必须 max-width:none，放开 mermaid 写的自然宽度");
+    assert.match(body, /width:\s*auto/, "必须 width:auto，不然 SVG 会被拉满/压缩");
+    assert.doesNotMatch(body, /max-width:\s*100%/, "不能保留 max-width:100%（这就是压扁图的原因）");
+    // 外层容器必须能横向滚动，否则放宽后会撑破布局
+    const box = /\n\.ch-mermaid\s*\{([^}]*)\}/.exec(stripComments(chatCss));
+    assert.ok(box, "找不到 .ch-mermaid 规则");
+    assert.match(box![1]!, /overflow-x:\s*auto/, ".ch-mermaid 必须 overflow-x:auto，超宽的图靠滚动看");
+  });
+
+  it("④ 选择器必须限定到 text：写宽了会把 rect 的底色也改掉", async () => {
     const { chatCss } = await import("../src/app/chat/styles");
     const rules = [...chatCss.matchAll(/([^{}]*section-type[^{}]*)\{([^}]*)\}/g)];
     const wide = rules.filter(([, sel]) => !/\btext\[/.test(sel!));

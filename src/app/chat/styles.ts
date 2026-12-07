@@ -132,21 +132,31 @@ export const chatCss = `
   padding: 10px;
 }
 .ch-mermaid svg {
-  /* mermaid 会给 SVG 写固定 max-width，这里放开让它在窄屏上缩小 */
-  max-width: 100%;
+  /* 🚨 不要缩宽度（2026-12-08 实测改）。
+     mermaid 给 SVG 写的是 width="100%" 加 max-width:<自然宽度>，意思是「能缩到比
+     自然宽度更窄」。这里以前又补了一条 max-width:100%，双重允许收缩——于是
+     2100px 宽的旅程图被塞进 340px 的容器，等比缩成 318x82，**文字高度只剩 4px**，
+     看上去就是「一整条空白」。
+     现在放开成自然尺寸，超宽的由外层 .ch-mermaid 横向滚动。宁可滚，也不要糊。 */
+  width: auto;
+  max-width: none;
   height: auto;
   display: block;
+  /* 自然尺寸小于容器时居中；大于容器时靠左（横向滚动从左边开始看） */
   margin: 0 auto;
 }
 /* ---- 旅程图 section 标题看不见（2026-12-08）----
-   mermaid 12.4.1 的样式把 .task-type-N / .section-type-N 的 fill 同时挂在
-   rect 和 text 元素上：rect 上色是对的，但 text 也上了**和它自己底色完全一样**
-   的颜色（实测 section 文字与 rect 都是 rgb(236,236,255)），于是标题等于隐形。
-   任务框文字不受影响，因为它走 .task 类、命不中这条规则。
-   这里只把文字的 fill 改回正文色，rect 的底色保持主题不变。
-   注意必须用 text[class*=] 限定选择器，别写成 .section-type-N——那会把 rect 也改掉。 */
+    mermaid 12.4.1 把 .section-type-N 的 fill 同时挂在 rect 和 text 上：rect 上色
+    是对的，但 text 也上了和它自己底色完全一样的颜色（实测都是 rgb(236,236,255)），
+    于是标题等于隐形。任务框文字走 .task 类，命不中这条规则，所以只有 section 隐形。
+    这里只把文字改回正文色，rect 的底色保持主题不变。
+    ⚠️ 两处讲究，都实测过，别改回去：
+      1) **必须 !important**。mermaid 的规则是 #<svgid> .section-type-0 —— ID 选择器
+         特异性 (1,1,0)，比任何类组合都高。实测「提高特异性（双 class）」「:is() 提权」
+         全都压不过它，只有 !important 和写内联 style 有效。
+      2) **必须用 text[class*=] 限定**，别写成 .section-type-N —— 那会把 rect 的底色也改掉。 */
 .ch-mermaid svg text[class*="section-type-"] {
-  fill: #1f2328;
+  fill: #1f2328 !important;
 }
 
 /* 渲染不了 / 还在写：按代码块显示 */
