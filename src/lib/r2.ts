@@ -41,9 +41,12 @@
  * ### 3. 对象 key 的第一段必须是 `u<userId>/`
  *
  * 对象存储本身**不做鉴权**，桶是私有的、只走 `/api/img/<key>` 代理。
- * 代理那一层靠 `key.startsWith("u" + userId + "/")` 判断归属，
- * 所以这里的 key 格式就是鉴权契约的一半——改格式前先看
- * `src/app/api/img/[...key]/route.ts`。
+ * 代理那一层把 key 与 `KEY_SHAPE`（`u<userId>/c<chatId>/<uuid>.<ext>`）
+ * 做**整串形状匹配**，再把捕获到的 user id 和会话 id **比数值**判归属——
+ * 不是 `startsWith`：前缀判断放得过 `u1/../u12/...` 这类穿越（详见
+ * `src/app/api/img/[...key]/route.ts` 的 `ownedByUser()`）。
+ * 所以这里的 key 格式就是鉴权契约的一半——改格式前先看那个文件和
+ * `src/app/api/chat/r2Images.ts` 的 `isOwnImageKey()`。
  *
  * 中间段 `c<chatId>/` 只是分组（方便人工在桶里按会话找图的来源），
  * **不参与归属判断**。新建会话第一轮落库时 chatId 可能还不存在，此时写 `c0`

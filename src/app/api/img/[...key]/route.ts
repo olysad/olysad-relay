@@ -107,7 +107,7 @@ export async function GET(_req: NextRequest, ctx: Ctx): Promise<Response> {
   const key = (segs ?? []).join("/");
   if (!key) return notFound();
 
-  // ③ 归属：**先判前缀，再去问 R2**。顺序是有意的——
+  // ③ 归属：**先判形状 + 归属，再去问 R2**。顺序是有意的——
   //    越权的 key 不该产生一次 R2 请求（既省流量，也不给攻击者拿「响应时间差」探测的机会）
   if (!ownedByUser(key, user.id)) return notFound();
 
