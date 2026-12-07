@@ -495,3 +495,42 @@ revoke all on table public.relay_chats from anon;
 revoke all on table public.relay_chats from authenticated;
 revoke all on table public.relay_chat_messages from anon;
 revoke all on table public.relay_chat_messages from authenticated;
+
+-- ============================================================
+-- relay_web_search_log —— 网页对话联网搜索的调用流水（2026-12-06，迁移 20261217）
+--
+-- 为什么单独一张表、不往 relay_usage 加列：
+--   搜索不产生 token，而限额是按 relay_usage 求和判定的（那是个判定层），
+--   往里插 0-token 的行会把「已花金额」的口径弄脏；而且搜索费由站长承担、不进用户额度，
+--   本来就不是同一个账本里的东西。这张表只用于对账与成本展示，不参与任何判定。
+--
+-- ⚠️ 这张表当初只写进了迁移、漏了这里。漏掉的表现不是报错，而是
+--    「按 README 新建的库能跑，但搜索流水一条都写不进去」——又一个静默失效，所以补上。
+-- ============================================================
+create table if not exists public.relay_web_search_log (
+  id           bigserial primary key,
+  created_at   timestamptz not null default now(),
+  -- 谁触发的：网页对话属于某个账号，可空（将来 API 入口也能用这张表）
+  user_id      bigint,
+  -- 哪次对话：方便追溯「这笔搜索是哪个会话花掉的」，可空
+  chat_id      bigint,
+  model        text,
+  query        text,          -- 搜索词（截断到 200 字，见 webSearch.ts）
+  ok           boolean not null default false,
+  -- 是否计费：ok 且拿到结果才算（供应商规则：无结果不计费）
+  billable     boolean not null default false,
+  result_count integer not null default 0,
+  duration_ms  integer not null default 0,
+  -- 供应商计费口径：每次成功搜索 5 元 / 1000 次
+  cost_cny     numeric(12,6) not null default 0,
+  cost_usd     numeric(12,6) not null default 0
+);
+
+create index if not exists relay_web_search_log_created_idx
+  on public.relay_web_search_log (created_at desc);
+create index if not exists relay_web_search_log_user_created_idx
+  on public.relay_web_search_log (user_id, created_at desc);
+
+alter table public.relay_web_search_log enable row level security;
+revoke all on table public.relay_web_search_log from anon;
+revoke all on table public.relay_web_search_log from authenticated;
