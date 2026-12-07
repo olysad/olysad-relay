@@ -17,7 +17,7 @@
  * | 实体关系图 | `erDiagram` | `<text>` | |
  * | 饼图 | `pie` | `<text>` | |
  * | 甘特图 | `gantt` | `<text>` | |
- * | 用户旅程 | `journey` | `<text>` | |
+ * | 用户旅程 | `journey` | `journey.textPlacement` 控制 | **默认 `fo`**，不是 `<text>`，见下 |
  * | 思维导图 | `mindmap` | `<text>` | 缩进敏感，缩进错会降级成代码块 |
  * | 时间线 | `timeline` | `<text>` | |
  * | 四象限 | `quadrantChart` | `<text>` | |
@@ -39,6 +39,14 @@
  * `sanitizeSvgElement()` 会把 `FOREIGNOBJECT` 整个删掉（安全需要），
  * 于是方框还在、文字没了。渲染侧因此显式关掉 HTML 标签（`MermaidBlock.tsx`
  * 的 `htmlLabels: false`），让所有图都走原生 `<text>`。改这里之前先看那段注释。
+ *
+ * ## 🚨 `htmlLabels: false` 管不到旅程图（2026-12-08 线上故障）
+ *
+ * `journey` 不走 `getEffectiveHtmlLabels()`，它自己读 `journey.textPlacement`
+ * （默认 `"fo"`）。所以传了 `htmlLabels: false`，旅程图仍然产出
+ * `<foreignObject>`，被下面的剥壳逻辑转成 `<text>`——**文字全糊在左上角**。
+ * 渲染侧因此额外传 `journey: { textPlacement: "old" }`（为什么不是 `"tspan"` 见 J4）。
+ * 见 `TECH-DEBT.md` 的 J4。
  *
  * ## 为什么单独一个纯 TS 文件
  *
@@ -216,42 +224,73 @@ export function looksComplete(source: string): boolean {
  *   - 文字不丢，而且不再依赖 mermaid 的 `htmlLabels` 配置是否生效
  *     （jsDelivr `+esm` 构建里这个配置**读得出来但不生效**，见
  *     `MERMAID_CDN_SOURCES` 的注释——所以这层剥壳是必需的兜底，不是可选项）。
+ *
+ * ## 🚨 foreignObject 自己没坐标时不许硬塞（2026-12-08 旅程图故障）
+ *
+ * 剥壳后的 `<text>` 若**既没有自己的 `x` / `y`，父级 `<g>` 也没有 `transform`**
+ * → 它是相对原点定位的，会落在 SVG 左上角。所有标签都这样时，就是**一团字糊在
+ * 左上角**（旅程图线上表现）。
+ *
+ * 为什么会缺坐标：`journey.textPlacement` 默认 `"fo"`，此时 mermaid 是
+ * `<foreignObject x=… y=… width=… height=…><div style="display:table">…`
+ * 的**表格布局**，文字的垂直居中靠 div 的 table-cell 实现，**根本不在 SVG 的
+ * 坐标里**；换成 `<text>` 就没有任何东西能表达这个位置了。
+ *
+ * 所以规则是：**有坐标才转换；没有坐标就按 BANNED 处理（删掉）**。
+ * 文字丢失是「少几个字」，坐标错乱是「整张图废掉」——宁可少字也不要糊。
+ * 根治在渲染侧（`journey.textPlacement: "old"`），这里只是防止以后再踩的兜底。
  */
 export function sanitizeSvgElement(svg: Element): Element {
   const BANNED = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED"]);
 
   /**
    * 把一个 `<foreignObject>` 换成一个 `<text>`：取它内部的纯文本，按位置塞回去。
+   * 取不到位置就返回 `false`，由调用方按 BANNED 删掉。
    *
    * 取文字用 `textContent` 而不是 `innerHTML`：**只要文字，不要任何标签**，
    * 这本身就完成了「去 HTML 化」。字体继承 SVG 根上的 `#id{font-family:...}`，
    * 所以不额外写 font-family（写了反而可能和主题的 `[data-look]` 规则打架）。
    */
-  const unwrapForeignObject = (el: Element): void => {
+  const unwrapForeignObject = (el: Element): boolean => {
     const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
     const doc = el.ownerDocument;
-    if (!doc) {
-      el.remove();
-      return;
-    }
-    const g = el.parentElement;
-    // 位置：foreignObject 自己没坐标时，退到父 <g> 上的 transform（mermaid 把
-    // translate 写在包着 label 的 <g> 上，foreignObject 是它的子节点）
-    const transform = el.getAttribute("transform") ?? g?.getAttribute("transform") ?? "";
+    if (!doc) return false;
+    // 真正承载 foreignObject 的 `<g>`（`<switch><foreignObject>` 那种包一层 switch 的，要再往上找）
+    const anchor = el.closest("g");
+    const x = el.getAttribute("x");
+    const y = el.getAttribute("y");
+    // 三种定位来源，按可靠性排：
+    //   1. 父 `<g>` 上的 transform（mermaid 把 translate 写在包着 label 的 `<g>` 上）；
+    //   2. foreignObject 自己的 transform；
+    //   3. foreignObject 自己的 x / y（此时 (x,y) 是盒子的左上角，文字要移到盒子中心）。
+    // ⚠️ 不能写成 `a ?? b ?? ""` 再判空：`transform=""` 会短路掉第 3 种来源。
+    const transform =
+      anchor?.getAttribute("transform") ||
+      el.getAttribute("transform") ||
+      "";
+    if (!transform && x === null && y === null) return false;
+
     const t = doc.createElementNS("http://www.w3.org/2000/svg", "text");
     t.setAttribute("dominant-baseline", "middle");
     t.setAttribute("text-anchor", "middle");
-    // 居中对齐：mermaid 的 label 容器里，文字是水平居中的；不带 transform 时靠 x/y 居中
-    if (transform) t.setAttribute("transform", transform);
+    if (transform) {
+      t.setAttribute("transform", transform);
+    } else {
+      // 只有 x / y：加半宽半高，把文字挪到盒子中心
+      t.setAttribute("x", String(Number(x ?? 0) + Number(el.getAttribute("width") ?? 0) / 2));
+      t.setAttribute("y", String(Number(y ?? 0) + Number(el.getAttribute("height") ?? 0) / 2));
+    }
     t.textContent = text;
     el.replaceWith(t);
+    return true;
   };
 
   const walk = (el: Element): void => {
     for (const child of Array.from(el.children)) {
       const tag = child.tagName.toUpperCase();
       if (tag === "FOREIGNOBJECT") {
-        unwrapForeignObject(child);
+        // 转换不了（没坐标）就删：宁可少字，也不要文字糊在左上角
+        if (!unwrapForeignObject(child)) child.remove();
         continue;
       }
       if (BANNED.has(tag)) {
@@ -273,6 +312,53 @@ export function sanitizeSvgElement(svg: Element): Element {
   walk(svg);
   return svg;
 }
+
+/* ------------------------------------------------------------------ */
+/* 5. 渲染配置（2026-12-08 从 MermaidBlock.tsx 挪出来，好被测试钉住）    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 传给 `mermaid.initialize()` 的配置。
+ *
+ * ## 为什么放这种纯 `.ts` 文件里
+ *
+ * 和 `checkMermaidSource` / `MERMAID_VERSION` 一样的理由：`.tsx` 不能直接被
+ * `node --experimental-strip-types` import，放那边就**永远测不了**——
+ * `journey.textPlacement` 这次就是这样漏掉的（它在 `.tsx` 里加之前，
+ * 没有任何测试看得见渲染配置）。
+ *
+ * 每一条都在防一类真实故障：
+ *   - `securityLevel: "strict"`：禁 HTML 标签、禁点击回调、不放 `javascript:` 链接。
+ *     mermaid 默认也是 strict，但显式写出来，防止以后版本改默认值；
+ *   - `htmlLabels: false`：流程图 / 类图 / 状态图 / ER 图的标签别包进
+ *     `<foreignObject>`（TECH-DEBT J2）。⚠️ 12.4.1 里 `flowchart.htmlLabels`
+ *     **已废弃**，生效的是**顶层**这一项，别改回 `flowchart: {...}`；
+ *   - `journey.textPlacement: "old"`：旅程图**不看** `htmlLabels`（TECH-DEBT J4），
+ *     默认 `"fo"` 时它的文字位置藏在 div 的表格布局里，剥壳后全糊在左上角。
+ *     ⚠️ **必须是 `"old"`，不能用 `"tspan"`**：两者都不产出 foreignObject，
+ *     但 `"tspan"` 分支会给标签硬编码 `fill="#fff"`（白字配浅底，
+ *     `theme: "default"` 下基本看不见），而 `"old"` 不写 fill、靠类名继承主题色。
+ *   - `startOnLoad: false`：图在聊天里是静态内容，由我们显式 `render()`；
+ *   - `fontFamily: "inherit"`：mermaid 要求显式给值，字体会跟着 SVG 走。
+ */
+/** `MERMAID_CONFIG` 的形状：只声明我们真的会设置的那几项，好让测试断言有类型 */
+export interface MermaidConfig {
+  securityLevel: "strict" | "loose" | "antiscript" | "sandbox";
+  htmlLabels: boolean;
+  journey: { textPlacement: string };
+  startOnLoad: boolean;
+  theme: string;
+  fontFamily: string;
+}
+
+export const MERMAID_CONFIG: MermaidConfig = {
+  securityLevel: "strict",
+  htmlLabels: false,
+  journey: { textPlacement: "old" },
+  startOnLoad: false,
+  theme: "default",
+  fontFamily: "inherit",
+};
 
 /* ------------------------------------------------------------------ */
 /* 6. CDN 加载参数（2026-12-06）                                        */

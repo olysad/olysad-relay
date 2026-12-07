@@ -35,11 +35,16 @@
  *
  * 4. **两两层安全**。`securityLevel: "strict"` + 产物过 `sanitizeSvgElement()`。
  *    模型输出是不可信输入，`Markdown.tsx` 文件头那条禁令同样适用于这里。
+ *
+ * 5. **渲染配置在 `mermaid.ts` 的 `MERMAID_CONFIG`**，不在这里。`.tsx` 测不了，
+ *    配置放这边就没人能钉住它（旅程图糊在左上角就是这么漏的）。
  */
 
 import { useEffect, useRef, useState } from "react";
+import type { MermaidConfig } from "./mermaid";
 import {
   MERMAID_CDN_SOURCES,
+  MERMAID_CONFIG,
   checkMermaidSource,
   looksComplete,
   sanitizeSvgElement,
@@ -50,7 +55,7 @@ const LOAD_TIMEOUT_MS = 20_000;
 
 /** mermaid 模块的形状（只声明我们真正用到的那几个成员） */
 interface MermaidApi {
-  initialize: (config: Record<string, unknown>) => void;
+  initialize: (config: MermaidConfig) => void;
   parse: (text: string) => Promise<unknown>;
   render: (id: string, text: string) => Promise<{ svg: string }>;
 }
@@ -136,35 +141,7 @@ export function loadMermaid(): Promise<MermaidApi> {
     for (const url of MERMAID_CDN_SOURCES) {
       try {
         const mermaid = await loadFromSource(url);
-        mermaid.initialize({
-          /*
-           * `strict`：禁 HTML 标签、禁点击回调、不放 javascript: 链接。
-           * 这是 mermaid 官方的安全档位，**必须**是 strict（默认是 strict，
-           * 但这里显式写出来，防止以后版本改默认值）。
-           */
-          securityLevel: "strict",
-          /*
-           * 🚨 **必须关掉 HTML 标签**（2026-12-07 修「方框里没文字」）。
-           *
-           * 默认 `htmlLabels: true`：流程图节点文字是 `<foreignObject>` 里的
-           * HTML `<span>`。而 `sanitizeSvgElement()` 把 `FOREIGNOBJECT` 整个删掉
-           * （那是防嵌入任意 HTML 的必要动作）——**删的是壳，连里面的文字一起没了**。
-           * 用户看到的就是：方框、箭头、布局全对，框里一个字都没有。
-           * 时序图用原生 `<text>`，所以「有时正常有时没有」= 只有流程图坏。
-           *
-           * 关掉之后所有图都走原生 `<text>`，sanitize 永远不会误伤，而且
-           * SVG 里压根没有能嵌 HTML 的地方，比「渲染出来再删」更安全。
-           *
-           * ⚠️ 写法要点：`flowchart.htmlLabels` 在 12.4.1 **已废弃**（控制台会警告），
-           * 真正生效的是**顶层** `htmlLabels`。别改回 `flowchart: {...}`。
-           */
-          htmlLabels: false,
-          // 不要动画：图在聊天里是静态内容，动画只会让人分心，也更容易掉帧
-          startOnLoad: false,
-          theme: "default",
-          // 字体会跟着 SVG 走；mermaid 要求显式给值
-          fontFamily: "inherit",
-        });
+        mermaid.initialize(MERMAID_CONFIG);
         return mermaid;
       } catch (e) {
         reasons.push(`${url}: ${e instanceof Error ? e.message : String(e)}`);

@@ -15,7 +15,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { checkMermaidSource, looksComplete } from "../src/app/chat/mermaid";
+import { checkMermaidSource, looksComplete, sanitizeSvgElement } from "../src/app/chat/mermaid";
 import { langLabelFrom } from "../src/app/chat/codeLang";
 
 describe("checkMermaidSource：白名单内的图都能认出来", () => {
@@ -187,3 +187,207 @@ describe("🔒 CDN 版本要和 package.json 一致", () => {
     assert.ok(firstPlusEsm === -1 || firstDist < firstPlusEsm, "dist 源要排在 +esm 前");
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* 🔒 回归钉：旅程图文字糊在左上角（2026-12-08）                        */
+/* ------------------------------------------------------------------ */
+/*
+ * 线上真实反馈：输出旅程图时文字全糊在左上角，刷成一团。
+ *
+ * 根因：`journey.textPlacement` 默认 `"fo"`，**不吃顶层 `htmlLabels: false`**。
+ * 旅程图的标签是 `<foreignObject x y w h><div style="display:table">`，
+ * 垂直居中靠 div 的 table-cell 做，**SVG 里没有坐标能表达文字位置**。
+ * `sanitizeSvgElement()` 把它剥成 `<text>` 后没有任何定位属性 → 落在原点。
+ *
+ * 两层修复各钉一条：
+ *   ① 渲染配置必须让旅程图走原生 `<text>`（`journey.textPlacement: "old"`，不用 `"tspan"`：它会硬编码白字）；
+ *   ② sanitize 的兜底：foreignObject 换不出坐标就删掉，绝不能留个原点 `<text>`。
+ */
+describe("🔒 旅程图文字不能糊在左上角", () => {
+  it("① 渲染配置：journey.textPlacement 必须是 old（改回 fo / tspan / 删掉 → 红）", async () => {
+    const { MERMAID_CONFIG } = await import("../src/app/chat/mermaid");
+    assert.ok(MERMAID_CONFIG.journey, "MERMAID_CONFIG 必须带 journey 配置，否则旅程图又走 foreignObject");
+    assert.equal(MERMAID_CONFIG.journey.textPlacement, "old");
+    // 顶层 htmlLabels: false 也要留着（流程图等靠它）
+    assert.equal(MERMAID_CONFIG.htmlLabels, false);
+    // securityLevel 不能被顺手改掉
+    assert.equal(MERMAID_CONFIG.securityLevel, "strict");
+  });
+
+  it("② sanitize 兜底：foreignObject 自己没坐标、父 g 也没 transform → 删掉，不留原点文字", () => {
+    const doc = miniDom(
+      `<svg><g><foreignObject x="150" y="50" width="350" height="50"></foreignObject></g>` +
+        `<g><foreignObject></foreignObject></g></svg>`,
+    );
+    const before = doc.documentElement.children[0]!.children[0] as MiniEl;
+    before.textContent = "早上";
+    const before2 = doc.documentElement.children[1]!.children[0] as MiniEl;
+    before2.textContent = "中午";
+
+    sanitizeSvgElement(doc.documentElement as unknown as Element);
+
+    const svg = doc.documentElement;
+    assert.equal(countTags(svg, "foreignObject"), 0, "foreignObject 必须清干净");
+    // 有 x/y 的那个可以转成 <text>（虽然位置是近似，但至少不在原点）
+    const texts = collect(svg, "text");
+    for (const t of texts) {
+      const hasPos =
+        t.getAttribute("x") != null ||
+        t.getAttribute("y") != null ||
+        !!t.getAttribute("transform");
+      assert.ok(hasPos, `<text>「${t.textContent}」没有任何定位属性，会糊在左上角`);
+    }
+    // 完全没坐标的那个必须被删掉，而不是变成不留定位属性的 <text>
+    assert.equal(texts.length, 1, `只该留下有坐标的那一个，实际 ${texts.length} 个`);
+    assert.equal(texts[0]!.textContent, "早上");
+  });
+
+  it("③ transform 路径照旧工作：父 g 有 translate 时文字按 transform 放回去", () => {
+    const doc = miniDom(
+      `<svg><g transform="translate(10,20)"><foreignObject><div>节点</div></foreignObject></g></svg>`,
+    );
+    sanitizeSvgElement(doc.documentElement as unknown as Element);
+    const texts = collect(doc.documentElement, "text");
+    assert.equal(texts.length, 1);
+    assert.equal(texts[0]!.textContent, "节点", "文字要保留");
+    assert.equal(texts[0]!.getAttribute("transform"), "translate(10,20)");
+  });
+
+  it("④ 安全清理照旧：script / 事件属性 / javascript: 链接", () => {
+    const doc = miniDom(
+      `<svg onclick="x()"><script>alert(1)</script>` +
+        `<a href="javascript:alert(1)"><text>看这里</text></a></svg>`,
+    );
+    sanitizeSvgElement(doc.documentElement as unknown as Element);
+    const svg = doc.documentElement;
+    assert.equal(countTags(svg, "script"), 0);
+    assert.equal(svg.getAttribute("onclick"), null);
+    const a = collect(svg, "a")[0]!;
+    assert.equal(a.getAttribute("href"), null);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 迷你 DOM：只为 sanitizeSvgElement 的测试服务                        */
+/* ------------------------------------------------------------------ */
+/*
+ * 项目没有 jsdom，也不想为一个纯函数测试拉一个依赖。
+ * `sanitizeSvgElement` 只用到 Element 的：children / tagName / attributes /
+ * getAttribute / setAttribute / removeAttribute / textContent /
+ * closest / parentElement / replaceWith / remove / ownerDocument.createElementNS。
+ * 这里实现这十几样就够，用的是「能跑就行」的极简解析（标签 + 属性 + 文本）。
+ */
+class MiniEl {
+  tagName: string;
+  children: MiniEl[] = [];
+  parentElement: MiniEl | null = null;
+  private attrs = new Map<string, string>();
+  text = "";
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase();
+  }
+  get ownerDocument() {
+    return miniDoc;
+  }
+  get attributes(): Array<{ name: string; value: string }> {
+    return [...this.attrs].map(([name, value]) => ({ name, value }));
+  }
+  getAttribute(n: string) {
+    return this.attrs.has(n) ? this.attrs.get(n)! : null;
+  }
+  setAttribute(n: string, v: string) {
+    this.attrs.set(n, String(v));
+  }
+  removeAttribute(n: string) {
+    this.attrs.delete(n);
+  }
+  get textContent(): string {
+    return this.text + this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(v: string) {
+    this.text = v;
+    this.children = [];
+  }
+  appendChild(c: MiniEl) {
+    c.parentElement = this;
+    this.children.push(c);
+    return c;
+  }
+  closest(tag: string): MiniEl | null {
+    let cur: MiniEl | null = this.parentElement;
+    const want = tag.toUpperCase();
+    while (cur) {
+      if (cur.tagName === want) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  replaceWith(next: MiniEl) {
+    const p = this.parentElement;
+    if (!p) return;
+    const i = p.children.indexOf(this);
+    if (i < 0) return;
+    p.children[i] = next;
+    next.parentElement = p;
+    this.parentElement = null;
+  }
+  remove() {
+    const p = this.parentElement;
+    if (!p) return;
+    p.children = p.children.filter((c) => c !== this);
+    this.parentElement = null;
+  }
+}
+
+const miniDoc = {
+  documentElement: null as MiniEl | null,
+  createElementNS(_ns: string, tag: string) {
+    return new MiniEl(tag);
+  },
+};
+
+/** 极简 SVG 解析：只认 `<tag attr="v">` / `</tag>` / `<!-- -->` 和纯文本 */
+function miniDom(src: string): { documentElement: MiniEl } {
+  const rootTag = /<(svg)\b/.exec(src)?.[1] ?? "svg";
+  const root = new MiniEl(rootTag);
+  miniDoc.documentElement = root;
+  const stack: MiniEl[] = [root];
+  const re = /<\/?([a-zA-Z][\w:-]*)((?:\s+[\w:-]+="[^"]*")*)\s*\/?>|<!--[\s\S]*?-->|([^<]+)/g;
+  // 第一个 <svg ...> 已经当根建好了，跳过它自己
+  re.exec(src);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src))) {
+    const [raw, tag, attrSrc, text] = m;
+    if (text != null) {
+      const cur = stack[stack.length - 1]!;
+      cur.text += text;
+      continue;
+    }
+    if (!tag) continue;
+    if (raw.startsWith("</")) {
+      stack.pop();
+      continue;
+    }
+    const el = new MiniEl(tag);
+    for (const a of attrSrc.matchAll(/([\w:-]+)="([^"]*)"/g)) el.setAttribute(a[1]!, a[2]!);
+    stack[stack.length - 1]!.appendChild(el);
+    stack.push(el);
+  }
+  return { documentElement: root };
+}
+
+function collect(el: MiniEl, tag: string): MiniEl[] {
+  const out: MiniEl[] = [];
+  const walk = (n: MiniEl) => {
+    for (const c of n.children) {
+      if (c.tagName === tag.toUpperCase()) out.push(c);
+      walk(c);
+    }
+  };
+  walk(el);
+  return out;
+}
+
+function countTags(el: MiniEl, tag: string): number {
+  return collect(el, tag).length;
+}

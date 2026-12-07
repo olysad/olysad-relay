@@ -931,6 +931,37 @@
 5. 文档同步 `CHAT-UI.md` 的 Markdown 一节。
 
 <a id="j4"></a>
+### J4. **「旅程图文字糊在左上角」—— journey 不吃 `htmlLabels`** ✅ 已修（2026-12-08）
+
+> 线上真实反馈：输出旅程图（`journey`）时，**所有文字叠在 SVG 左上角刷成一团**。
+> 其它图类型都正常。
+
+- **根因**：`journey` 的标签形态由 `journey.textPlacement` 决定（默认 `"fo"`），
+  **不走 `getEffectiveHtmlLabels()`**——所以 J2/J3 的 `htmlLabels: false` 对它无效。
+  默认 `"fo"` 时它渲染成
+  `<foreignObject x y w h><div style="display:table"><div class="label" style="display:table-cell;vertical-align:middle">`,
+  **文字的垂直居中靠 div 的 table-cell 做，SVG 里没有任何坐标能表达它**。
+- **连锁**：J3 给 `sanitizeSvgElement()` 加了「剥壳保文字」，剥出来的 `<text>`
+  既没有自己的 `x`/`y`，父 `<g>` 也没有 `transform` → **落在原点**。
+  每个标签都这样，于是整张图的字糊在左上角。
+- **修法（两层，缺一不可）**：
+  1. **渲染配置**：`MERMAID_CONFIG` 加 `journey: { textPlacement: "old" }`，
+     旅程图改走原生 `<text>`；
+  2. **sanitize 兜底**：foreignObject **换不出坐标就删掉**，不再硬塞一个原点 `<text>`。
+     宁可少几个字（`.ch-mermaid` 里还剩方框和布局），也不要整张图废掉。
+- **⚠️ 别用 `"tspan"`**：它同样不产出 foreignObject，但那个分支会给标签**硬编码
+  `fill="#fff"`**（实测 `text.task fill="#fff"`），`theme: "default"` 是浅底，白字基本看不见。
+  `"old"` 不写 fill，靠 `.task-type-N` / `.section-type-N` 的类名继承主题色——视觉正确。
+- **验证**：`tests/chat-mermaid.test.ts` 新增「🔒 旅程图文字不能糊在左上角」4 条：
+  ① `MERMAID_CONFIG.journey.textPlacement === "old"`（删掉 / 改 fo / 改 tspan 全红）；
+  ② sanitize 遇到无坐标 foreignObject 必须删掉，且不留下没有定位属性的 `<text>`；
+  ③ 有 transform 的老路径照旧保留文字与位置；④ script / 事件属性 / javascript: 照旧清掉。
+  另用 Playwright + 真实 mermaid 12.4.1 端到端核对：修复前所有 `<text>` **没有任何定位属性**
+  （截图里全部叠在左上角），修复后 `foreignObject` 0 个、`text.task` 3 个，
+  标签分散在各自方框内（如「起床」`(163,116)`、「刷牙」`(319,116)`）。
+- **教训**：**「关掉了全局开关」不等于「这套逻辑对所有图生效」。** 每种图有自己的
+  标签实现，配完要看产物结构验证，别只看 `getConfig()` 读出来对不对（J3 已经栽过一次）。
+
 ### 前置条件
 
 - **必须先解决 [I1](#i1)**（push 不自动部署，得手动发一发才上得去）；
