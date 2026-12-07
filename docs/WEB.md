@@ -142,7 +142,7 @@
 
 - **充值口径是美元本金**：顶部输入「目标本金（美元）」（默认 $10），
   输入时 debounce 调 `GET /api/pay/afdian/quote` 实时显示报价：
-  **服务费**（后台可配的分段累进阶梯，规则见 [BILLING.md](BILLING.md#充值服务费阶梯表--分段累进)）、
+  **服务费**（后台可配的分段累进阶梯，计费另有规定的，从其规定，详见 [BILLING.md](BILLING.md)）、
   **应付人民币** =（本金 + 服务费）× 汇率。
   点「去爱发电支付」= **POST 建单**：当前页先弹遮罩模态「正在创建订单」（至少 2.5 秒），
   建单成功后模态切换成订单信息（订单号 / 目标额度 / 服务费 / 应付 +
@@ -249,7 +249,7 @@
    - 「已用 / 限额」是一根**进度条**：绿色正常，到 80% 变黄，超了变红并标注「已超限」。
      一眼能看出谁快满了，不用逐个读数字。
    - **限额**：每行右侧的小按钮（这页最常用的操作，做成实心按钮；超限时变红）。
-     点开弹窗设美元上限，见下面「用量限额」一节。**留空保存 = 设成 $0 = 停用**，
+     点开弹窗设美元上限（限额语义详见下文额度说明）。**留空保存 = 设成 $0 = 停用**，
      没有「取消限额」了——以前留空是「取消 = 不限」，现在正好反过来了。
    - 保存时按钮会变成「保存中…」并禁用——**必须有这个可见反馈**，
      否则余额校核要查上游，慢的那几秒看起来就是「点了没反应」（踩过）。
@@ -275,7 +275,7 @@
      **密钥本身不删也不停用**，解封后自动恢复，用户不用重新发密钥。
      封禁按钮是橙色（`.warn`）而不是红色：封禁可逆、删除不可逆，两者视觉上要分开。
      和降级 / 删除一样，**最后一个「可用」管理员不能封禁**（已封禁的不算可用）。
-     详见 [SECURITY.md](SECURITY.md) 的「账号封禁」一节。
+     安全另有规定的，从其规定，详见 [SECURITY.md](SECURITY.md)。
    - 创建成功后提示「请把账号密码发给对方自己留存」。
    - ⚠️ **密码只存哈希，管理员也看不到别人的密码**。朋友忘了密码 = 重置一个新的给他。
 
@@ -341,20 +341,23 @@
 | `GET` | `/api/balance` | **密钥** | 免登录查**账号余额** + 这把 key 的用量，见下节 |
 | `GET` | `/api/ping` | 公开 | 健康检查 → `{ok:true, stats:"enabled"\|"disabled", time, ipTrust}`；不含上游地址 |
 
-**数据库表**（`supabase/schema.sql` 全量建，老库按 `migrations/` 顺序跑增量）：
+**数据库表**：各表存什么、每列什么含义、哪次迁移加的，
+全在 [ref/schema.md](ref/schema.md)，这里不重复。下面只记一件事——**哪些页面和接口在用它**：
 
-| 表 | 存什么 | 谁在用 |
-| --- | --- | --- |
-| `relay_users` | 网站账号（scrypt 哈希、角色、`credit_limit_usd` 限额、`session_version`） | 登录、用户管理、限额 |
-| `relay_keys` | 每个用户的 `sk-oly-*` 密钥（sha256 哈希、前缀后缀、状态） | 转发鉴权、用量筛选 |
-| `relay_usage` | 每次调用的记录（模型、token、耗时、状态码、金额、`key_id`、`user_id`）。**网页对话的记录 `key_id` 为 null** | 用量统计、记录页、限额 |
-| `relay_usage_snapshot` | 上游累计花费的采样点（单行，带 `seq` 乐观锁） | 差值结算（meter.ts） |
-| `relay_pricing` | 模型单价（美元 / 百万 tokens） | 单次金额结算 |
-| `relay_charge_ledger` | 充值 / 扣减流水；**充值额 = 流水求和** | 账单页、剩余余额校核 |
-| `relay_settings` | 站点设置：上游密钥、自定义请求头、爱发电 token、`origin_verify_key`（**加密**，见 `SECRET_KEYS`）；单价数据源、服务费阶梯、爱发电 user_id / 开关、`ip_trust_mode`（明码） | 转发、账单、刷新费率、计算器、充值、取客户端 IP |
-| `relay_afdian_orders` | 爱发电充值订单（状态、下单/实付金额、汇率快照、归户码、爱发电单号） | `/orders`、查单入账（迁移 `20261210`） |
-| `relay_audit_log` | 管理操作审计（操作者快照、动作、目标、detail JSON、来源 IP） | 管理页「审计」Tab；见 [AUDIT.md](AUDIT.md) |
-| `relay_rate_limits` | 跨实例限流计数（bucket / count / reset_at） | `relay_rate_limit_hit` RPC |
+| 表 | 谁在用 |
+| --- | --- |
+| `relay_users` | 登录、用户管理、限额 |
+| `relay_keys` | 转发鉴权、用量筛选 |
+| `relay_usage` | 用量统计、记录页、限额 |
+| `relay_usage_snapshot` | 差值结算（meter.ts） |
+| `relay_pricing` | 单次金额结算 |
+| `relay_charge_ledger` | 账单页、剩余余额校核 |
+| `relay_settings` | 转发、账单、刷新费率、计算器、充值、取客户端 IP |
+| `relay_afdian_orders` | `/orders`、查单入账 |
+| `relay_audit_log` | 管理页「审计」Tab；见 [AUDIT.md](AUDIT.md) |
+| `relay_rate_limits` | `relay_rate_limit_hit` RPC |
+| `relay_chats` / `relay_chat_messages` | 网页对话的会话与消息，见 [CHAT-UI.md](CHAT-UI.md) |
+| `relay_web_search_log` | 联网搜索的额度统计 |
 
 > 没有「当前充值额」这张表/这个字段：金额是**一条条流水**记的，当前值永远是求和。
 > 这样每次调整都能撤回，也能看出谁什么时候改过。

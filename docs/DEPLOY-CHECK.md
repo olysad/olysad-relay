@@ -1,9 +1,9 @@
 # 部署后验证
 
 > 部署完照着跑一遍。**这一份是操作手册，不是「现在怎么用」**——
-> 用法看 [README.md](../README.md)，从 [README「部署」](../README.md#部署) 第 5 步跳过来。
-> 为什么部署完必须验：`git push` 成功 ≠ 上线，判据见
-> [TECH-DEBT I1](ledger/TECH-DEBT.md#i1)。
+> 用法看 [README.md](../README.md)，从 [README.md](../README.md) 的部署步骤跳过来。
+> 为什么部署完必须验：`git push` 成功 ≠ 上线，判据详见
+> [TECH-DEBT.md](ledger/TECH-DEBT.md)。
 
 ```bash
 # 1) 健康检查：应该返回 ok:true，且 stats:enabled（disabled = Supabase 没配好）
@@ -86,7 +86,7 @@ curl -s https://你的域名/v1/models
 > 第 5 步是关键：封禁**不删也不停用**密钥，只加一道账号状态检查，所以解封后自动恢复。
 > 如果这里需要用户重新建密钥，说明有人把实现改成了「封禁时禁用密钥」，那是行为变更。
 
-> 上面第 6/7 条验的是**两种不同的限流后端**（见「[安全与限流](SECURITY.md)」）：
+> 上面第 6/7 条验的是**两种不同的限流后端**（安全与限流另有规定的，从其规定，详见 [SECURITY.md](SECURITY.md)）：
 >
 > | 路径 | 计数存在哪 | 多实例下的实际放行量 |
 > | --- | --- | --- |

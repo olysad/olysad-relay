@@ -67,25 +67,15 @@
 
 ## 表结构
 
-```sql
-relay_audit_log (
-  id bigserial primary key,
-  created_at timestamptz not null default now(),
-  actor_id bigint, actor_username text,  -- username 是快照，账号删了也认得出
-  action text not null,
-  target_type text, target_id text,       -- target_id 是 text，兼容非数字（模型名 / 订单号）
-  detail text,                            -- JSON 字符串，超 4000 字符截断（MAX_DETAIL_CHARS）
-  client_ip text
-)
-```
+`relay_audit_log` 的列（`actor_id` / `actor_username` 快照、`target_type` / `target_id`、
+`detail`、`client_ip`）和索引见 [ref/schema.md](ref/schema.md)。这里只记**写入时的归一化行为**
+（`lib/audit.ts`）：
 
-截断/归一化的实际行为（`lib/audit.ts`）：
 - `detail` 序列化失败（循环引用等）落 `null`，整条日志照样写；
 - `detail` 为 `{}` 或空串也落 `null`；
 - `target_id` 超过 **200 字符**截断（`MAX_TARGET_ID_CHARS`），空串落 `null`；
 - `target_type` / `actor_username` 空串或纯空白落 `null`。
 
-两个索引：`created_at desc`、`(action, created_at desc)`。
 RLS 开启、零 policy：只有服务端 service_role 能读写。
 
 保留策略：默认不自动删。需要的话在 Supabase 配定时任务：

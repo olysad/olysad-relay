@@ -5,7 +5,7 @@
 >
 > **真实支付已验证（2026-12-03）**：`test` 账号充 $1 → 报价 ¥7.33（服务费 10% + 汇率 6.6605）
 > → 真实付款 → 点「我已支付」→ 查单回填爱发电单号、订单 `credited`、到账 $1.0000、限额 $0 → $1，
-> 没有重复入账。详见「[实测记录](#实测记录)」的 L4。
+> 没有重复入账。这次验证已记入本文件的实测记录。
 >
 > **V1 的关键取舍：不做 Webhook。** 爱发电的订单回调（Webhook）只有**已认证创作者**才能配，
 > 当前账号还没认证（2026-12-02 实测被拒），所以第一版改成
@@ -15,7 +15,7 @@
 > 渠道：爱发电（`afdian.com`），「自定义金额发电」+ 开放 API 查单。
 > 官方文档：<https://guide.afdian.com/creator/developer.md>。
 >
-> 相关：[支付方案](future/PAYMENT.md)（天一支付，**已放弃**）、[兑换码方案](future/REDEEM.md)、
+> 相关：[兑换码方案](future/REDEEM.md)、
 > [限额模型](QUOTA.md)、[站点接口](WEB.md)。
 
 ## 一句话
@@ -29,7 +29,7 @@ relay 调爱发电 `query-order` 查单，确认这笔付款（`status=2` 且留
 
 | 方案 | 卡在哪 | 结论 |
 | --- | --- | --- |
-| 天一支付（[PAYMENT.md](future/PAYMENT.md)） | 支付域名授权未过、平台无牌照，风险高 | **放弃** |
+| 天一支付 | 支付域名授权未过、平台无牌照，风险高 | **放弃** |
 | 金数据小金商户 | 有收款、有表单，但 API/Webhook **不提供支付状态**，分不清付没付 | 只能人工核对 |
 | **爱发电** | 个人可入驻；开放 API 能按订单号/分页查单，订单里有留言字段可归户 | **采用** |
 
@@ -65,7 +65,7 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
    还能看到它——这正是它存在的意义。
 
 模态里「取消」= 调取消接口把订单置为 `cancelled`（**保留记录，不删库**）并关闭模态；
-要真正删掉记录，用订单卡片上的「删除订单」（见「接口」与「失败处理」里的删除规则）。
+要真正删掉记录，用订单卡片上的「删除订单」（删除规则以本文的接口与失败处理说明为准）。
 
 点「我已付款」后按钮进入 **30 秒冷却**（`COOLDOWN_MS = 30_000`）：查询中、查询成功、
 **查询失败**都进冷却，列表卡片和弹窗里的两个按钮一起锁成「稍后可再查」。
@@ -104,7 +104,7 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
    └─ 回 /orders 点「我已支付」
         └─ POST /api/pay/afdian/orders/[id]/check
              ├─ 校验订单归属；已 credited / ignored 直接返回当前状态
-             │  （pending / expired / cancelled 都允许查单，见「状态机」）
+             │  （pending / expired / cancelled 都允许查单，状态机另有规定，从其规定）
              ├─ queryOrders 翻页拉最近订单（最多 5 页 / 250 单，够覆盖下单后的新单）
              ├─ 找 Number(status)===2 且 remark===order.remark 的那笔
              │  （status 先 Number() 归一化再比 2：线上可能返回字符串 "2"）
@@ -149,17 +149,13 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
                   │
                   └── 创建后超 24h 仍未支付 → expired（读列表时顺手改，展示用）
 
-  「我已支付」不只看 pending：expired / cancelled 也能补查补入账（见下表），
+  「我已支付」不只看 pending：expired / cancelled 也能补查补入账，
   这样「到账延迟 / 取消与付款竞态」都有自助修复入口，钱不会永久悬空。
 ```
 
-| 状态 | 含义 | 还能做什么 |
-| --- | --- | --- |
-| `pending` | 已建单，等付款 / 等查单 | 打开付款页、我已支付、取消 |
-| `credited` | 已入账（额度已加） | 无（终态） |
-| `cancelled` | 用户取消（**取消前已查单，确认未支付**） | **我已支付（补查）**、重新下单、**删除订单** |
-| `expired` | 超 24h 未支付 | **我已支付（补查）**、重新下单、**删除订单** |
-| `ignored` | 实付为 0 / 非有效订单，不入账 | 重新下单、**删除订单** |
+五个状态 `pending` / `credited` / `cancelled` / `expired` / `ignored` 各自什么意思、
+每个状态还能做什么，是订单表的正式状态机，定义在 [ref/schema.md](ref/schema.md)。
+上面这张图与下面的规则讲的是**状态怎么流转、为什么这么定**——那部分不搬。
 
 **取消规则：先查单，只有未支付能取消。** 用户点取消时服务端会先拉一次最近订单：
 
@@ -203,19 +199,14 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 | `DELETE` | `/api/pay/afdian/orders/[id]` | 登录 | **删除订单**：先查单（查到已付款会先入账，返回 `credited`、不能删）；未付款的 `pending` / `expired` 单先取消再删；`credited` 不能删 → `{result, order}`（删除成功时 `order` 为 `null`），限流 20 次/分钟；记 `afdian.order_deleted`（顺带入账时记 `afdian.order_credited`） |
 | `POST` | `/api/admin/afdian/test` | **admin** | 后台「测试连接」：用库里凭据请求一次开放 API `ping` → `{ok, ec?, em?}`；**未配置也返回 200**，只给 `ok:false` |
 
-**响应形状**
+**响应形状**（每个字段的含义、三个接口各自 `result` 有哪几种取值，见
+[ref/api.md](ref/api.md)）：
 
 - `quote`：`{ usd_amount: 10, fee_usd: 1, fee_percent: 10, total_usd: 11, cny: 78.32, rate: 7.12 }`
-  （按默认阶梯、汇率 7.12 举例；`fee_percent` 是平均费率，`cny` 是应付人民币，`rate` 是本次报价用的实时汇率）
+  （按默认阶梯、汇率 7.12 举例）
 - `order`（`OrderView`）：`{ id, orderNo, usdAmount, feeUsd, amountCny, paidAmountCny,
   creditedUsd, rateUsdCny, status, createdAt, paidAt, creditedAt, outTradeNo, remark }`
-  （`amountCny` = 应付人民币；`paidAmountCny` = 实际付款人民币；
-  **`usdAmount` / `feeUsd` / `paidAmountCny` / `creditedUsd` / `rateUsdCny` 都可能为 `null`**
-  ——旧订单（20261211 之前的 V1 人民币口径）`fee_usd = 0`、`usd_amount` 是回填的，
-  从未查过单的订单上面这些付款字段全是 `null`）
-- `check` 的 `result`：`credited` / `pending` / `cancelled` / `expired` / `ignored`
-- `cancel` 的 `result`：`cancelled` / `credited` / `not_available`
-- `delete` 的 `result`：`deleted` / `credited` / `not_allowed`
+- `check` / `cancel` / `delete` 各回一个 `result`，取值表在 ref/api.md。
 - 订单不存在或不属于当前账号：**404**（不区分「没有」和「不是你的」）；路径 id 非正整数：**400**。
 
 > 后台「测试连接」不返回明文凭据，只回 `ok` / 错误码 `ec` / 错误文案 `em`。
@@ -226,11 +217,8 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 **与早期草案的根本区别：不再用环境变量。** 凭据存数据库（`relay_settings` key/value 表），
 管理员在 `/admin` → 「收费管理」→「爱发电充值」里填一次就生效，改凭据**不用重新部署**。
 
-| 键名 | 含义 | 存储 | 后台回显 |
-| --- | --- | --- | --- |
-| `afdian_user_id` | 创作者 user_id | 明码（不是秘密，要能核对） | 完整回显 |
-| `afdian_token` | 开放 API Token | **AES-256-GCM 加密**（列入 `SECRET_KEYS`，密钥来自 `SETTINGS_SECRET`） | 只回打码预览（前 4 位 + `…` + 后 4 位，如 `abcd…wxyz`；长度 ≤ 8 时整串打成 `••••`） |
-| `afdian_enabled` | 充值入口开关 | `"1"` 开启 / `"0"` 关闭；**库里没有这一项时默认开启**（`DEFAULT_AFDIAN_ENABLED = true`） | 勾选框 |
+三个键 `afdian_user_id` / `afdian_token` / `afdian_enabled` 各自存什么、加不加密、后台怎么回显，
+见 [ref/config.md](ref/config.md)，这里不重复。下面只管这个后台表单上的交互。
 
 后台交互（`/admin` →「收费管理 → 爱发电充值」）：
 
@@ -319,7 +307,7 @@ CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态�
 用户输入：目标本金 USD（用户想要到账的额度）
    ↓
 服务费 fee_usd = 后台「收费管理 → 服务费阶梯」分段累进（美元口径）
-   算法、默认阶梯、校验规则**全在 [BILLING.md 的「充值服务费」](BILLING.md#充值服务费阶梯表--分段累进)**，
+   算法、默认阶梯、校验规则**计费另有规定的，从其规定，详见 [BILLING.md](BILLING.md)**，
    这里不重复。
    ↓
 总美元 total_usd = 本金 + 服务费
@@ -374,38 +362,16 @@ CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态�
   建单价可能和预览差几分到几毛钱。建单响应会回显最终 `order.amountCny`，
   页面发现与预览不一致时会提示「汇率刚刚更新，以付款页金额为准」。
 - **服务费阶梯**存在 `relay_settings`，保存后立刻影响 `/orders` 的报价——它不只是试算，
-  是充值链路实际在用的规则。规则细节见 [BILLING.md](BILLING.md#充值服务费阶梯表--分段累进)。
+  是充值链路实际在用的规则。规则细节详见 [BILLING.md](BILLING.md)。
 - 定价时要把**爱发电抽成**算进去，否则服务费只够覆盖平台成本。
 
 > 汇率只在服务端取，**绝不能让前端传**。用户看到的只是预览，入账金额以订单行快照为准。
 
 ## 数据模型（已建，迁移 20261210 + 20261211）
 
-```sql
-create table public.relay_afdian_orders (
-  id              bigserial     primary key,
-  order_no        text          not null unique,      -- relay 订单号 / 归户码 REL-XXXXXXXX
-  user_id         bigint        not null references relay_users(id) on delete cascade,
-  usd_amount      numeric(12,4),                      -- 目标本金（美元），20261211 新增
-  fee_usd         numeric(12,4),                      -- 服务费（美元），20261211 新增
-  amount_cny      numeric(12,2) not null check (amount_cny > 0),  -- **应付人民币** =（本金+服务费）× 汇率
-  paid_amount_cny numeric(12,2),                      -- 查单回来的实付金额（人民币）
-  credited_usd    numeric(12,4),                      -- 实际入账的美元额度
-  rate_usd_cny    numeric(10,6),                      -- 下单时汇率快照
-  rate_source     text,
-  rate_at         timestamptz,
-  out_trade_no    text          unique,               -- 爱发电订单号（同一笔只能入账一次）
-  remark          text          not null unique,      -- 归户码，同时预填到订单留言
-  status          text          not null default 'pending'
-                  check (status in ('pending','credited','cancelled','expired','ignored')),
-  raw             jsonb,                              -- 最近一次查单原始返回，排障用
-  created_at      timestamptz   not null default now(),
-  paid_at         timestamptz,
-  credited_at     timestamptz
-);
-```
+表结构（列名、列型、默认值、约束、索引）见 [ref/schema.md](ref/schema.md)，
+建表语句本身在 `supabase/migrations/` 里。这里只记**这张表为什么长成这样**：
 
-- 索引：`(user_id, created_at desc)`（列表）、`(status)`（查单 / 对账）。
 - `out_trade_no` **唯一**：同一笔爱发电订单重复入账会撞约束，这是幂等的兜底。
 - 旧订单（迁移 20261211 之前）`usd_amount` 已按 `amount_cny / rate_usd_cny` 回填、
   `fee_usd = 0`：它们当时是人民币口径，服务费没进链路。
@@ -423,7 +389,7 @@ create table public.relay_afdian_orders (
   **2026-12-05 已扩展到全部表**：`20261214_revoke_public_all_tables.sql` 遍历 public schema
   把所有表（含 `relay_users` / `relay_keys` / `relay_settings`）和所有 SECURITY DEFINER 函数的
   public 授权一并收回。生产库已执行并做了反证（关掉 RLS 后 `authenticated` 仍被
-  permission denied）。现在这 10 张表都是**双层**防护：RLS + 表权限。
+  permission denied）。现在每张表都是**双层**防护：RLS + 表权限，后来新加的表自动覆盖。
 
 ## 幂等与并发
 
@@ -439,7 +405,7 @@ create table public.relay_afdian_orders (
   不需要（也不能）再写「把订单改回 pending」的补偿逻辑。
 - **取消与查单竞态**：取消先查单，查到已支付就走入账；纯取消只 CAS `pending → cancelled`，
   CAS 失败说明同时被入账了，重读返回真实状态。竞态窗口内付款的那笔，
-  事后还能靠 cancelled 补入账救回（见「状态机 → 竞态自愈」）。
+  事后还能靠 cancelled 补入账救回（竞态自愈另有规定的，从其规定）。
 - 额度自增用数据库函数 `update ... set x = x + d`（行锁内原子），
   **禁止**服务端 read-modify-write——并发下会丢更新。
 - **入账不查余额（故意的）**：`relay_afdian_credit_order` 只做 CAS + 原子加额度，
@@ -490,94 +456,23 @@ create table public.relay_afdian_orders (
 > 归户按 relay 的 `user_id`，付款人是谁不影响；「自充」没有技术障碍，
 > 纯粹是平台不允许同一人付款。
 
-## 实测记录
+## 爱发电接口实测过的行为
 
-> 2026-12-02 完成 L1–L3（只读探测：签名 / 接口结构 / 付款页预填）；
-> 2026-12-03 完成 L4 真金实付（真实付款 → 查单 → 入账，端到端闭环）。
-
-凭据：`/root/workspace/secrets/afdian.ini`（`user_id`）+ `ifd.token.toml`（API Token）。
-探测脚本 `/tmp/afdian_probe.py`，**只读查单，不写任何数据**。
-
-### L1 签名与凭据 ✅
-
-`POST /api/open/query-order`，`params={"page":1}`，签名
-`md5(token + "params" + params + "ts" + ts + "user_id" + user_id)`：
-
-```json
-{"ec":200,"em":"order","data":{"list":[],"total_count":0,"total_page":0}}
-```
-
-结论：token 有效、签名规则与文档一致、当时 **0 笔**订单。
-
-### L2 接口结构 ✅
+这几条是**接口的真实行为**，不是猜测，改代码时按这个来：
 
 | 项 | 实测结果 |
 | --- | --- |
-| 每页条数 | **50 条**，`page` 从 1 起，按订单创建时间倒序 |
+| 每页条数 | **50 条**，`page` 从 1 起，按创建时间倒序 |
+| `page_size` | **传了不报错但不生效**，别指望它 |
+| 查不到订单 | **`ec=200` + `list: []`**，不是错误。必须判 `list.length`，只看 `ec` 会把「查无此单」当成成功 |
 | `out_trade_no` | 支持，多个用英文逗号分隔 |
-| `page_size` | **传了不报错但不生效**——不要指望它 |
-| 查不到订单 | **`ec=200` + `list: []`**，不是错误。回查代码必须判 `list.length`，只看 `ec` 会把「查无此单」当成功 |
-| `data.request` | 回显本次请求（含 params / ts / sign），排障时对签名有用 |
+| 自定义金额下单 | 走的是 `per_month` 字段，**不是** `total_amount` |
+| 金额上限 | `custom_price_max: 30000`（人民币） |
+| 付款页预填 | `order/create?user_id=<创作者>` 不需要 `plan_id` 就进自定义金额模式；`custom_price` 和 `remark` 都会预填，**都允许用户改** |
+| 自己给自己 | **平台禁止**，创作者本人不能给自己发电 |
 
-### L3 付款页预填 ✅
+> 签名规则：`md5(token + "params" + params + "ts" + ts + "user_id" + user_id)`。
 
-测试链接（2026-12-02 打开实测）：
-
-```
-https://afdian.com/order/create?user_id=<创作者user_id>
-  &custom_price=1.00&remark=REL-TEST
-```
-
-**肉眼结果：金额栏显示 `￥1.00`、订单留言栏显示 `REL-TEST`，都与 URL 参数一致。**
-
-前端代码证据（线上 chunk `static.afdiancdn.com/js/orderCreate.185af549.js`）：
-
-| 参数 | 代码行为 |
-| --- | --- |
-| `custom_price` | `custom_price: this.$route.query.custom_price \|\| ""`，绑定到金额输入组件 `p-level` 的 `value`（**预填，可改**） |
-| `remark` | `l = this.$route.query.remark \|\| ...`，绑定留言 textarea（**预填**） |
-
-**三处对原方案的关键修正**：
-
-1. **自定义金额下单走的是 `per_month` 字段**：`if(this.is_custom){ e.per_month = this.custom_price; e.user_id = this.user.user_id }`。
-   不是 `total_amount`——原文档里按 `total_amount` 理解是错的。
-2. **金额上限 ¥30000**（`custom_price_max: 30000`）。
-3. **URL 不带 `plan_id` 且非购物车 → 自动进自定义金额模式**：
-   `is_custom(){ return !this.is_cart && !this.cart_order_no && (!this.plan || !this.plan.plan_id) }`。
-   所以「自选金额」链接就是 `order/create?user_id=<创作者>`，**不需要 plan_id**。
-
-### L4 真金实付 ✅（2026-12-03）／ 回调 ⏸（未认证不能配）
-
-**真实付款已打通**：用 `test` 账号（relay 普通用户，不是创作者本人）走完整链路付了 ¥7.33。
-
-| 项 | 值 |
-| --- | --- |
-| relay 订单 | `id=6`（`test` 账号，目标本金 $1 档） |
-| 报价 | 本金 $1.00 + 服务费 $0.10（默认阶梯首档 10%）= $1.10 |
-| 汇率快照 | 6.6605（frankfurter，下单时写入订单行） |
-| 应付人民币 | ¥7.33（1.10 × 6.6605 = 7.32655，四舍五入到分） |
-| 实付（爱发电查单） | ¥7.33，`status=2`，`total_amount` / `show_amount` 都是 7.33 |
-| 到账 | $1.0000（实付 = 应付，按比例不折损） |
-| 限额变化 | `test` 从默认 $0 → $1.00（该账号仅这一笔入账） |
-
-时间线（UTC）：03:06:48 建单 → 03:07:36 爱发电生成订单（`create_time`）→ 03:08:07 用户登录
-→ 03:09:05 查单入账（`paid_at` 03:09:05.83 / `credited_at` 03:09:05.92，同一事务）。
-归户码（订单留言）匹配、`out_trade_no` 已回填、`raw` 已存档；订单表 `out_trade_no` 唯一约束
-保证同一笔不会再入一次。
-
-同一时段另有 6 笔管理员账号的测试单（全部 `cancelled`，取消前都查过单确认未支付），
-其中 1 笔是 V1 人民币口径旧单，`20261211` 回填后 `usd_amount=1.5014 / fee_usd=0`
-（= ¥10 ÷ 6.6605）——旧单回填逻辑在真实数据上生效。
-
-**回调（Webhook）仍然做不了**，两条路都不是技术问题，是平台规则：
-
-| 尝试 | 结果 |
-| --- | --- |
-| 用创作者本人账号给自己发电 ¥1 | **被拒**：爱发电禁止自己给自己发电 |
-| 未认证状态下配置 Webhook 通知地址 | **被拒**：未认证创作者不能配 Webhook |
-
-所以 V1 继续用「用户点按钮 + 服务端查单」，Webhook 等创作者认证通过再补（见文末「未来设想」）。
-真实付款的端到端验证这次已经补完，不再需要等第二账号。
 
 ## 未来设想：Webhook 自动回调（未实施）
 
@@ -642,7 +537,6 @@ https://afdian.com/order/create?user_id=<创作者user_id>
 - **平台风险**：爱发电是第三方平台，有备案（琼ICP备18001024号-1），
   但仍有平台侧改规则/冻结/提现 delay 的可能；**资金在平台侧，不在我们这**。
 - **退款**：赞助退款规则以平台为准。V1 不做自动退款；若发生退款，
-  同步扣减额度属于人工处理，**可能变成负数**，规则同 [PAYMENT.md 风险](future/PAYMENT.md#风险)。
 - **商品定性**：页面文案不要出现「美元 / 外汇 / 充值 / 代币」，
   统一写「API 用量套餐 / 技术服务支持」，避免触发平台审核。
 - **汇率波动**：应付人民币按**下单时汇率快照**算、到账按目标本金（或实付比例）给，
@@ -654,9 +548,7 @@ https://afdian.com/order/create?user_id=<创作者user_id>
   兑换码是「线下转账后管理员发凭证」。两条路都走原子的额度自增，不另开口径
   （爱发电走事务函数 `relay_afdian_credit_order`，兑换码计划复用
   `relay_credit_limit_add`；两者都**不跑 `checkAllocation`**）。
-- 和 [天一支付](future/PAYMENT.md)：**替代它**，该方案已在 2026-12-03 标记为**已放弃**
-  （无牌照 + 支付域名授权没过）。天一支付那套代码一行没写，直接作废即可，
-  密钥文件可以留着备查。
+
 - 和 `/admin` 手工改限额：并行存在，不冲突。
 
 ## 上线前逐条确认
@@ -692,8 +584,8 @@ https://afdian.com/order/create?user_id=<创作者user_id>
       **凭据和签名本身一直没问题**，真正的查单链路（`query-order`）也没受影响。
 - [ ] 爱发电创作者认证（认证后做 Webhook，可去掉「点按钮」这一步）
 
-> 👉 **本文件末尾那 4 项未实测的端到端场景，已登记为
-> [TECH-DEBT.md 的 F1](ledger/TECH-DEBT.md#f1)。修没修以 TECH-DEBT.md 为准。**
+> 👉 **本文件末尾那 4 项未实测的端到端场景，已登记在
+> [TECH-DEBT.md](ledger/TECH-DEBT.md)。修没修以 TECH-DEBT.md 为准。**
 
 ## 一句话总结
 

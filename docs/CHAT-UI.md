@@ -9,26 +9,26 @@
 >
 > 已经做掉的（V2，2026-12-05）：
 >
-> - **对话存在服务端**，按账号归属，换设备能接着聊（[TECH-DEBT A3](ledger/TECH-DEBT.md#a3)）；
-> - **多会话**：会话列表、新建、切换都在站点抽屉里；删除是**硬删**（[E3](ledger/TECH-DEBT.md#e3)）；
-> - **Markdown 渲染 + 代码高亮 + 数学公式（KaTeX）+ Mermaid 图**，只渲 assistant 消息（[E1](ledger/TECH-DEBT.md#e1)）；
+> - **对话存在服务端**，按账号归属，换设备能接着聊（修复状态详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）；
+> - **多会话**：会话列表、新建、切换都在站点抽屉里；删除是**硬删**（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）；
+> - **Markdown 渲染 + 代码高亮 + 数学公式（KaTeX）+ Mermaid 图**，只渲 assistant 消息（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）；
 >   Mermaid 按白名单支持 13 种图（流程图 / 时序 / 类图 / 状态 / ER / 饼图 / 甘特 等），按需加载（首包 +4KB），
->   从 CDN 的 **`dist/` 构建**动态加载（**不能用 `+esm`**，它不认 `htmlLabels`，会让节点文字被 sanitize 删掉，见 [TECH-DEBT J3](ledger/TECH-DEBT.md#j3)）；
->   渲染配置在 `chat/mermaid.ts` 的 `MERMAID_CONFIG`（**旅程图还要单独设 `journey.textPlacement: "old"`**，它不吃 `htmlLabels`，见 [TECH-DEBT J4](ledger/TECH-DEBT.md#j4)）；
->   气泡里是**完整缩放的缩略图**，点一下用原生 `<dialog>` 看全屏大图（超屏才滚动），见 [TECH-DEBT J6](ledger/TECH-DEBT.md#j6)，实现见 [TECH-DEBT J](ledger/TECH-DEBT.md#j0)；
-> - **模型选择会被记住**，刷新不再静默打回第一个（[A6](ledger/TECH-DEBT.md#a6)）；
-> - **流式不卡、也有逐字效果**：增量按帧合并（[A4](ledger/TECH-DEBT.md#a4)），再按帧匀速吐出（打字机）；
-> - **上下文有上限**：最多 40 条 / 4 万字符，裁了会告诉用户（[E2](ledger/TECH-DEBT.md#e2)，部分修）；
-> - **默认 system prompt 由服务端注入**，前端不拼（见「上下文与默认 system prompt」）。
+>   从 CDN 的 **`dist/` 构建**动态加载（**不能用 `+esm`**，它不认 `htmlLabels`，会让节点文字被 sanitize 删掉，详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）；
+>   渲染配置在 `chat/mermaid.ts` 的 `MERMAID_CONFIG`（**旅程图还要单独设 `journey.textPlacement: "old"`**，它不吃 `htmlLabels`，详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）；
+>   气泡里是**完整缩放的缩略图**，点一下用原生 `<dialog>` 看全屏大图（超屏才滚动），详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)；
+> - **模型选择会被记住**，刷新不再静默打回第一个（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）；
+> - **流式不卡、也有逐字效果**：增量按帧合并（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)），再按帧匀速吐出（打字机）；
+> - **上下文有上限**：最多 40 条 / 4 万字符，裁了会告诉用户（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)，部分修）；
+> - **默认 system prompt 由服务端注入**，前端不拼（上下文与默认 system prompt 另有规定的，从其规定）。
 >
 > 仍然不满意的：
 >
 > - **模型名的可信度没有保障**。白名单写什么就是什么，代码**不验证上游认不认**，
 >   名字填错了用户只会看到「HTTP 400」，要等人来投诉才发现。
 >   （**2026-12-05 勘误**：默认那 18 个名字**实测全可用**，这里说的缺口是「不校验」，
->   不是「名字错了」。见 [TECH-DEBT.md 的 A5](ledger/TECH-DEBT.md#a5)。）
+>   不是「名字错了」。详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)。）
 > - **没有 token 预算**，只有条数 / 字符上限，不同模型的实际预算可能差一倍
->   （见 [E2](ledger/TECH-DEBT.md#e2) 的「还没做的」）。
+>   （详见 [TECH-DEBT.md](ledger/TECH-DEBT.md) 里还没做的部分）。
 > - **图片只在当前会话里活着，重新打开就没了**（2026-12-06 核实）。库表
 >   `relay_chat_messages` **没有图片列**，只存 `content` 文本；发图那一轮落库的是
 >   `[N 张图片]` 占位（`/api/chat/route.ts` 的 `userTextForDb()`）。
@@ -45,7 +45,7 @@
 > 下面的文档记的是**当前真实状态**，不是目标状态。
 >
 > 这份文档记的是**已经写进代码的东西**：为什么这么设计、坑在哪、哪一步怎么落地的。
-> **用户能看到什么、点了会发生什么**，看 [WEB.md](WEB.md) 的「页面总览」——
+> **用户能看到什么、点了会发生什么**，看 [WEB.md](WEB.md)——
 > 两边不重复：WEB.md 讲现象，这里讲设计和坑。
 >
 > 与草案阶段最大的差异，动手前先看这三条：
@@ -56,7 +56,7 @@
 >    **读不到配置 / 配成空数组 = 关闭**，不是「全部放行」。
 >    ⚠️ 这 18 个名字**实测全部可用**（34 次实测），缺口是「代码不校验」。
 >    历史上那几条 400 的真实原因未查明——当时的报错正文没落库；
->    现在会落了（`relay_usage.error_body`）。见 [TECH-DEBT.md 的 A5](ledger/TECH-DEBT.md#a5)。
+>    现在会落了（`relay_usage.error_body`）。详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)。
 > 3. **2026-12-06 起图片和联网都已开放**，但形状仍由服务端定：图片只收 `data:` 内联图，
 >    联网只能传 `webSearch: boolean`（工具由服务端注入）。原「只做纯文本」的边界已作废。
 >    **但图片不落库**：`relay_chat_messages` 没有图片列，历史里只留 `[N 张图片]` 一行字，
@@ -157,15 +157,15 @@ after()：把这一轮（user + assistant）写进 relay_chat_messages
 
 ### 1. 转发核心搬到了 `src/lib/forward.ts`
 
-`forward(identity, req, opts?)` 在 `forward.ts:264`。`identity` 是
-`{ segs: string[], keyId: number | null, userId: number | null }`（`forward.ts:50`）。
+`forward(identity, req, opts?)` 在 `forward.ts`。`identity` 是
+`{ segs: string[], keyId: number | null, userId: number | null }`（`forward.ts` 的 `ForwardIdentity`）。
 
 搬的内容是原来 `handle()` 里 `extractToken` 之后的整段：
 限流 → 额度闸门 → 上游选择 → body 解析 → fetch → 记账 → 返回。
 **搬的是位置，不是逻辑**——注释都跟着原样搬过去了。
 
 `src/app/[...path]/route.ts` 现在 193 行，只剩「认钥匙」：
-`extractToken()`（`route.ts:110`）认 `sk-oly-*` / `RELAY_TOKEN`，认不出来时
+`extractToken()` 认 `sk-oly-*` / `RELAY_TOKEN`，认不出来时
 OPTIONS 回 204、失败计数超限回 429、浏览器找网页回 404 HTML、其余 401，
 认出来就 `forward({ segs, keyId, userId }, req)`——**不传 `opts`**。
 
@@ -176,10 +176,10 @@ OPTIONS 回 204、失败计数超限回 429、浏览器找网页回 404 HTML、�
 
 和原来相比**只有两处不同，都由 `opts` 控制**，不传 `opts` 时行为与旧 `handle()` 一字不差：
 
-| `opts` 字段 | 位置 | 作用 |
-| --- | --- | --- |
-| `rateKey` | `forward.ts:280` | 限流桶名。不传时仍是 `keyId != null ? "relay:key:<id>" : "relay:global"` |
-| `allowedModels` | `forward.ts:424` | 模型白名单。不传 = 不校验（API 入口保持老行为） |
+| `opts` 字段 | 作用 |
+| --- | --- |
+| `rateKey` | `forward.ts` 的 `rateBucket`。不传时仍是 `keyId != null ? "relay:key:<id>" : "relay:global"` |
+| `allowedModels` | 模型白名单（`forward.ts` 的白名单判定）。不传 = 不校验（API 入口保持老行为） |
 
 用 `??` 而不是 `||`：传空串就是传了空串，不去猜调用方想要什么。
 
@@ -191,15 +191,15 @@ OPTIONS 回 204、失败计数超限回 429、浏览器找网页回 404 HTML、�
 纯判定逻辑全在 `guard.ts`，`route.ts` 只负责「取 → 判 → 转发」——
 这样 `guard.ts` 能被纯 Node 直接 import 测试（`tests/api-chat-guard.test.ts`，75 条）。
 
-实际顺序（`route.ts:56` 起，顺序是刻意的）：
+实际顺序（`route.ts` 的 `POST()` 里，顺序是刻意的）：
 
-| # | 步骤 | 位置 | 失败 |
-| --- | --- | --- | --- |
-| ① | `checkOrigin(headers)` | `route.ts:65` | 403 `请求来源不被接受` |
-| ② | `requireUser()` | `route.ts:84` | 401 `未登录` |
-| ③ | `getWebModelWhitelist()` | `route.ts:102` | 503 `网页对话暂未开放`（名单为空） |
-| ④ | `req.clone().json()` + `validateChatBody()` | `route.ts:146/151` | 400（见下） |
-| ⑤ | `forward(...)` | `route.ts:161` | 逐层转发出去 |
+| # | 步骤 | 失败 |
+| --- | --- | --- |
+| ① | `checkOrigin(headers)` | 403 `请求来源不被接受` |
+| ② | `requireUser()` | 401 `未登录` |
+| ③ | `getWebModelWhitelist()` | 503 `网页对话暂未开放`（名单为空） |
+| ④ | `req.clone().json()` + `validateChatBody()` | 400（见下） |
+| ⑤ | `forward(...)` | 逐层转发出去 |
 
 **CSRF 必须在鉴权之前**：跨站页面诱导发来的请求根本不该走到「查会话」那一步。
 
@@ -218,7 +218,7 @@ OPTIONS 回 204、失败计数超限回 429、浏览器找网页回 404 HTML、�
 - 不自己算 token、不自己算钱——**全部由 `forward()` 里那套记账逻辑完成**
 - 不生成任何 key（`keyId` 恒为 `null`）、不走内部 HTTP、不删 body 里的字段
   （「只校验、不改造」：悄悄删字段会让前端排查时找不到自己发的东西去哪了）
-- 不写 `relay_chats` 表（见「对话历史」）
+- 不写 `relay_chats` 表（对话历史另有规定的，从其规定）
 
 只收 `POST`，其余方法一律 405。
 
@@ -228,19 +228,19 @@ OPTIONS 回 204、失败计数超限回 429、浏览器找网页回 404 HTML、�
 网页路径下 `keyId` 恒为 null，**所有网页用户会挤进同一个 `relay:global`
 （300 次/分钟全站共享），互相限流**。
 
-实际做法是 `forward.ts:280` 加了 `opts.rateKey` 覆盖：
+实际做法是 `forward.ts` 里给 `rateBucket` 加了 `opts.rateKey` 覆盖：
 
 ```ts
 const rateBucket = opts?.rateKey ?? (keyId != null ? `relay:key:${keyId}` : "relay:global");
 ```
 
-`/api/chat` 传的是 `relay:user:${user.id}`（`route.ts:164`）。
+`/api/chat` 传的是 `relay:user:${user.id}`（`route.ts` 里调 `forward()` 时那个 `rateKey`）。
 `relay:global` 只剩全局令牌（`RELAY_TOKEN`）在用，语义反而更清楚了。
 **这是本次唯一触碰限流的改动**，API 路径的桶名与改之前一字不差。
 
 ### 4. CSRF：Cookie 鉴权唯一的新增风险面（四道）
 
-`checkOrigin()` 在 `guard.ts:124`。拿请求自己的 host（**只认 `host`，不认 `x-forwarded-host`**，
+`checkOrigin()` 在 `guard.ts`。拿请求自己的 host（**只认 `host`，不认 `x-forwarded-host`**，
 取第一个逗号前那段）比对，**不新增任何环境变量**——
 天然适配自定义域名、预览域名、本地调试，也不会多一个「忘配就全站不能聊天」的坑。
 
@@ -271,7 +271,7 @@ const rateBucket = opts?.rateKey ?? (keyId != null ? `relay:key:${keyId}` : "rel
 > 这一道要挡的是**浏览器被别的站诱导发请求**，不是「攻击者自己写脚本」——
 > 后者本来就得先拿到会话 Cookie（HttpOnly，脚本读不到）。
 > **另**：这条防线在 Cloudflare 前置下**只做过静态推演，没跑过真实跨站用例**
-> （见「已知问题清单」D1）。
+> （已登记在 [TECH-DEBT.md](ledger/TECH-DEBT.md) 与下面的已知问题清单，未登记为技术债）。
 
 三道全无 → 403 的另一层含义：`/api/chat` **只服务站内页面**。非浏览器客户端
 应该走 `/v1/*` + `sk-oly-*` 密钥那条正式 API 通道，不该从这个「免密钥」的口子进来
@@ -279,8 +279,8 @@ const rateBucket = opts?.rateKey ?? (keyId != null ? `relay:key:${keyId}` : "rel
 
 ### 5. 路径写死：`CHAT_SEGS = ["v1","chat","completions"]`
 
-`guard.ts:299`。导出成常量只为让测试能断言「前端传了 path 也不会被用上」，
-`chatSegs()`（`guard.ts:303`）每次返回新数组，调用方改不坏常量。
+`guard.ts` 的 `CHAT_SEGS`。导出成常量只为让测试能断言「前端传了 path 也不会被用上」，
+`chatSegs()`（`guard.ts` 的 `chatSegs()`）每次返回新数组，调用方改不坏常量。
 
 因为 `segs` 写死，网页版天然只能打对话接口，**不会变成「任意上游路径的代理」**。
 这是安全边界，不是可选项。
@@ -294,7 +294,7 @@ const rateBucket = opts?.rateKey ?? (keyId != null ? `relay:key:${keyId}` : "rel
 一条 key（`web_model_whitelist`）存一个 JSON 字符串数组，**不加密**——
 模型名不是秘密，进 `SECRET_KEYS` 反而会让管理员读不出来。
 
-**三级回退（`getWebModelWhitelist()`，`modelWhitelist.ts:165`），顺序不能乱**：
+**三级回退（`getWebModelWhitelist()`，`modelWhitelist.ts`），顺序不能乱**：
 
 | 库里的状态 | 生效名单 |
 | --- | --- |
@@ -306,7 +306,7 @@ const rateBucket = opts?.rateKey ?? (keyId != null ? `relay:key:${keyId}` : "rel
 读不出来时宁可关掉——读不出配置往往意味着库在维护，这时可能连单价表也读不到，
 那就是**按 0 计费**，等于白送。
 
-**代码里内置的 18 个默认名单**（`modelWhitelist.ts:70`）：
+**代码里内置的 18 个默认名单**（`modelWhitelist.ts` 的 `WEB_MODEL_WHITELIST_DEFAULT`）：
 
 | 系列 | 模型 |
 | --- | --- |
@@ -333,7 +333,7 @@ const rateBucket = opts?.rateKey ?? (keyId != null ? `relay:key:${keyId}` : "rel
 > **这些名字上游是认的。** 那几条 400 的真实原因**至今未查明**，
 > 因为 `relay_usage` **不保存上游响应正文**——没有证据能把「名字问题」和
 > 「上游瞬时故障」区分开。真正的缺口是**观测能力**，不是数据。
-> 详见 [TECH-DEBT.md 的 A5](ledger/TECH-DEBT.md#a5)。
+> 详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)。
 >
 > 挑选原则（当初的意图，供以后重配时参考）：
 ① 必须已在 `relay_pricing` 里配了单价；② 覆盖旗舰思考 / 日常快问 / 国内开源系 / 海外代表；
@@ -376,11 +376,11 @@ select distinct model from relay_usage
 > ② 定期拉上游 `/v1/models` 与本地对账，给出「名单里有但上游没有」的差异报告。
 > 在这之前，**改名单等于盲改**，请务必先手工确认。
 
-**判定规则 `isModelAllowed()`（`modelWhitelist.ts:261`）**：名单为空一律拒绝 →
+**判定规则 `isModelAllowed()`（`modelWhitelist.ts`）**：名单为空一律拒绝 →
 `model` 不是有效字符串拒绝 → **精确匹配（区分大小写）**。
 不做前缀 / 通配：`deepseek-*` 那种放行等于把整族模型都放出去，而单价表不一定覆盖全族。
 
-**审核位置在 `forward.ts:424`**，刻意放在 body 解析出 `model` **之后**、
+**审核位置在 `forward.ts` 的白名单判定处**，刻意放在 body 解析出 `model` **之后**、
 **一切读库与副作用之前**——拒绝时**不转发、不记账、不查额度、连库都不查**。
 2026-12-05 这一版专门把 body 解析一路提上来就是为了这个：
 谁要是把它挪到额度闸门之后，网页入口每拒绝一个白名单外的模型就会白跑一次
@@ -388,7 +388,7 @@ select distinct model from relay_usage
 
 #### 管理端：`web_models`
 
-`GET/POST /api/admin/settings` 的 `web_models` 字段（`api/admin/settings/route.ts:94` 起的文件头有完整契约）：
+`GET/POST /api/admin/settings` 的 `web_models` 字段（`api/admin/settings/route.ts` 的文件头有完整契约）：
 
 ```jsonc
 // GET → settings.web_models
@@ -405,7 +405,7 @@ select distinct model from relay_usage
 **要判断「现在是不是在关着」，看 `models` 是不是空。**
 
 > ⚠️ **`web_models: []` 会被 400 拒掉**，这是有意的坑位防护。
-> `setWebModelWhitelist([])`（`modelWhitelist.ts:237`）的行为是「删除这条配置」→
+> `setWebModelWhitelist([])`（`modelWhitelist.ts`）的行为是「删除这条配置」→
 > 下次读回退到试点默认名单 → 结果上是**把对话重新打开**，正好和管理员
 > 「清空 = 关闭」的直觉相反。
 >
@@ -417,7 +417,7 @@ select distinct model from relay_usage
 写入走 `setWebModelWhitelist()`，**不直接调 `setSetting`**：校验只留一份，
 避免库里出现 `["", null, 123]` 这种脏值。
 
-`getWebModelWhitelistState()`（`modelWhitelist.ts:191`）单独存在，就是为了区分
+`getWebModelWhitelistState()`（`modelWhitelist.ts`）单独存在，就是为了区分
 「配过」和「没配、正在吃默认值」——管理界面需要这个信息，而
 `getWebModelWhitelist()` 在返回值上区分不了。
 
@@ -443,8 +443,8 @@ select distinct model from relay_usage
 ### 7. 能力范围（2026-12-06 更新：图片与联网已开放）
 
 > ⚠️ **原「第一阶段只做纯文本」已作废。** 下面描述的是**现在**的入口校验，
-> 全部落在 `guard.ts` 的 `validateChatBody()`
-（`guard.ts:233`），**形状不对就主动拒绝，不透传给上游让它自己报错**。
+> 全部落在 `guard.ts` 的 `validateChatBody()`，
+> **形状不对就主动拒绝，不透传给上游让它自己报错**。
 >
 > **安全边界（别当成「没做」）**：调用方自带 `tools` / `tool_choice` / `search` /
 > `web_search` / `enable_search` / `extra_body` **仍然出现即拒**——工具必须由服务端注入，
@@ -526,20 +526,16 @@ select distinct model from relay_usage
 > **2026-12-05 V2 改造完成。** 之前历史存在浏览器 `localStorage`（键 `relay-chat-history-v1`），
 > 那批数据按用户拍板**直接丢弃、不迁移**——旧键的读写代码已经删掉，
 > 挂载时还会主动 `removeItem` 清掉浏览器里的残留。
-> 完整的设计取舍、安全分析见 [TECH-DEBT.md 的 A3](ledger/TECH-DEBT.md#a3)；
-> 来龙去脉（为什么从 `localStorage` 搬到服务端、硬删是谁的决定）见 [HISTORY.md](ledger/HISTORY.md) 的「网页对话 V2」。
+> 完整的设计取舍、安全分析见 [TECH-DEBT.md](ledger/TECH-DEBT.md)；
+> 来龙去脉（为什么从 `localStorage` 搬到服务端、硬删是谁的决定）见 [HISTORY.md](ledger/HISTORY.md)。
 
 **当前实际做法**：
 
 - **每轮把整个 `messages[]` 发上去（全量重发）**，后端转发是无状态的——
   会话 id 只是「往哪个会话里记」，不参与上下文拼接。上下文由前端从服务端读出历史后一并发上。
-- **消息存两张表**（`chatStore.ts` 读写）：
-
-  | 表 | 关键列 | 说明 |
-  | --- | --- | --- |
-  | `relay_chats` | `id, user_id, title, model, created_at, updated_at, deleted_at` | 会话；`deleted_at` **代码不读不写**（硬删） |
-  | `relay_chat_messages` | `chat_id, seq, role, content, sent_payload(jsonb), created_at` | `sent_payload` 是**发送时快照**，只写在 user 行 |
-
+- **消息存两张表**`relay_chats` / `relay_chat_messages`（`chatStore.ts` 读写）：
+  列清单见 [ref/schema.md](ref/schema.md)。两条设计约定一并记在那里，别在这里重述：
+  `sent_payload` 是**发送时快照**、只写在 user 行；`deleted_at` 代码不读不写（删除是硬删）。
 - 归到 `user_id` 名下：换设备、换浏览器、清缓存都还在；两个标签页不再互相覆盖。
 - `(chat_id, seq)` 唯一，`seq` = 会话内「当前最大 + 1」，**不用时间戳**（同毫秒会乱序）。
 - 建表迁移 `20261215_relay_chats.sql`；RLS 开启、零 policy、`anon`/`authenticated` 显式 revoke，
@@ -574,10 +570,10 @@ select distinct model from relay_usage
     **「删的是不是当前会话」由对话页用 `chatIdRef` 自己判断**（判定通过才清空界面并 `replaceUrl(null)`）。
     为什么不能由抽屉判断：抽屉的 `activeChat` 只在挂载时读一次地址栏，靠事件增量更新，
     **可能过时**——过时会导致删了当前会话却不通知，用户接着发消息带一个已删的 id、
-    这一轮**静默不落库**。详见 [PITFALLS.md](ledger/PITFALLS.md) 的「跨组件事件别拿自己那份状态当派发条件」。
+    这一轮**静默不落库**。详见 [PITFALLS.md](ledger/PITFALLS.md) 里跨组件事件与派发条件的坑。
   - 列表超过 200 条时提示「**还有更早的对话，在对话页里翻**」——**不报具体条数**，
     因为超出的部分拿不到真实数量，报数会低报。
-  - 为什么真删不软删、内部怎么保证删干净：见 [PITFALLS.md](ledger/PITFALLS.md) 的「硬删没有后悔药」。
+  - 为什么真删不软删、内部怎么保证删干净：见 [PITFALLS.md](ledger/PITFALLS.md)。
 - **接口语义**（不在这里重复字段表，只记边界）：
   - 「不存在」「不是你的」「id 不合法」**一律 404，响应逐字节一致**——区分等于泄露 id 是否存在；
   - id 只认 `/^[1-9]\d*$/`（**无前导零**）且不超安全整数，其余 404。
@@ -608,13 +604,14 @@ select distinct model from relay_usage
 
 ### 裁剪上限
 
-- `MAX_HISTORY_MESSAGES = 40`（约 20 轮问答）、`MAX_HISTORY_CHARS = 40_000`，**两个都生效**，
-  先到哪个算哪个。数字只在 `chatLimits.ts` 定义一处。
+- 两个上限 `MAX_HISTORY_MESSAGES` / `MAX_HISTORY_CHARS` **都生效**，
+  先到哪个算哪个。具体数字和「为什么是这两个数」见 [ref/config.md](ref/config.md)；
+  数字只在 `chatLimits.ts` 定义一处。
 - 从**最老的**开始裁；**system 无条件保留**；**至少保留最新那条**（哪怕单条就超预算）。
 - 裁了就通过响应头 `x-chat-truncated` 告诉前端，界面显示「前面的对话被裁掉了 N 条」——
   **必须告诉**，否则用户会以为 AI 失忆。
 - 这是「条数 / 字符」上限，**不是 token 预算**：不同模型分词不同，同样的字符数可能差一倍。
-  真正的 token 预算还没做，见 [TECH-DEBT.md 的 E2](ledger/TECH-DEBT.md#e2)。
+  真正的 token 预算还没做，详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)。
 
 
 ## 用量怎么区分网页版 / API
@@ -629,12 +626,12 @@ select distinct model from relay_usage
 
 | 位置 | 改动 |
 | --- | --- |
-| `src/lib/usage.ts:65` `buildScope()` | 多接一个 `source` 参数；`source=web` 与 `key_id` **互斥**（并存 400），非 `web` 值 400 |
-| `src/lib/usage.ts:130` `scopeFilterIds()` | `source === "web"` → `{ column: "key_id", value: null }`；**普通用户再 AND 一个 `user_id`** |
-| `src/lib/usage.ts:166` `applyUsageScope()` | `value == null` 走 `.is("key_id", null)`（写成 `eq("key_id", null)` 生成 `key_id=eq.null`，**一条都匹配不上，静默空结果**），之后再 `.eq("user_id", ...)` 叠加 |
+| `src/lib/usage.ts` 的 `buildScope()` | 多接一个 `source` 参数；`source=web` 与 `key_id` **互斥**（并存 400），非 `web` 值 400 |
+| `src/lib/usage.ts` 的 `scopeFilterIds()` | `source === "web"` → `{ column: "key_id", value: null }`；**普通用户再 AND 一个 `user_id`** |
+| `src/lib/usage.ts` 的 `applyUsageScope()` | `value == null` 走 `.is("key_id", null)`（写成 `eq("key_id", null)` 生成 `key_id=eq.null`，**一条都匹配不上，静默空结果**），之后再 `.eq("user_id", ...)` 叠加 |
 | `src/app/dashboard/KeyFilter.tsx` | 下拉加「网页版（无密钥）」一档，选中后地址栏 `?source=web` |
 
-**普通用户必须再 AND 一个 `user_id`**（`usage.ts:130` 的注释）：
+**普通用户必须再 AND 一个 `user_id`**（`usage.ts` 的 `scopeFilterIds()` 注释）：
 线上 `relay_usage` 里 `key_id is null` 的行共 76 条，其中 **64 条是全局令牌时代的老记录**
 （`key_id` 和 `user_id` 都是 null）。只按 `key_id is null` 筛，普通用户会看到这 64 条
 **不属于他的**记录——这是新引入的越权。
@@ -648,7 +645,7 @@ select distinct model from relay_usage
 
 ### 统计截断修复：`.limit(5000)` → 翻页到底
 
-`usage.ts:372` 的 `fetchStatsRows()`（`loadStats()` 在 `usage.ts:398` 调它）。
+`usage.ts` 的 `fetchStatsRows()`（`loadStats()` 调它）。
 旧代码 `.limit(5000)` 在 Supabase/PostgREST 的 `max-rows = 1000` 下
 **实际最多拿回 1000 行，超出静默丢弃**——调用次数 / token / 金额全部偏小，一点报错都没有。
 只影响图表，**不参与计费**。
@@ -699,7 +696,7 @@ select distinct model from relay_usage
 
 **明确没有的东西**（不留占位、不写「功能开发中」）：
 附件、语音、重新生成、编辑消息、导出、搜索历史会话。
-（联网搜索和图片都有，但**图片只在当前会话页面活着**——见前面「现在还有什么不行」第 1 条。）
+（联网搜索和图片都有，但**图片只在当前会话页面活着**——见前面「仍然不满意的」里图片那一条。）
 
 ---
 
@@ -761,140 +758,11 @@ select distinct model from relay_usage
 21. **`injectDefaultSystemPrompt()` 必须在 `trimHistory()` 之前。** 反过来 `sent_payload`
     的顺序会和真正发出去的对不上，而快照存在的意义就是「能一字不差重建那次请求」。
 22. **硬删没有后悔药。** 删会话必须显式先删消息再删会话（不靠级联），
-    `deleted_at` 不读不写。原因见 [PITFALLS.md](ledger/PITFALLS.md) 的「硬删没有后悔药」。
+    `deleted_at` 不读不写。原因见 [PITFALLS.md](ledger/PITFALLS.md)。
 23. **源码守卫测试要先剥注释再扫。** 用整份源码跑 `assert.match` 时，注释里的说明文字
     会被当成代码（实测假红两次：注释里写 `adminClient()`、`.from(`）。见 [PITFALLS.md](ledger/PITFALLS.md)。
 
 ---
-
-## 实施记录
-
-实际按下面这个顺序做的。**搬家（第 2 步）和新入口（第 4 步）刻意分开**，
-转发出了问题才分得清是「搬家搬坏了」还是「新入口写错了」。
-
-| # | 步骤 | 实际产出 | 备注 |
-| --- | --- | --- | --- |
-| 0 | **只读调研** | 查清 `relay_pricing` 覆盖率 + 会话 Cookie 的 `SameSite` | 没找到现成的「模型 → 单价」白名单，于是决定**自己建一个**（`modelWhitelist.ts`）；Cookie 是 `Lax`，所以 CSRF 要做但不能只靠它 |
-| 1 | **定契约** | `guard.ts` 的纯函数签名 + `ForwardOptions` 两个 `opts` 字段 + `tests/api-chat-guard.test.ts` | 先把「拒绝什么、怎么拒」钉成测试，再写实现。`guard.ts` 零依赖，能被纯 Node 直接 import |
-| 2 | **forward 搬家** | `src/lib/forward.ts`（670 行新建）+ `route.ts` 瘦身到 193 行 + `tests/forward-equivalence.test.ts`（54 条） | **纯重构，一行逻辑没重写**。与原来只有 `rateKey` / `allowedModels` 两处不同，都由 `opts` 控制，不传时行为一字不差 |
-| 3 | **用量展示修复** | `usage.ts` 的 `source=web` + 翻页到底；`KeyFilter.tsx` 加一档；`tests/usage-scope.test.ts` 补 33 条 | **任务顺序上和网页对话拆开了**，因为它是已存在的 bug，两条方案都受益，所以排在前面。这一步踩到 `key_id is null` 的越权（64 条老记录），当场补了 `andUser` |
-| 4 | **`/api/chat`** | `api/chat/route.ts` + `guard.ts` 接线 + `vercel.json` | 路径写死、限流桶改 `relay:user:<id>`、`keyId: null` 直接喂给 `forward()` |
-| 5 | **`/chat` 页面** | 5 个文件 1701 行 + `SiteMenu.tsx` 入口 + `/api/me/models` | 纯前端 + 一个只读接口；**当时**历史用 `localStorage`（V2 已换掉） |
-| 6 | **文档** | 本文 + `docs/future/README.md` 同步 | 从 `docs/future/` 移到 `docs/`——它不再是「未来的方案」 |
-
-**V2（2026-12-05，同日改造）**——顺序是刻意的：
-
-| # | 步骤 | 实际产出 | 备注 |
-| --- | --- | --- | --- |
-| 7 | **先补观测** | `relay_usage.error_body` + `20261216` + `upstreamError.ts` + `forward.ts` 的 `readUpstreamErrorBody()` | 没有它，下次再出 400 只能猜——这正是 A5 当初结论被推翻的原因 |
-| 8 | **服务端存储** | `20261215`（两张表）+ `chatStore.ts` + `20261215` 的 RLS / revoke | 越权红线写进文件头：`user_id` 必须是查询条件，不是事后比对 |
-| 9 | **会话接口** | `api/me/chats` 两个路由 + `guard.ts` 解析 `chatId` | 「不存在 / 不是你的 / id 不合法」同一个 404，逐字节一致 |
-| 10 | **A4 流式卡顿** | `DeltaBuffer` + `memo(MessageBubble)` + rAF 合并滚动 | **必须先做 A4 再上 Markdown**，否则每帧全量重解析只会更卡 |
-| 11 | **E1 Markdown + 代码高亮** | `Markdown.tsx` + `rehype-highlight` + `remark-gfm` + `styles.ts` 的 `.hljs-*` | AST 渲染，零 `dangerouslySetInnerHTML`；只渲 assistant |
-| 12 | **系统提示 / 裁剪** | `chatLimits.ts` 的 `DEFAULT_SYSTEM_PROMPT` / `injectDefaultSystemPrompt` / `trimHistory` | 注入必须在裁剪之前（顺序见「数据流」） |
-| 13 | **前端接线** | `ChatClient.tsx` 重写 + 抽屉里的会话列表 + 模型记忆 `relay-chat-model-v1` | 模型下拉挪到底部；删除二次确认；硬删 |
-
-> 为什么第 10 步不在第 11 步之后：这不是偏好排序。流式时每帧全量重解析 Markdown
-> 会把这个渲染节奏放大成「越回答越卡」，先修渲染节奏再上解析器，才是正确的先后。
-
-**和草案「落地顺序（建议）」的差异**：
-
-- 草案第 1 步说「先查单价表覆盖率和 `:model` 有没有白名单」。**实际查下来发现是空的**，
-  所以第 1 步的产出不是一份名单，而是 `modelWhitelist.ts` 这个模块本身——
-  调研结论直接改写了设计：白名单必须是**代码兜底 + 可配置**的两层，
-  而不是「查完配一下」。
-- 草案说「第 2 步和第 3 步必须分开提交」。实际执行了这条：**搬家**和**新入口**是两个独立的提交。
-- 草案没写「用量展示修复」这一步的位置。实际它在搬家之前就做完了（见上表第 3 行）。
-- **草案「`docs/WEB.md` 登记」这一步已经做完了**（那条任务落地的）：`/chat` 进了「页面总览」，
-  `/api/stats`、`/api/calls` 的 `&source=web` 进了「接口一览」，记录页「网页版」标签也写了。
-  本文因此**不再重复描述「用户看到什么」**，只讲设计和坑（两边的分工写在文件头）。
-
----
-
-## 接口契约（前端和后端必须以这份为准）
-
-统一约定：全部要求登录（`requireApiUser`）；错误体一律 `{ error, detail? }`；
-**「不存在」和「不是你的」一律回 404，不许区分**（区分等于泄露 id 是否存在）。
-
-### 3.1 `GET /api/me/chats`
-
-列表，按 `updated_at desc, id desc`，最多 200 条。
-
-```jsonc
-200 → { "chats": [
-  { "id": 12, "title": "帮我看看这段报错", "model": "claude-sonnet-5",
-    "created_at": "2026-12-05T09:00:00Z", "updated_at": "2026-12-05T09:05:00Z" }
-] }
-401 → { error: "未登录" }
-500 → { error: "读取对话列表失败" }
-```
-
-### 3.2 `POST /api/me/chats`
-
-新建一个空会话。请求体 `{ "model": string | null }`（可省略）。
-响应 `201 { "chat": { id, title: "新对话", model, created_at, updated_at } }`。
-> 实际用不到可以不做——`/api/chat` 在第一轮时会自动建会话（见 3.6）。
-> **本版要求做**，因为前端「新建对话」希望立刻拿到 id 而不必先发一条消息。
-
-### 3.3 `GET /api/me/chats/[id]`
-
-```jsonc
-200 → { "chat": { id, title, model, created_at, updated_at,
-                  "messages": [ { "seq": 1, "role": "user", "content": "...",
-                                  "sent_payload": ..., "created_at": "..." } ] } }
-404 → { error: "会话不存在" }        // 不存在 / 不是你的，同一个响应
-500 → { error: "读取会话失败" }
-```
-
-### 3.4 `[id]` 的解析规则（实现定稿，按这个写文档）
-
-路径参数只认 **`/^[1-9]\d*$/`**，且不超过 `Number.MAX_SAFE_INTEGER`：
-- `12` → 正常
-- `000012`（前导零）、`0`、`-1`、`1e3`、`0x10`、` 12 `、`9007199254740993` → **一律 404**
-
-理由：路径参数是**字符串**，「是不是正整数」必须先定义解析规则，而每种额外写法都是
-「同一个 id 的第二条路径」。放行它们不增加用户价值（前端永远发 `String(chat.id)`），
-只给探测面多加分支。**不要为了「宽容」把它改宽。**
-
-### 3.5 `DELETE /api/me/chats/[id]`
-
-**硬删**，连同全部消息。成功 `200 { "ok": true }`，并写一条审计 `chat.delete`。
-
-```jsonc
-404 → { error: "会话不存在" }
-500 → { error: "删除会话失败" }
-```
-
-> 幂等性：删第二次会得到 404（因为记录真的没了）。前端据此把本地状态也删掉。
-
-### 3.6 `POST /api/chat`（**已有接口，只扩不破**）
-
-请求体在原来 `{ model, messages, stream }` 基础上**新增两个可选字段**：
-
-```jsonc
-{
-  "model": "deepseek-v4-flash",
-  "messages": [ { "role": "user", "content": "..." } ],   // 仍必须是完整的「这一轮」消息
-  "stream": true,
-  "chatId": 12        // 可选。省略/为 null = 新建会话（第一轮）
-}
-```
-
-响应：**SSE 流原样透传，不做任何包装**（不要改这个！）。前端唯一的额外信息来源是
-**响应头**：
-
-| 头 | 说明 |
-| --- | --- |
-| `x-chat-id` | 这一轮落库的会话 id。**第一轮前端靠它把临时会话换成真 id**。存库失败时**不带这个头**（前端据此显示「这轮没存上」）。 |
-| `x-chat-truncated` | 被裁掉的历史条数，`0` 或省略 = 没裁。前端据此显示「前面的对话被裁掉了 N 条」。 |
-
-> 为什么不用 SSE 里插一个自定义帧：那会破坏「响应原样透传」这条从第一天就定死的规矩，
-> 前端解析也会多一个分支。响应头没有这些问题。
-> ⚠️ `forward()` 现在返回的 Response 不能直接加头——**必须**改成
-> `new Response(res.body, { status, headers })` 复制一份，并在流式路径上保留
-> `res.body` 不动（body 是流，不能读）。
-
-### 3.7 `GET /api/me/models`（不变）
 
 ## 已知边界（已决定接受，不要当 bug 修）
 
@@ -917,233 +785,24 @@ select distinct model from relay_usage
 
 | 原编号 | 内容 | 现在在哪 |
 | --- | --- | --- |
-| A1 | 白名单模型名上游不认（实测 400） | [TECH-DEBT.md A5](ledger/TECH-DEBT.md#a5) |
-| A2 / A3 | 不验证模型名可用性 / 管理端不做校验 | [TECH-DEBT.md A5](ledger/TECH-DEBT.md#a5) 的「配套缺失」 |
-| — | **刷新后模型选择丢失、显示与实际发送不一致**（2026-12-05 用户报告） | [TECH-DEBT.md A6](ledger/TECH-DEBT.md#a6) |
+| A1 | 白名单模型名上游不认（实测 400） | [TECH-DEBT.md](ledger/TECH-DEBT.md) |
+| A2 / A3 | 不验证模型名可用性 / 管理端不做校验 | [TECH-DEBT.md](ledger/TECH-DEBT.md) |
+| — | **刷新后模型选择丢失、显示与实际发送不一致**（2026-12-05 用户报告） | [TECH-DEBT.md](ledger/TECH-DEBT.md) |
 | B1 / B2 / B3 | ~~不支持联网搜索 / 图片~~ | ◐ **联网已做**（2026-12-06）；**图片只做了发送和当轮显示，历史不存** → [CHAT-IMAGES.md](CHAT-IMAGES.md)；附件 / 语音仍未做 |
-| B4 / B5 | 不支持删单条 / 不支持多开 | [TECH-DEBT.md E3](ledger/TECH-DEBT.md#e3)（✅ 已修） |
+| B4 / B5 | 不支持删单条 / 不支持多开 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（✅ 已修） |
 | B6 | 没有重新生成 / 编辑 / 复制 | 仍未做——不在本轮范围，没登记成技术债 |
-| B7 | 模型下拉只有白名单那几个 | 与 A5 一起决定范围 |
-| C1 | 上下文不裁剪 | [TECH-DEBT.md E2](ledger/TECH-DEBT.md#e2)（◐ 部分修） |
-| C2 / C3 | 换设备就丢 / 两标签互相覆盖 | [TECH-DEBT.md A3](ledger/TECH-DEBT.md#a3)（✅ 已修） |
+| B7 | 模型下拉只有白名单那几个 | 与前面那条「模型名可信度」的缺口一起决定范围 |
+| C1 | 上下文不裁剪 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（◐ 部分修） |
+| C2 / C3 | 换设备就丢 / 两标签互相覆盖 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（✅ 已修） |
 | C4 | 移动端软键盘布局 | 未登记为技术债（需实机复现后再定） |
-| C5 | 没有 Markdown / 代码高亮 | [TECH-DEBT.md E1](ledger/TECH-DEBT.md#e1)（✅ 已修，**代码高亮是 V2 一起补的**） |
+| C5 | 没有 Markdown / 代码高亮 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（✅ 已修，**代码高亮是 V2 一起补的**） |
 | D1 | CF 前置下 Origin 校验只做过推演 | 未登记为技术债（属「待验证」，上线后遇 403 先查这里） |
-| D2 | `content-length` 缺失时体积闸门会读满 | [TECH-DEBT.md E4](ledger/TECH-DEBT.md#e4)（✅ 有意保留） |
+| D2 | `content-length` 缺失时体积闸门会读满 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（✅ 有意保留） |
 | D3 | `STATS_HARD_CAP` 超出只打日志 | 未登记为技术债（试点期接受） |
 
 > ⚠️ **这条只对附件 / 语音成立**。联网和图片已经开了；
 > 图片那半边是**存不下**而不是「有意不做」——`[N 张图片]` 是当时权衡存储成本的取舍，
 > 用户测试后判定不可接受（追问历史图片模型一问三不知），已转成待实施方案。
-
----
-
-## 对抗复核记录（2026-12-05）
-
-上线前用**不同模型 + 独立上下文**做了一次只读对抗复核，专找「会漏钱 / 会越权 / 会线上挂」。
-复核前 432 条测试全绿，但它**找出了 2 个 P0**——这就是为什么复核是必开项，不是走过场。
-
-### 已修的（P0，必须修完才能上）
-
-**P0-1 模型名 trim 不一致 → 白名单可被绕过 → 该笔调用免费**
-
-- 路径：`modelWhitelist.isModelAllowed` 判定前 trim（`" deepseek-v4-flash "` 能过白名单），
-  但 `forward` 记账和 `pricing.lookup` 用的是**未 trim 原始值** → 查不到单价 →
-  `estimateCostUsd` 返回 null → `rowCost` 按 0 算 → **这笔在限额上完全免费**。
-  这正是白名单本身要堵的洞，从侧门又开回来了。
-- 修法（两层）：
-  1. `forward.ts` 在 body 解析时**把 `model` trim 后写回 body**——归一化放在最上游，
-     白名单判定、记账、发给上游的 body 用的都是同一个值；
-  2. `pricing.lookup` 另加一层 trim 兜底（先查原样再查 trim，保住「精确配置优先」的语义）——
-     因为 `[...path]` 老入口的其它协议路径不经过 `forward` 那处归一化。
-- 测试：`tests/pricing.test.ts` 加了 3 条（带空格命中 / 原样优先 / trim 后仍走前缀剥离）。
-
-**P0-2 `/api/chat` 的 30MB 闸门在 `clone()` 之后 → 超大 body 无上限读入内存**
-
-- 路径：`/api/chat` 为了校验 `content` 必须先把 body 读成 JSON（`req.clone().json()`），
-  而 `forward()` 里那道 30MB 闸门在它自己的读取路径上、位置更靠后。
-  复核实测：40MB body 在 413 判定前已经完整读入内存，`clone()` 还会 tee 两份缓冲。
-  `forward.ts` 的注释明说这道闸门是「防一次请求撑爆 Vercel 内存」——网页入口现在绕过去了。
-- 修法：`/api/chat` 读 body **之前**先判 `content-length`，超 30MB 直接 413。
-  `forward()` 那道的闸门保留（API 入口还要用），两边都挡不冲突。
-- **已知残留**：`content-length` 缺失（分块传输）时仍会读满再判——极端情况，试点期接受。
-
-### 只改注释/收紧的（P1）
-
-**P1-1 413 与 402 的优先级变了（原注释写错了）**
-
-- body 解析前移到额度闸门之前，于是「同时超额度 + body 超大」的请求：旧版回 402，现在回 413。
-- 这是 body 前移的**有意代价**（不搬就没法让白名单在任何读库之前判）。
-  413 本身也合理：body 都不该收，没必要先花一次全表金额求和。
-- **原注释写的「不改变任何状态码与顺序」是不准确的**，已改正并注明这是有意的。
-
-**P1-2 白名单拒绝「零副作用」不成立**
-
-- 拒绝时确实不 fetch、不记账、不查 `spentByUser`、不取 `clientIp`，
-  但**限流 RPC 已经写库了**（`hitRateLimitShared` 在并行块里，位置在白名单判定之前）。
-- **这是有意保留的**：限流本来就该在鉴权通过后第一时间扣，挪到白名单之后等于让攻击者
-  用被拒的请求免费刷接口；而且限流是 upsert 自增，比 `spentByUser` 的全表分页求和
-  便宜几个数量级。**原注释「零副作用」已改正**为「挡掉的是贵的副作用」。
-
-**P1-3 `x-forwarded-host` 不再被信任（收紧 CSRF）**
-
-- 原来 `requestHost` 是 `x-forwarded-host` 优先。复核实测当前**不可利用**
-  （跨站 `Origin` 由浏览器写死，要让 `x-forwarded-host` 匹配上需设自定义头 →
-  触发 CORS 预检 → `/api/chat` 没有 CORS 响应头 → 预检失败）。
-  **但这只是恰好被「没有 CORS 头」保住的**——哪天加上 CORS（第三方嵌入等）立刻可绕过。
-- 已改成**只认 `host`**（受保护头，浏览器脚本改不了，Vercel 会设成真实访问域名）。
-  将来若真有「前置代理改写 Host」的部署，正确做法是照 `clientIp.ts` 那样
-  只在 `x-relay-origin-key` 与库里密钥一致时才信 `x-forwarded-host`。
-
-### 复核确认没问题的
-
-- **搬家等价性**：规范化 diff 比对旧版 622 行，只有三处差异（限流键、白名单新增、body 段前移）。
-  `trackCall` 全字段、`cost_usd`（确认从未被写）、`estimated_usd` 三条件、`after()` 写库、
-  `invalidateSpent` 三个调用点、三条响应路径——**逐字一致**。
-- **白名单绕过**：实测 10 种变体（大小写 / 零宽字符 / 前缀 / `-free` 后缀 / 空串 / 非字符串）
-  全部拒绝，唯一缺口是 trim（已修）。
-- **越权**：`{column:"key_id",value:null,andUser:userId}` + 链式挂两条件的写法正确，
-  有「不加 andUser 会带出 64 条老记录」的反证测试。
-- **CSRF**：用 `===` 精确比 host 不是前缀匹配，`https://evil.com/?x=ourdomain` 绕过不成立。
-- **`keyId:null`**：`forward` 里没有任何额度/封禁/配额依赖 keyId，限额全按 `userId`。
-- **`clone` 流**：实测 clone 后原 req 仍可读、内容一致，**不是挂住问题**（是体积无上限，已修）。
-- **限流桶**：`relay:key:` / `relay:user:` / `relay:global` 三前缀互斥不撞键。
-
-### 复核后补的（P2）
-
-- `read_failed` 字段：读库失败时管理界面以前显示「未配置 + 名单为空」，
-  看起来像管理员自己关的。现在明确标「读取配置失败」。
-- `STATS_HARD_CAP` 超出只打日志——**未修**，试点期接受，量上来再改成响应带 `truncated`。
-- `WEB_MODEL_WHITELIST_DEFAULT` 的 18 个模型：**已用脚本连库核对**（存在 且 `prompt_per_mtok > 0`）
-  全部通过。过程中确实抓到过一个漏网的 `ernie-5.5-flash-preview`（单价表里没有），已换成 `ernie-4.5`。
-
-## 计费与展示的验证清单（逐条给了实际验证结果）
-
-用户明确担心的两件事：**计费会不会出问题、网页上的用量展示会不会出问题**。
-
-### ① 白名单堵住「免费模型」（成本闸门）——✅ 已实现并验证
-
-`relay_pricing` 查不到单价的模型 → `estimateCostUsd` 返回 null → `rowCost` 按 0 算 →
-**在限额上等于免费**。网页版对 C 端开放后，用户随手点一个没配单价的模型就是白嫖通道。
-
-**做法**：网页入口只放行白名单里的模型（`modelWhitelist.ts`），
-名单为空 = 网页对话关闭，**不是「全部放行」**。
-
-**实际验证结果**：
-
-- 现在生效的是 `WEB_MODEL_WHITELIST_DEFAULT` 的 18 个模型（库 `relay_settings.web_model_whitelist`
-  **没配过**，走第 2 级回退）。
-- `tests/modelWhitelist.test.ts`（20 条）覆盖：空名单全拒、精确匹配、大小写不归一、
-  三级回退各分支、`setWebModelWhitelist([])` 删配置、清洗去重截断。
-- `tests/forward-equivalence.test.ts` 的 `opts.allowedModels` 那组（9 条）覆盖：
-  不在名单 → 400 `model not allowed`，**不转发、不记账、不取 IP、不查额度**；
-  传 `[]` = 全部拒绝；**白名单在额度闸门之前判定**（额度已超也先回 400）。
-  注意「零副作用」不准确——限流 RPC 已经执行过（见「对抗复核记录」P1-2）。
-- 没在线上做过「真的聊一句然后查 `relay_usage.cost_usd > 0`」的实付验证——
-  这一步要等有真实用户用量后再核。**代码路径上金额由 `forward()` 同一套逻辑写，
-  与 API 调用完全一致**（见 ② 的等价性测试）。
-
-> ⚠️ 光配名单**不够**：API 入口仍然能调任意模型（`/api/chat` 传 `allowedModels`，
-> `route.ts` 不传 → 不校验）。如果担心白嫖，更彻底的做法是给 `relay_pricing` 加一张
-> 「未配单价的模型一律拒绝」的总开关——但那会改变 API 用户的现有行为，
-> **本方案没做**，作为以后的独立决定。
-
-### ② 搬家不能改变计费逻辑（等价性测试）——✅ 已完成，432 条全绿
-
-`forward()` 是从 `route.ts` 搬出来的高密度逻辑，注释里全是以前记错钱修出来的机制。
-**搬错一处（少个 `await`、`after()` 挂错位置）= 偶尔少记一笔，而且不报错。**
-
-**实际验证结果**：`tests/forward-equivalence.test.ts`，**54 条**，mock 掉
-fetch / trackCall / quota / ratelimit / clientIp，覆盖：
-
-| 组 | 条数 | 钉住什么 |
-| --- | --- | --- |
-| 非流式：上游收到的请求 | 6 | URL = 上游地址 + 路径 + 原查询串；鉴权头不进上游、其余原样；body 一个字节不改 |
-| `include_usage` 强制注入 | 4 | 流式对话请求注入；客户端传 `include_usage:false` **关不掉**；非对话路径 / 非流式不注入 |
-| 非流式：`trackCall` 逐字段 | 10 | OpenAI / Anthropic / Gemini 三种 usage 形状；无 usage 时 token 记 null；`invalidateSpent` 在 `after()` 里调一次；估算占位只在「成功 + 无 token + 对话接口」时写且封顶 64KB |
-| 流式 | 5 | 同样注入；流结束在 `after()` 里记一行；**流里嗅到的模型名优先于请求体里的**（别名展开，以前丢掉记成 null 记错了钱）；无 usage 时仍记一行 |
-| 上游不可达 | 2 | 502 也记一行且不写金额；响应体**不含上游地址** |
-| 体积闸门 | 1 | Content-Length 超限 → 413，不 fetch、不记账 |
-| 限流与额度闸门 | 8 | 桶名 / 阈值 300；**429 优先于 402** 的顺序与改之前一致；402 三种文案 |
-| 上游密钥选择 | 4 | 没配 → 503；路径里的密钥段扣掉当 Bearer；站点配了就不认路径里的 |
-| `opts.rateKey` | 3 | 传了就用它；有 `keyId` 也以 `rateKey` 为准；`undefined` = 没传 |
-| `opts.allowedModels` | 9 | 见 ① |
-| 搬家完整性（源码级守卫） | 2 | `route.ts` 里不再直接引用记账 / 计费 / 限流；但鉴权与 HTML 404 / 204 / 429 那几道还在 |
-
-**`npm test` 实际结果：432 条 / 86 组，全绿，0 失败**（2026-12-05 跑）。
-`npx tsc --noEmit` 也通过（exit 0）。
-
-> 草案里写的「现有 223 条测试不覆盖路由层」是基于当时的数字。现在总量已经是 432 条，
-> 路由层由新增的这 54 条等价性测试兜住。
-
-### ③ 用量展示：按密钥筛选会漏掉网页版记录 —— ✅ 已修并验证
-
-`scopeFilterIds`（`usage.ts:130`）的规则。修之前：
-
-```
-带 ?key_id=N  → scope = { column: "key_id", value: N }
-没带           → 普通用户 scope = { column: "user_id", value: userId }
-```
-
-网页版记录 `key_id` 恒为 null，所以选了某把密钥之后，网页版记录**一条都不出现**，
-用户看到金额比真实花费少，**而他会以为那就是全部**。
-
-**实际做法比草案多了一步**：草案只写了「加 `?source=web`，后端翻译成 `is null`」。
-实际发现**只做这一条会引入越权**——线上 `relay_usage` 里 `key_id is null` 的行有 76 条，
-其中 **64 条是全局令牌时代的老记录**（`key_id` 和 `user_id` 都 null）。
-所以普通用户**必须再叠一个 `user_id`**（`andUser`），管理员不加。
-
-**实际验证结果**：
-
-- `tests/usage-scope.test.ts` 补到 33 条，其中 `source=web` 那组覆盖：
-  普通用户 → `{ column: "key_id", value: null, andUser: <id> }`；
-  管理员 → 不加 `andUser`；`source=web` 与 `key_id` 并存 → 400；`source` 非 `web` → 400；
-  `applyUsageScope` 真的挂了两个条件（`.is("key_id", null)` 之后再 `.eq("user_id", ...)`），
-  且主条件在 `andUser` 之前——少挂任何一个都会变成越权。
-- 线上数据核对过：`key_id is null` 76 条 / 其中 64 条双 null，这就是补 `andUser` 的依据。
-- 控制台侧：`KeyFilter.tsx` 的下拉出现了「网页版（无密钥）」，选中后地址栏是 `?source=web`，
-  且会自动清掉 `key_id`（两者在后端是互斥的）。
-- 草案里说「记录页密钥列对空 `key_prefix` 显示『网页版』标签」——**两条都做了**：
-  筛选器下拉多了「网页版（无密钥）」这一档，记录表格里 `key_id` 为 null 的行
-  密钥列显示「网页版」标签而不是留白。表格那一列的细节登记在 `docs/WEB.md` 的
-  用量一节，不在这里重复。
-
-### ④ `loadStats` 的 `.limit(5000)` 截断 —— ✅ 已修
-
-Supabase PostgREST `max-rows = 1000`，`.limit(5000)` **实际最多拿回 1000 行，超出静默丢弃**。
-控制台的调用次数 / token / 金额会偏小且不报错。只影响图表，**不参与计费**。
-
-**实际验证结果**：`fetchStatsRows()`（`usage.ts:372`）改成翻页到 `STATS_HARD_CAP = 200_000`，
-`STATS_PAGE_SIZE = 1000`（正好等于 Supabase 默认 `max-rows`）。要点两条：
-结束条件用「这一页是空」而不是「不满一页」，前进量按实际行数走。
-`tests/usage.test.ts`（14 条）+ `tests/usage-scope.test.ts` 覆盖了 scope 翻译这部分；
-**翻页本身没有专门的测试**（它依赖真实的 PostgREST 分页行为，靠 mock 验证意义不大）——
-这条的验证方式是**代码审查 + 排序稳定性**（`created_at desc, id desc` 保证不重不漏），
-没有造 1200 条记录做端到端核对。
-
-### ⑤ CSRF —— ✅ 已完成并验证
-
-**必做**：校验 `Origin` / `Referer` 必须是本站。**实际做到四道**
-（Origin → Referer → Sec-Fetch-Site → 全无则 403），见上文「CSRF」一节。
-
-**实际验证结果**：`tests/api-chat-guard.test.ts` 覆盖 `checkOrigin()` 的每个分支：
-
-- `Origin` 是本机 host → 通过（`via: "origin"`）；
-- `Origin` 是别的 host → 拒；
-- `Origin: null`（沙箱 iframe）→ **不直接放行，往下走**；
-- 没有 Origin，`Referer` 是本机 → 通过（`via: "referer"`）；
-- 两个都没有，`Sec-Fetch-Site: same-origin` / `none` → 通过；
-- `Sec-Fetch-Site: cross-site` / `same-site` → 拒（`same-site` 正是 Lax 挡不住的子域攻击）；
-- **三者全无 → 拒（fail-closed）**；
-- 缺 `Host` 也拒；
-- `x-forwarded-host` 优先于 `host`（前置代理改写时才是浏览器地址栏里那个）；
-- 多级代理拼成一串时只取第一个逗号前那段。
-
-另外源码级守卫钉住了**顺序**：`route.ts` 里 `checkOrigin()` 必须在 `requireUser()` **之前**
-（跨站请求不该走到「查会话」那一步）。
-
-`curl` 手工验证（带正确 Cookie 但伪造 `Origin: https://evil.example` → 403）**没有做**，
-上面的单元测试覆盖了同样的分支。
 
 ---
 
@@ -1182,7 +841,7 @@ Supabase PostgREST `max-rows = 1000`，`.limit(5000)` **实际最多拿回 1000 
    内部 `fetch` 就是在交。不走 HTTP 就不存在「交出去」。
 
 原方案存疑但**保留有用**的部分，**都被方案 B 继承了并且已经落地**：
-`/v1/chat/completions` 路径写死（`guard.ts:299`）、模型覆盖率必须先查
+`/v1/chat/completions` 路径写死（`guard.ts` 的 `CHAT_SEGS`）、模型覆盖率必须先查
 （变成了 `modelWhitelist.ts`）、`key_id = null` 表示网页版（现在是记账主路径）。
 
 > 方案 A 详细推演（含 `payload` 结构、校验位置对比、限流桶分析）如果以后需要考古，
@@ -1201,7 +860,7 @@ Supabase PostgREST `max-rows = 1000`，`.limit(5000)` **实际最多拿回 1000 
 
 | 想法 | 为什么不这么做 |
 | --- | --- |
-| `web_models: []` 表示「关闭网页对话」 | 直觉上对，实现上是灾难：`setWebModelWhitelist([])` 的落库行为是**删除配置**，读的时候会回退到试点默认名单，结果「清空」反而**全开**。管理端因此直接 400 拦掉，并给出真正关闭的办法（配 `__disabled__`）。见 `modelWhitelist.ts:191` |
+| `web_models: []` 表示「关闭网页对话」 | 直觉上对，实现上是灾难：`setWebModelWhitelist([])` 的落库行为是**删除配置**，读的时候会回退到试点默认名单，结果「清空」反而**全开**。管理端因此直接 400 拦掉，并给出真正关闭的办法（配 `__disabled__`）。见 `modelWhitelist.ts` 的 `getWebModelWhitelistState()` |
 | 让前端传 `path` / `segs` | 等于把站点变成任意路径的开放代理。写死 `["v1","chat","completions"]` |
 | 逐个校验并删除请求体里的非纯文本字段 | 这一版的原则是「只校验、不改造」。悄悄删字段会让前端排查时找不到自己发的东西去哪了；而且「字段在场 = 前端以为有这功能 = 拒绝」比「静默删掉」更能让前端尽早发现问题 |
 | 用假 `key_id`（0 / -1）表示网页版筛选 | 会把筛选语义搞脏，还可能撞上真 key。用 `?source=web` → `key_id is null` |

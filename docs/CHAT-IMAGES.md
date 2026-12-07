@@ -2,9 +2,9 @@
 
 > **状态：✅ 已实施（2026-12-06），已上线到生产库（迁移 `20261218` 已执行）。**
 > 起因：用户实测发现「重新打开会话后问模型『我前面发的那张图是什么』，它答不上来」。
-> 技术债登记：[TECH-DEBT.md 的 H0](ledger/TECH-DEBT.md#h0)（已含落地结果）。
+> 技术债登记：[TECH-DEBT.md](ledger/TECH-DEBT.md)（已含落地结果）。
 > 本文件上半部分是**设计依据**（为什么这么设计、最容易错在哪），
-> 末尾的「实施差异」一节记**实际做出来和原计划不一样的地方**——以代码和那节为准。
+> 末尾的实施差异记**实际做出来和原计划不一样的地方**——以代码和那里为准。
 
 ---
 
@@ -62,27 +62,13 @@
 
 ### 3.2 数据模型
 
-`relay_chat_messages` 加一列：
+`relay_chat_messages` 加一列 `images jsonb`。列本身、数组里每项的字段、
+`null` 的含义见 [ref/schema.md](ref/schema.md)——**只存 key 和元数据，不存字节**是要点。
+建表语句是迁移 `20261218_chat_images.sql`（`add column if not exists`，不回填）。
 
-```sql
-alter table public.relay_chat_messages
-  add column if not exists images jsonb;
-```
+这里只记形状里两个**设计取舍**，是 ref 记不下的：
 
-形状（**只存 key 和元数据，不存字节**）：
-
-```jsonc
-[
-  {
-    "key": "u1/c7/0193c1a2-....jpg",  // R2 对象 key，已含 user_id 与 chat 前缀
-    "mime": "image/jpeg",
-    "bytes": 182344,                   // 实际字节数，用于配额和展示
-    "w": 1600, "h": 1067               // 可选：落库前不解码就不要，别为了它多引一个库
-  }
-]
-```
-
-- `null` / 缺省 = 这条消息没有图（老数据全是这样，**不需要回填**）。
+- `w` / `h` 标成可选：落库前不解码就不要这两项，别为了取得它多引一个图像库。
 - **key 带 `user_id` 前缀**：对象存储本身不做鉴权，前缀让我们能按用户批量清理，
   并且两个用户的 key 永远不会撞（UUID 兜底）。
 
@@ -172,17 +158,12 @@ alter table public.relay_chat_messages
 用户 2026-12-06 明确要求：**新增的配置一律放管理面板**（`/admin` → 网站设置），
 不要逼着去 Vercel 改环境变量。
 
-沿用 `settings.ts` 现有的双通道（`aihubmix_api_key` 就是这么做的）：
+沿用 `settings.ts` 现有的双通道（`aihubmix_api_key` 就是这么做的）。
+五个键 `r2_account_id` / `r2_bucket` / `r2_endpoint` / `r2_access_key_id` / `r2_secret_key`
+分别是干什么的、哪个加密、各自的默认值，见 [ref/config.md](ref/config.md)，这里不重复。
 
-| 键（`relay_settings`） | 是否加密 | 说明 |
-| --- | --- | --- |
-| `r2_account_id` | 明文 | 账号 id |
-| `r2_bucket` | 明文 | 桶名，默认 `olysad` |
-| `r2_endpoint` | 明文 | `https://<account>.r2.cloudflarestorage.com`，默认按 account id 拼 |
-| `r2_access_key_id` | 明文 | S3 access key（本身不是秘密，但和 secret 配套） |
-| `r2_secret_key` | **加密**（加进 `SECRET_KEYS`） | S3 secret |
-
-**读取优先级**：面板值 → 环境变量 `R2_*` → 都没有 = `r2Configured()` 为 false，
+**读取优先级**（这条是本模块的行为约定，不是键的定义）：
+面板值 → 环境变量 `R2_*` → 都没有 = `r2Configured()` 为 false，
 整个功能关闭（历史里回到 `[N 张图片]`，**不报错、不白屏**）。
 
 > ⚠️ **漏登记 `SECRET_KEYS` 不会报错，只会静悄悄地明文落库**——
@@ -215,12 +196,12 @@ alter table public.relay_chat_messages
 6. **`content-length` 与体积闸门**：`/api/chat` 的请求体本来就有 data URI，
    带图请求会很大。加取回历史图之后**请求体不会变大**（取回是服务端行为），
    但要确认 `forward()` 的体积闸门算的是**发往上游的体**，不是收到的体。
-7. **`contentWeight()` 要改**：现在图片一律记 2000 字符（[TECH-DEBT.md H5](ledger/TECH-DEBT.md#h5)）。
+7. **`contentWeight()` 要改**：现在图片一律记 2000 字符（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）。
    改存 key 之后，历史图的真实成本是「取回后发给上游的字节」，权重得跟着重算，
    否则裁剪会裁错。
 8. **`trimHistory()` 可能把带图消息裁掉**：裁掉之后追问就看不到图了。
    要么给带图消息更高保留优先级，要么在「前面的对话被裁掉了 N 条」的提示里说明。
-9. **`/api/chat` 已经 1000 行**（[TECH-DEBT.md H1](ledger/TECH-DEBT.md#h1)）。
+9. **`/api/chat` 已经 1000 行**（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）。
    这次**必须**只留一行调用，逻辑全进 `lib/r2.ts`，不要再往 route 里塞。
 
 ## 六、改动清单

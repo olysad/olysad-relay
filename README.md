@@ -13,20 +13,21 @@ README 只讲**现在怎么用**；细节都在 `docs/` 里，按你要改的东
 
 > **三份「总账」在 `docs/ledger/`**（技术债 / 踩坑 / 变更史），跨专题汇总，不归某一个功能：
 > 技术债的**状态**以 TECH-DEBT 为准，踩坑给**动手前的教训**，变更史记**来龙去脉**。
-> 其余文档按功能平铺在 `docs/`，未实施的方案在 `docs/future/`，单篇事故复盘在 `docs/history/`。
+> 其余文档按功能平铺在 `docs/`，未实施的方案在 `docs/future/`，事故复盘也在 `docs/ledger/HISTORY.md`。
+> **完整索引见 [docs/INDEX.md](docs/INDEX.md)。**
 
 | 你想干什么 | 看哪份 |
 | --- | --- |
 | 调 API、传图片、接入客户端 | 本文「调用方式」「传图片」 |
 | 部署到 Vercel、开管理员、配域名 | 本文「部署」 |
-| **过去改过什么、为什么这么改** | [docs/ledger/HISTORY.md](docs/ledger/HISTORY.md)（最近的在前；单篇深度复盘在 [docs/history/](docs/history/)） |
+| **过去改过什么、为什么这么改** | [docs/ledger/HISTORY.md](docs/ledger/HISTORY.md)（最近的在前，含每次大改的完整复盘） |
 | 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) |
 | **网页对话 `/chat` 的设计与取舍** | [docs/CHAT-UI.md](docs/CHAT-UI.md)（2026-12-05 已实施；V2 加了服务端会话存储、多会话、硬删、Markdown。用户视角的页面说明在 [docs/WEB.md](docs/WEB.md)） |
 | 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
 | 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
 | 查审计日志 / 加审计动作 | [docs/AUDIT.md](docs/AUDIT.md) |
 | **充值 / 订单 / 爱发电** | [docs/AFDIAN.md](docs/AFDIAN.md)（V1 已实施并实付验证） |
-| **看以后想做成什么样（未实施）** | [docs/future/](docs/future/)（天一支付已放弃；兑换码规划；客单价规划在多上游文档第八节；爱发电 Webhook 设想在 [docs/AFDIAN.md](docs/AFDIAN.md) 文末） |
+| **看以后想做成什么样（未实施）** | [docs/future/](docs/future/)（天一支付已放弃；兑换码规划；客单价规划也在多上游文档里；爱发电 Webhook 设想在 [docs/AFDIAN.md](docs/AFDIAN.md)） |
 | **网页对话的图片存 R2** | [docs/CHAT-IMAGES.md](docs/CHAT-IMAGES.md)（已实施，含实施差异记录） |
 | **部署完照着验一遍** | [docs/DEPLOY-CHECK.md](docs/DEPLOY-CHECK.md)（curl 检查 + 后台人工确认项） |
 | **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
@@ -96,7 +97,7 @@ README 只讲**现在怎么用**；细节都在 `docs/` 里，按你要改的东
     `R2_BUCKET` / `R2_ENDPOINT` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`（面板优先）。
   - 迁移 `20261218_chat_images.sql` 已在生产库执行。设计见
     [docs/CHAT-IMAGES.md](docs/CHAT-IMAGES.md)，
-    遗留问题见 [docs/ledger/TECH-DEBT.md 的 K1 / K2](docs/ledger/TECH-DEBT.md#k1)。
+    遗留问题见 [docs/ledger/TECH-DEBT.md](docs/ledger/TECH-DEBT.md)。
 
 ## 调用方式
 
@@ -178,7 +179,7 @@ curl https://你的域名/v1/chat/completions \
 > ⚠️ **上游偶尔会静默丢图**（2026-12-06 实测，不是必现）：同一个会话、同一个模型，
 > 上午发的图能识别，隔几分钟再发就说「我看不到图片」，请求体里图是完整的。
 > 连测 6 次全部正常，所以触发条件不明。**判断办法就是上面那条**——查 `prompt_tokens`。
-> 站内网页对话的这个问题记在 [TECH-DEBT.md 的 K3](docs/ledger/TECH-DEBT.md#k3)。
+> 站内网页对话的这个问题记在 [技术债总账](docs/ledger/TECH-DEBT.md) 里。
 
 > 注意：这里的「传图」只是把 base64 塞进 JSON body。Vercel 函数对请求体有大小限制，
 > 超了直接回 `413 FUNCTION_PAYLOAD_TOO_LARGE`。实测（2026-11-30）：
@@ -226,46 +227,15 @@ curl https://你的域名/v1/chat/completions \
 新装的**跳过这一节**，`schema.sql` 已经是全量结构（最新的那张点表 `relay_usage_snapshot`
 已经是「一对基线」形状，带 `allocated_usd` / `baseline_initialized_at`）。
 
-**建过表的老项目**要先把 `supabase/migrations/` 里的迁移按文件名顺序各跑一次
-（都是可重复执行的，重复跑不会出错）：
+**建过表的老项目**要先把 `supabase/migrations/` 里的迁移按文件名顺序各跑一次（重跑不会出错）。
 
-| 迁移文件 | 内容 | 谁需要跑 |
-| --- | --- | --- |
-| `20261201_usage_cost.sql` | `relay_usage` 加 `cost_usd / cost_kind / settled_at`；新建 `relay_pricing`、`relay_usage_snapshot` | 2026-12-01 之前建过库的 |
-| `20261202_accounts_keys.sql` | 新建 `relay_users`、`relay_keys`、`relay_settings`；`relay_usage` 加 `key_id` 列 + 索引 | **所有人**（账号体系的地基，不跑就登录不了） |
-| `20261203_user_limits.sql` | `relay_users` 加 `credit_limit_usd`（账号累计花费上限） | **所有人**（不跑的话限额功能不生效） |
-| `20261204_limit_no_unlimited.sql` | 取消「null = 不限」：回填 null → 0，列改 `not null default 0` | **所有人**（不跑的话新语义不生效；跑了之后所有「不限」账号都会变成 $0） |
-| `20261205_user_ban.sql` | `relay_users` 加 `status`（`active` / `banned`）+ 约束 + 部分索引 | **所有人**（不跑的话封禁功能没有这一列；代码会按 `active` 兼容，但封了不生效） |
-| `20261206_usage_user_estimate.sql` | `relay_usage` 加 `user_id`（归属账号，删 key 不清零）+ `estimated_usd`（无 usage 占位）+ 限额用的部分索引（`user_id where cost_usd/estimated_usd 非空`），并回填 `user_id` | **所有人**（不跑的话限额按 `user_id` 查不到记录、等同于全站放开；代码写新列会静默丢记录） |
-| `20261207_session_version.sql` | `relay_users` 加 `session_version`（改密 / 强制下线让旧会话立即失效） | **所有人**（不跑的话代码 select 这一列会 500，登录都进不去） |
-| `20261208_audit_log.sql` | 新建 `relay_audit_log`（管理操作审计）+ 索引 | **所有人**（不跑的话审计写失败被吞，只是没有日志） |
-| `20261209_rate_limits.sql` | 新建 `relay_rate_limits` + 原子计数函数 `relay_rate_limit_hit` | **所有人**（不跑的话数据库限流降级回进程内，多实例仍各数各的） |
-| `20261210_afdian_orders.sql` | 新建 `relay_afdian_orders`（爱发电充值订单）+ 原子加额度函数 `relay_credit_limit_add` + **事务化入账** `relay_afdian_credit_order` + 订单状态 / 时间索引 | **所有人**（不跑的话 `/orders` 和 4 个充值接口 500，后台配置块也存不进去） |
-| `20261211_afdian_usd_amount.sql` | 订单表加 `usd_amount`（目标本金）/ `fee_usd`（服务费），`amount_cny` 语义改为应付人民币；旧单按汇率快照回填 | **所有人**（不跑的话建单 500；列表 / 查单 / 报价只读旧列，不受影响。必须在 `20261210` 之后跑） |
-| `20261212_usage_snapshot_baseline.sql` | 快照加 `allocated_usd`（本地已登记金额基线）+ `baseline_initialized_at`（是否对齐过）；**只加列不初始化**，基线由服务端在首次结算时同刻对齐 | **所有人**（不跑的话差值结算报错、没配单价的调用永远「待定」，因为读快照缺列会直接报错而不是静默降级；**必须先跑本迁移再部署代码**） |
-| `20261213_afdian_orders_revoke_public.sql` | **收回 `anon` / `authenticated` 对订单表的全部表级权限**（只 revoke，不动 RLS、不动 `service_role`） | **所有人**（不跑不会坏，只是少一层防护：订单表以前只靠「RLS 开启 + 无策略」兜底，一旦 RLS 被误关，这两个角色就能直接读全表订单与支付流水。**已部署的生产库 2026-12-04 已手工执行过**） |
-| `20261214_revoke_public_all_tables.sql` | **收回 `anon` / `authenticated` 对 public schema 全部表 + 全部 SECURITY DEFINER 函数的权限**（遍历 pg_tables，将来新表也自动覆盖） | **所有人**（20261213 只救了订单表，其余 9 张是同一个洞——`relay_users` 的密码哈希、`relay_keys` 的密钥哈希、`relay_settings` 里加密的上游密钥都只靠 RLS 单层兜底。**生产库 2026-12-05 已执行并做了反证**：关掉 RLS 后 authenticated 仍是 permission denied） |
-| `20261215_relay_chats.sql` | 新建 `relay_chats`（会话）+ `relay_chat_messages`（消息），RLS 开启 + 零 policy + 显式 revoke `anon` / `authenticated` | **所有人**（不跑的话 `/chat` 的会话列表 / 新建 / 读取 / 删除四个接口全部 500，对话无法落库；旧 localStorage 历史已按决定直接丢弃，**不迁移**） |
-| `20261216_usage_upstream_error.sql` | `relay_usage` 加 `error_body`（上游 4xx / 5xx 响应正文截断快照，2048 字节）+ 只收非空行的部分索引 | **所有人**（不跑的话 `error_body` 那列不存在，写库会静默失败、下次再出 400 仍然只能猜原因——见 TECH-DEBT.md 的 A5） |
-| `20261217_web_search_log.sql` | 新建联网搜索的用量记录表（站长付钱，必须有硬上限） | **所有人**（不跑的话联网搜索的额度统计写不进去） |
-| `20261218_chat_images.sql` | `relay_chat_messages` 加 `images jsonb`（图片的 R2 引用，**不回填**） | **所有人**（不跑的话 `getChat` 的 `select ... images` 直接报「列不存在」：打开任意会话 500、发消息静默不落库） |
+**每个迁移改了什么、漏跑会怎样，见 [docs/ref/schema.md](docs/ref/schema.md)**——那里是全工程唯一一份迁移清单，
+这里不重复。
 
-> ⚠️ **`20261202` 漏跑的症状**：登录接口 500、`/api/keys` 报错、
-> 后台设置读不出来。因为它建的是 `relay_users` 表——没有表就没有账号。
-> 跑完记得 `notify pgrst, 'reload schema';`（Supabase 的 PostgREST 缓存要刷一下，
-> 不然新列可能报 `column does not exist`）。
+> 跑完记得 `notify pgrst, 'reload schema';`（PostgREST 缓存不刷会报 `column does not exist`）。
 
-> ⚠️ **快照初值不用再手工对齐了（2026-12-04 改）**。`schema.sql` 里
-> `insert ... values (1, 0, 0)` 只是占位：`baseline_initialized_at` 为 null 时，
-> 服务端第一次做差值结算会先把**两条基线**（上游累计花费 / 本地已登记金额和）
-> **同一时刻**对齐到当前值、本轮不分配任何金额；之后按「上游增量 − 本地已登记增量」
-> 结算，上游历史花费不会算给新调用。
->
-> **对齐故意不写进迁移 SQL**：一对基线必须同刻采样，而 SQL 里拿不到上游当前累计
-> （要调上游账单接口）。迁移（`20261212_usage_snapshot_baseline.sql`）只加列，
-> 初始化交给服务端。拿旧 `used_usd` 配新 `allocated_usd` 会把中间那段花费重复分配。
-> 上游当前已用金额仍可以打开 `/admin` 的「上游账单」看，或者用管理员身份
-> `curl` 一次 `/api/billing`。
+> 快照初值不用手工对齐：服务端第一次做差值结算时会自己把两条基线同刻对齐。
+> 原因和「为什么不能写进迁移」见 [docs/BILLING.md](docs/BILLING.md)。
 
 ### 2. 开第一个管理员
 
@@ -392,7 +362,7 @@ curl -s -o /dev/null -w '%{http_code} redirects=%{num_redirects}\n' \
 部署后要跑的验证清单（curl 检查 + 一系列人工确认项）在 **[docs/DEPLOY-CHECK.md](docs/DEPLOY-CHECK.md)**。
 
 > 最少确认一条：首页底部「最后更新」的构建时间变了，就说明新版真的上线了（`push` 成功不等于上线，
-> 原因见 [TECH-DEBT I1](docs/ledger/TECH-DEBT.md#i1)）。
+> 原因见 [技术债总账](docs/ledger/TECH-DEBT.md)）。
 
 ## 本地开发
 

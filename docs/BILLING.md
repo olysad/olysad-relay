@@ -76,13 +76,9 @@
 
 上游只给一个「整站从开号到现在的累计花费」，没有单次金额，而且**计费有延迟**
 （调用结束那一刻查，往往还查不到这一笔）。所以 `relay_usage_snapshot` 里记的是
-**一对基线**，不是单个绝对值：
-
-| 列 | 含义 |
-| --- | --- |
-| `used_usd` | 上次对齐时**上游**的整站累计花费 |
-| `allocated_usd` | 上次对齐时**本地已经登记到各条调用记录上的金额总和** |
-| `baseline_initialized_at` | 基线是否已经对齐过；`null` = 还没，服务端会先对齐一次、**本轮不分配任何金额** |
+**一对基线**，不是单个绝对值：`relay_usage_snapshot` 的 `used_usd` / `allocated_usd` /
+`baseline_initialized_at` 三列各是什么意思、为什么必须同一时刻采样，见
+[ref/schema.md](ref/schema.md)。下面只讲**怎么用它算**。
 
 结算时算「两边自上次对齐以来的增量差」：
 
@@ -123,7 +119,7 @@ budget = (used_now − used_usd) − (allocated_now − allocated_usd)
   宁可少记，也不制造一个离谱的金额；
 - **没有 token 但有估算的记录**（带图请求拿不到 usage 那类）：用「估算金额折算成
   等价 token 数」（`estimated_usd × 1_000_000`）当权重参与分配，不会因为拿不到 token
-  就把上游为它花的钱白白丢掉；超过 7 天还没等到差额的，按估算转正（见上文「兜底」）。
+  就把上游为它花的钱白白丢掉；超过 7 天还没等到差额的，按估算转正（兜底规则另有规定的，从其规定）。
   既没 token 也没估算的记录不会进待结算列表，不参与分配。
 
 **几个边界**：
@@ -252,8 +248,8 @@ budget = (used_now − used_usd) − (allocated_now − allocated_usd)
 > 注意底层扫描仍有 **`limit(5000)`**（`src/app/api/pricing/route.ts`）：
 > 30 天内的 chat 调用超过 5000 条时只统计其中 5000 条，所以次数是近似值、
 > 靠后的模型可能漏掉——这个清单本来只用来「提醒补价」，不是报表。
-> 这个路由还直接写 SQL、违反「路由层很薄」的规矩，已登记为
-> [TECH-DEBT.md 的 D1](ledger/TECH-DEBT.md#d1)。
+> 这个路由还直接写 SQL、违反「路由层很薄」的规矩，已登记在
+> [TECH-DEBT.md](ledger/TECH-DEBT.md)。
 
 **单价匹配顺序**（`pricing.ts` 的 `lookup()`，越来越宽松；匹配不到才退回差值）：
 1. **完全同名**：表里就有这个模型名（**大小写敏感**，`Gemini-4-hydrogen` 不等于 `gemini-4-hydrogen`）；
@@ -334,8 +330,8 @@ budget = (used_now − used_usd) − (allocated_now − allocated_usd)
 
 ### 充值服务费（阶梯表 + 分段累进）
 
-> **这一节是全项目服务费的唯一说明处**。充值流程（报价 → 建单 → 入账）在
-> [AFDIAN.md](AFDIAN.md)，那里只写流程、不重复算法。
+> **本文是全项目服务费的唯一说明处**。充值流程（报价 → 建单 → 入账）另有规定，
+> 从其规定，详见 [AFDIAN.md](AFDIAN.md)，那里只写流程、不重复算法。
 
 **它是充值收费的实际规则**：`/orders` 下单时用同一张阶梯给用户算「目标美元本金
 + 服务费 → 应付人民币」，后台「收费管理」里的试算入口是同一个算法。
@@ -379,4 +375,4 @@ budget = (used_now − used_usd) − (allocated_now − allocated_usd)
 
 > ⚠️ **这项即将取消**：客单价方案落地后不再收服务费，利润并进客单价。
 > 影响面（9 个文件）和注意事项见
-> [future/MULTI-UPSTREAM.md 第 8.5 节](future/MULTI-UPSTREAM.md)。
+> [future/MULTI-UPSTREAM.md](future/MULTI-UPSTREAM.md)。
