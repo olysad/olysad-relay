@@ -319,8 +319,7 @@ API 路径不传，沿用老规则 `keyId != null ? relay:key:<id> : relay:globa
 
 **双桶是 2026-12-03 被真实攻击逼出来的**：那天一个 IP（`42.48.78.159`）从 14:05 起，
 用 admin / root / olysad / test / demo / relay / administrator 这些通用名轮着刷，
-一段时间内攒了 250+ 次 `auth.login_failed`（README / PITFALLS 记的最终口径是
-**17 分钟 1421 次**，以那个为准，这里的小数字只是当时盯 `x-vercel-id` 截图时的中间值）。
+**17 分钟内攒了 1421 次** `auth.login_failed`。
 因为**每个用户名都没到 20 次**，原来「只按用户名」的限流一次都没触发。
 加 IP 桶后，同一个 IP 换多少名字都只共享 20 次/5 分钟的额度（`src/lib/ratelimit.ts`
 的 `hitLoginRateLimit`）。那次攻击全部失败，`auth.login` 成功记录里没有它的任何一条。

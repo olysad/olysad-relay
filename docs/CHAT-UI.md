@@ -65,8 +65,6 @@
 >
 > 演变过程：2026-12-04 首稿是方案 A（派生 key + 内部 HTTP），当天否决，
 > 原文与其他被否方案一起留在文末「被否掉的方案」里（有考古价值，别重复讨论）。
-> V2 的来龙去脉（为什么从 localStorage 搬到服务端、硬删是谁的决定）
-> 在 [HISTORY.md](ledger/HISTORY.md) 的「网页对话 V2」一条里。
 
 > 相关：[限额模型](QUOTA.md)、[网站页面与接口](WEB.md)、[架构](ARCHITECTURE.md)、
 > [踩坑记录](ledger/PITFALLS.md)、[金额结算](BILLING.md)。
@@ -529,7 +527,7 @@ select distinct model from relay_usage
 > 那批数据按用户拍板**直接丢弃、不迁移**——旧键的读写代码已经删掉，
 > 挂载时还会主动 `removeItem` 清掉浏览器里的残留。
 > 完整的设计取舍、安全分析见 [TECH-DEBT.md 的 A3](ledger/TECH-DEBT.md#a3)；
-> 为什么改、迁移要跑什么见 [HISTORY.md](ledger/HISTORY.md) 的「网页对话 V2」。
+> 来龙去脉（为什么从 `localStorage` 搬到服务端、硬删是谁的决定）见 [HISTORY.md](ledger/HISTORY.md) 的「网页对话 V2」。
 
 **当前实际做法**：
 
