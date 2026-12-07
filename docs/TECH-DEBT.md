@@ -764,7 +764,7 @@
 
 ---
 
-## J. Mermaid 图表渲染（2026-12-06 **已实现**，只支持流程图和时序图）
+## J. Mermaid 图表渲染（2026-12-06 **已实现**；2026-12-07 扩到 13 种白名单图类型）
 
 > 下面的「现状」一节是**动手前**写的分析，留着说明当时的取舍；
 > 实际落地结果见 J0。
@@ -818,6 +818,31 @@
   其中第 ② 条就是线上真实路径，改回去立刻红。
 - **教训**：**测试跑的是数据层（HAST），线上跑的是渲染层（React props），
   两者形状可以不同。** 只测前者等于没测这条链路。
+
+### J2. **「流程图方框里一个字都没有」——`<foreignObject>` 被 sanitize 连壳带字删掉** ✅ 已修（2026-12-07）
+
+> 线上真实反馈（用户截图）：**方框、箭头、布局全对，框里全是空白**；
+> 同一个页面里时序图却正常。
+
+- **根因**：mermaid 12 默认 `htmlLabels: true`——流程图节点文字是
+  `<foreignObject>` 包着的 HTML `<span>`；`sanitizeSvgElement()` 按安全白名单
+  把 `FOREIGNOBJECT` **整个 `remove()`**，**壳和里面的文字一起没了**。
+  - `securityLevel: "strict"` **不负责**去掉 `foreignObject`，
+    它只禁脚本 / 点击回调 / `javascript:` 链接；所以这一步必删；
+  - 时序图用原生 `<text>`，不受影响 → 用户感知成「有时候正常有时候不正常」，
+    实际是**按图类型必现**。
+- **修法**：`mermaid.initialize({ htmlLabels: false })`——所有图都走原生 `<text>`，
+  sanitize 永远不会误伤，且 SVG 里不再有能嵌 HTML 的容器，**比事后删除更安全**。
+  - ⚠️ 写法：12.4.1 里 `flowchart.htmlLabels` **已废弃**（控制台有 `ConfigWarning`），
+    生效的是**顶层** `htmlLabels`。`node_modules/mermaid/dist/` 的
+    `getEffectiveHtmlLabels` 可查证（`config.htmlLabels ?? config.flowchart?.htmlLabels ?? true`）。
+- **同轮扩展**：支持类型从「流程图 + 时序图」扩到 13 种白名单
+  （类图 / 状态图 / ER / 饼图 / 甘特 / 旅程 / 思维导图 / 时间线 / 四象限 /
+  需求图 / Git 图），见 `src/app/chat/mermaid.ts` 文件头的表。
+- **验证**：`tests/chat-mermaid.test.ts` 补了白名单正向 / 反向两类用例。
+  真机观感仍需人眼确认（本地 jsdom 跑不了 mermaid 的 `getBBox` 布局）。
+- **教训**：**sanitize 的白名单是按「能执行代码」设计的，但删掉的元素可能承载内容。**
+  删之前先问一句：这元素里有没有用户想看的文字？
 
 ### 动手前的分析（保留作背景）
 

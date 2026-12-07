@@ -18,25 +18,46 @@ import assert from "node:assert/strict";
 import { checkMermaidSource, looksComplete } from "../src/app/chat/mermaid";
 import { langLabelFrom } from "../src/app/chat/codeLang";
 
-describe("checkMermaidSource：只认流程图和时序图", () => {
-  it("✅ 流程图（graph / flowchart 两种写法）", () => {
-    for (const src of ["graph TD;\n  A-->B", "flowchart LR\n A-->B", "  graph TD\nA-->B"]) {
+describe("checkMermaidSource：白名单内的图都能认出来", () => {
+  const accepted: Array<[string, string]> = [
+    ["graph TD;\n  A-->B", "flowchart"],
+    ["flowchart LR\n A-->B", "flowchart"],
+    ["  graph TD\nA-->B", "flowchart"],
+    ["sequenceDiagram\n  A->>B: hi", "sequence"],
+    ["classDiagram\n  class A", "class"],
+    ["stateDiagram-v2\n  [*] --> A", "state"],
+    ["stateDiagram\n  [*] --> A", "state"],
+    ["erDiagram\n  A ||--o{ B : has", "er"],
+    ["pie\n  title 占比\n  \"A\" : 40", "pie"],
+    ["gantt\n  title 计划\n  section A\n  任务 :a1, 2026-01-01, 3d", "gantt"],
+    ["journey\n  title 我的一天\n  section 早上\n    起床: 5: 我", "journey"],
+    ["mindmap\n  root((中心))\n    分支", "mindmap"],
+    ["timeline\n  title 历史\n  2026 : 上线", "timeline"],
+    ["quadrantChart\n  title 优先级\n  A: [0.3, 0.6]", "quadrant"],
+    ["requirementDiagram\n  requirement r1 {\n   id: 1\n  }", "requirement"],
+    ["gitGraph\n  commit\n  branch dev", "git"],
+  ];
+
+  for (const [src, kind] of accepted) {
+    it(`✅ ${kind}：${src.split("\n")[0]}`, () => {
       const r = checkMermaidSource(src);
-      assert.equal(r.ok, true, `${src} 应当识别为流程图`);
-      if (r.ok) assert.equal(r.kind, "flowchart");
+      assert.equal(r.ok, true, `${src} 应当识别为 ${kind}，实际 ${JSON.stringify(r)}`);
+      if (r.ok) assert.equal(r.kind, kind);
+    });
+  }
+
+  it("🚫 白名单外的图安静降级成代码块（不算错）", () => {
+    for (const src of ["xychart-beta\n x-axis [a]", "sankey-beta\n A,B,1", "kanban\n todo[任务]", "block-beta\n a"]) {
+      const r = checkMermaidSource(src);
+      assert.equal(r.ok, false, `${src} 不该渲染`);
+      if (!r.ok) assert.match(r.reason, /白名单/);
     }
   });
 
-  it("✅ 时序图", () => {
-    const r = checkMermaidSource("sequenceDiagram\n  A->>B: hi");
+  it("⚠️ `gitGraph` 不会被 flowchart 的 `graph` 规则误吞", () => {
+    const r = checkMermaidSource("gitGraph\n commit");
     assert.equal(r.ok, true);
-    if (r.ok) assert.equal(r.kind, "sequence");
-  });
-
-  it("🚫 其他图类型不渲染（但也不算错，安静降级成代码块）", () => {
-    for (const src of ["pie\n title x", "classDiagram\n A<|--B", "gantt\n section A", "stateDiagram-v2"]) {
-      assert.equal(checkMermaidSource(src).ok, false, `${src} 不该渲染`);
-    }
+    if (r.ok) assert.equal(r.kind, "git");
   });
 
   it("🚫 空内容", () => {

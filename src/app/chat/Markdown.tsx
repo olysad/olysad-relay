@@ -119,7 +119,7 @@ function makePre(streaming: boolean) {
   /*
    * mermaid 块拦截（2026-12-06）。
    *
-   * 只拦「语言标记是 mermaid」的代码块，且**只拦我们支持的两种图**——
+   * 只拦「语言标记是 mermaid」的代码块，且**只拦白名单内的图类型**——
    * `MermaidBlock` 内部会再判一次，判断不出来就安静地当普通代码块显示。
    * 这里先取源码：`react-markdown` 把围栏内容放进 `<code>` 的 children。
    */

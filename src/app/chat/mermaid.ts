@@ -1,20 +1,44 @@
 /**
  * Mermaid 图的**识别与安全判定**（2026-12-06）。
  *
- * ## 范围：只支持流程图和时序图
+ * ## 范围：流程图、时序图 + 白名单内的常用图（2026-12-07 扩展）
  *
- * 用户拍板的边界。mermaid 支持 72 种图，全放开意味着任何语法错误、
- * 任何渲染怪癖都要兜——先把最常见的两类做扎实。
- * 其他的 `mermaid` 块**保持代码块显示**（不可渲染），不会报错、也不会坏页面。
+ * 原来只放开流程图和时序图。用户要求「支持更多图类型」后扩到下面这一组——
+ * **白名单**，不是全放开：mermaid 支持几十种图，每一种的语法错误、渲染怪癖、
+ * 标签实现方式都不一样，逐个「先把最常见的做扎实」比一把梭安全得多。
+ * 白名单外的 `mermaid` 块**保持代码块显示**（不可渲染），不报错、不坏页面。
  *
- * | 类型 | 首行关键字 | 实测 chunk 体积（gzip） |
- * | --- | --- | --- |
- * | 流程图 | `graph` / `flowchart` | ~40KB |
- * | 时序图 | `sequenceDiagram` | ~38KB |
+ * | 类型 | 首行关键字 | 标签形态 | 备注 |
+ * | --- | --- | --- | --- |
+ * | 流程图 | `graph` / `flowchart` | `htmlLabels` 控制 | 默认 `true` 时文字在 `<foreignObject>` 里 |
+ * | 时序图 | `sequenceDiagram` | `<text>` | 一直正常 |
+ * | 类图 | `classDiagram` | `<text>` | |
+ * | 状态图 | `stateDiagram-v2` / `stateDiagram` | `<text>` | 兼容旧写法 |
+ * | 实体关系图 | `erDiagram` | `<text>` | |
+ * | 饼图 | `pie` | `<text>` | |
+ * | 甘特图 | `gantt` | `<text>` | |
+ * | 用户旅程 | `journey` | `<text>` | |
+ * | 思维导图 | `mindmap` | `<text>` | 缩进敏感，缩进错会降级成代码块 |
+ * | 时间线 | `timeline` | `<text>` | |
+ * | 四象限 | `quadrantChart` | `<text>` | |
+ * | 需求图 | `requirementDiagram` | `<text>` | |
+ * | Git 图 | `gitGraph` | `<text>` | |
  *
- * 体积是实测值（`mermaid@12.4.1` 的 `dist/chunks/mermaid.core/`）：
- * 完整包 1.59MB，但入口只有 10KB，**每种图按需动态加载**，所以用户只在真的
- * 出现图时才下载对应那几十 KB。这一点决定了「能不能放心上」。
+ * **不放进来的**（语法太新 / 方言多 / 容易半截渲染出怪东西，等有真实需求再加）：
+ * `xychart-beta`、`sankey-beta`、`block-beta`、`packet-beta`、`radar-beta`、
+ * `kanban`、`architecture-beta`、`C4*`、`zenuml`。
+ * 这些块保持代码块显示，和「不支持」一样安全。
+ *
+ * 体积：完整包 1.59MB，但入口只有 10KB，**每种图按需动态加载**，
+ * 用户只在真的出现图时才下载对应那几十 KB。所以加类型不增加首屏成本，
+ * 只是把「哪天真遇到这种图」的下载延后到那一刻。
+ *
+ * ## 标签文字为什么可能「消失」
+ *
+ * 流程图默认 `htmlLabels: true`，节点文字是 `<foreignObject>` 里的 HTML `<span>`。
+ * `sanitizeSvgElement()` 会把 `FOREIGNOBJECT` 整个删掉（安全需要），
+ * 于是方框还在、文字没了。渲染侧因此显式关掉 HTML 标签（`MermaidBlock.tsx`
+ * 的 `htmlLabels: false`），让所有图都走原生 `<text>`。改这里之前先看那段注释。
  *
  * ## 为什么单独一个纯 TS 文件
  *
@@ -29,15 +53,50 @@
  * 两道都要有——见 `MermaidBlock.tsx` 的注释。
  */
 
-/** 支持渲染的图类型 */
-export type DiagramKind = "flowchart" | "sequence";
+/** 支持渲染的图类型（白名单，见文件头的表） */
+export type DiagramKind =
+  | "flowchart"
+  | "sequence"
+  | "class"
+  | "state"
+  | "er"
+  | "pie"
+  | "gantt"
+  | "journey"
+  | "mindmap"
+  | "timeline"
+  | "quadrant"
+  | "requirement"
+  | "git";
 
 /**
- * 首行关键字 → 图类型。**顺序有意义**：`graph` 必须先于 `flowchart` 之外的匹配试，
- * 因为 `graph` 是更短的公共前缀（虽然这里用词边界匹配，不会误伤）。
+ * 首行关键字 → 图类型（**白名单**，顺序有意义）。
+ *
+ * 为什么用「关键字 + 词边界」而不是把整段代码交给 mermaid 的 `detectType()`：
+ * 识别这一步必须在**加载 1.5MB mermaid 之前**完成——白名单外的东西压根不该
+ * 触发动态加载。这里判错了只影响「渲不渲染」，不影响安全（安全是另一层）。
+ *
+ * 几个容易写错的：
+ *   - `stateDiagram-v2` 是模型最常写的形态，但也要认旧写法 `stateDiagram`；
+ *   - `gitGraph` 不带参数，别被 `graph` 的规则误吞（`\b` 保证 `gitGraph` 里
+ *     的 `graph` 不算词首，因为前面是 `Git`）；
+ *   - `pie` / `gantt` / `journey` 后面常有 `title`，所以只判首关键字。
  */
-const FLOWCHART_LEAD = /^\s*(graph|flowchart)\b/i;
-const SEQUENCE_LEAD = /^\s*sequenceDiagram\b/i;
+const DIAGRAM_LEADS: Array<{ re: RegExp; kind: DiagramKind }> = [
+  { re: /^\s*sequenceDiagram\b/i, kind: "sequence" },
+  { re: /^\s*(graph|flowchart)\b/i, kind: "flowchart" },
+  { re: /^\s*classDiagram\b/i, kind: "class" },
+  { re: /^\s*stateDiagram(-v2)?\b/i, kind: "state" },
+  { re: /^\s*erDiagram\b/i, kind: "er" },
+  { re: /^\s*pie\b/i, kind: "pie" },
+  { re: /^\s*gantt\b/i, kind: "gantt" },
+  { re: /^\s*journey\b/i, kind: "journey" },
+  { re: /^\s*mindmap\b/i, kind: "mindmap" },
+  { re: /^\s*timeline\b/i, kind: "timeline" },
+  { re: /^\s*quadrantChart\b/i, kind: "quadrant" },
+  { re: /^\s*requirementDiagram\b/i, kind: "requirement" },
+  { re: /^\s*gitGraph\b/i, kind: "git" },
+];
 
 /**
  * mermaid 源码里出现这些指令就**不渲染**（保持代码块）。
@@ -71,16 +130,13 @@ export function checkMermaidSource(source: string): MermaidCheck {
   const text = source.trim();
   if (!text) return { ok: false, reason: "空内容" };
 
-  const kind: DiagramKind | null = SEQUENCE_LEAD.test(text)
-    ? "sequence"
-    : FLOWCHART_LEAD.test(text)
-      ? "flowchart"
-      : null;
+  const lead = DIAGRAM_LEADS.find((d) => d.re.test(text));
+  const kind: DiagramKind | null = lead ? lead.kind : null;
 
   if (!kind) {
-    // 不是我们支持的两种图：正常降级成代码块显示，这不叫错误。
+    // 白名单外的图：正常降级成代码块显示，这不叫错误。
     // reason 只给日志 / 调试看，界面上一律当普通代码块。
-    return { ok: false, reason: "不是流程图或时序图" };
+    return { ok: false, reason: "不是白名单内的图类型" };
   }
 
   for (const { re, why } of DANGEROUS_PATTERNS) {

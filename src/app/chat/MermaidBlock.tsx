@@ -139,6 +139,22 @@ export function loadMermaid(): Promise<MermaidApi> {
            * 但这里显式写出来，防止以后版本改默认值）。
            */
           securityLevel: "strict",
+          /*
+           * 🚨 **必须关掉 HTML 标签**（2026-12-07 修「方框里没文字」）。
+           *
+           * 默认 `htmlLabels: true`：流程图节点文字是 `<foreignObject>` 里的
+           * HTML `<span>`。而 `sanitizeSvgElement()` 把 `FOREIGNOBJECT` 整个删掉
+           * （那是防嵌入任意 HTML 的必要动作）——**删的是壳，连里面的文字一起没了**。
+           * 用户看到的就是：方框、箭头、布局全对，框里一个字都没有。
+           * 时序图用原生 `<text>`，所以「有时正常有时没有」= 只有流程图坏。
+           *
+           * 关掉之后所有图都走原生 `<text>`，sanitize 永远不会误伤，而且
+           * SVG 里压根没有能嵌 HTML 的地方，比「渲染出来再删」更安全。
+           *
+           * ⚠️ 写法要点：`flowchart.htmlLabels` 在 12.4.1 **已废弃**（控制台会警告），
+           * 真正生效的是**顶层** `htmlLabels`。别改回 `flowchart: {...}`。
+           */
+          htmlLabels: false,
           // 不要动画：图在聊天里是静态内容，动画只会让人分心，也更容易掉帧
           startOnLoad: false,
           theme: "default",
