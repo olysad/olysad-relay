@@ -297,6 +297,34 @@ describe("🔒 旅程图文字不能糊在左上角", () => {
   });
 });
 
+describe("🔒 旅程图 section 标题不能隐形（字色 = 底色）", () => {
+  /*
+   * mermaid 12.4.1 的样式把 .section-type-N 的 fill 同时挂在 rect 和 text 上，
+   * 于是 section 标题被染成和它自己底色完全相同的颜色（实测都是 rgb(236,236,255)）。
+   * 任务框文字走 .task 类、命不中这条规则，所以只有 section 标题隐形。
+   * 修法在 CSS（docs/chat/styles.ts），这里钉住它还在、且选择器没写宽。
+   */
+  it("① chatCss 里必须有一条给 section 文字重新着色的规则", async () => {
+    const { chatCss } = await import("../src/app/chat/styles");
+    assert.match(
+      chatCss,
+      /\.ch-mermaid\s+svg\s+text\[class\*=["']section-type-["']\]\s*\{[^}]*fill:/,
+      "缺少 section 文字配色规则，section 标题又会隐形",
+    );
+  });
+
+  it("② 选择器必须限定到 text：写宽了会把 rect 的底色也改掉", async () => {
+    const { chatCss } = await import("../src/app/chat/styles");
+    const rules = [...chatCss.matchAll(/([^{}]*section-type[^{}]*)\{([^}]*)\}/g)];
+    const wide = rules.filter(([, sel]) => !/\btext\[/.test(sel!));
+    assert.deepEqual(
+      wide.map(([, sel]) => sel!.trim()),
+      [],
+      "所有 section-type 相关规则都必须用 text[...] 限定",
+    );
+  });
+});
+
 /* ------------------------------------------------------------------ */
 /* 迷你 DOM：只为 sanitizeSvgElement 的测试服务                        */
 /* ------------------------------------------------------------------ */

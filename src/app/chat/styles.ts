@@ -138,6 +138,16 @@ export const chatCss = `
   display: block;
   margin: 0 auto;
 }
+/* ---- 旅程图 section 标题看不见（2026-12-08）----
+   mermaid 12.4.1 的样式把 .task-type-N / .section-type-N 的 fill 同时挂在
+   rect 和 text 元素上：rect 上色是对的，但 text 也上了**和它自己底色完全一样**
+   的颜色（实测 section 文字与 rect 都是 rgb(236,236,255)），于是标题等于隐形。
+   任务框文字不受影响，因为它走 .task 类、命不中这条规则。
+   这里只把文字的 fill 改回正文色，rect 的底色保持主题不变。
+   注意必须用 text[class*=] 限定选择器，别写成 .section-type-N——那会把 rect 也改掉。 */
+.ch-mermaid svg text[class*="section-type-"] {
+  fill: #1f2328;
+}
 
 /* 渲染不了 / 还在写：按代码块显示 */
 .ch-mermaid-src {

@@ -967,8 +967,18 @@
     （钉住 `closest("g")` 不能被改回 `parentElement`）；`x/y/width/height` 非数字时
     不再写 NaN 进属性。这四条变异（`/2`→`*2`、漏加半宽、closest→parentElement、去掉 NaN 防护）
     现在都会红。
+- **同轮追问（2026-12-08）**：用户截图反馈「任务框有字了，但上面的 section 条还是空白」。
+  查出来是**另一个独立问题**：mermaid 12.4.1 的样式把 `.section-type-N` 的 fill
+  **同时挂在 `rect` 和 `text` 上**，section 标题因此被染成和它自己底色完全一样的颜色
+  （实测两者都是 `rgb(236,236,255)`）。任务框文字走 `.task` 类，命不中这条规则，
+  所以只有 section 标题隐形。修法在 `chat/styles.ts`：加一条
+  `.ch-mermaid svg text[class*="section-type-"] { fill: #1f2328; }`，只重染文字、不动 rect。
+  ⚠️ 选择器必须限定 `text[...]`，写宽了会把 rect 的底色一起改掉。
+  两条测试钉住（规则必须存在 + 选择器不能写宽），删规则 / 去掉 `text[` 都会红。
 - **教训**：**「关掉了全局开关」不等于「这套逻辑对所有图生效」。** 每种图有自己的
   标签实现，配完要看产物结构验证，别只看 `getConfig()` 读出来对不对（J3 已经栽过一次）。
+  另一半教训：**库的样式 bug 也会伪装成「我们的渲染坏了」。** 排查时先量
+  `getComputedStyle`，别急着怀疑自己的 sanitize / 配置。
 
 ### 前置条件
 
