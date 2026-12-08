@@ -1,3 +1,5 @@
+import { redirect } from "next/navigation";
+import { requireUser } from "@/lib/session";
 import ToastBridge from "../_components/ToastBridge";
 import { TOAST_HELPER_JS } from "../_components/toastHelper";
 
@@ -733,7 +735,13 @@ function ConsoleView() {
   );
 }
 
-export default function ConsolePage() {
+export default async function ConsolePage() {
+  const me = await requireUser();
+  // 和 dashboard / orders / chat / admin 一样在服务端拦：未登录直接跳登录页，
+  // 别先把整页壳（密钥管理、配额、退出所有设备这些功能文案）端出去，再靠
+  // 下面脚本 api() 收到 401 才 toLogin() —— 那等于任何人都能把这页抓下来看。
+  // 脚本里的 401 分支仍然保留：它管的是「页面打开后会话过期」这另一种情况。
+  if (!me) redirect("/login?next=%2Fconsole");
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: css }} />
