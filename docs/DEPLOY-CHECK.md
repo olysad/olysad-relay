@@ -2,8 +2,13 @@
 
 > 部署完照着跑一遍。**这一份是操作手册，不是「现在怎么用」**——
 > 用法看 [README.md](../README.md)，从 [README.md](../README.md) 的部署步骤跳过来。
-> 为什么部署完必须验：`git push` 成功 ≠ 上线，判据详见
-> [TECH-DEBT.md](ledger/TECH-DEBT.md)。
+> push 到 `main` 由 Vercel 自动构建上线，但**构建失败它不会来找你**，线上会静静停在
+> 上一版——所以发完第一件事是对一眼首页底部的构建时间是不是这次，对得上再往下验：
+>
+> ```bash
+> curl -s https://你的域名/ | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}' | head -1
+> git log -1 --format='%ad' --date=format:'%Y-%m-%d %H:%M'
+> ```
 
 ```bash
 # 1) 健康检查：应该返回 ok:true，且 stats:enabled（disabled = Supabase 没配好）
