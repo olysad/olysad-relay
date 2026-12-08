@@ -361,9 +361,6 @@ curl -s -o /dev/null -w '%{http_code} redirects=%{num_redirects}\n' \
 
 部署后要跑的验证清单（curl 检查 + 一系列人工确认项）在 **[docs/DEPLOY-CHECK.md](docs/DEPLOY-CHECK.md)**。
 
-> 最少确认一条：首页底部「最后更新」的构建时间变了，就说明新版真的上线了（`push` 成功不等于上线，
-> 原因见 [技术债总账](docs/ledger/TECH-DEBT.md)）。
-
 ## 本地开发
 
 ```bash

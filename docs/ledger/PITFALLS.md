@@ -677,3 +677,27 @@ select distinct model from relay_usage
 **怎么修**：见 [TECH-DEBT.md](TECH-DEBT.md)。
 过渡方案是另起一个键存模型名（并在恢复时校验仍在白名单里）；
 长期方案是 A3 建表时把 `model` 存进会话（`relay_chats.model`）。
+
+### 2026-12-08 · 查出来是「0 条」，被当成了「它没发生」
+
+> 有一条 🔴 高优先级的技术债写着「push 不触发部署，靠手动发布维持」，挂了两天，
+> 底下给的证据是 `deployments → 0 条`。2026-12-08 拿两次真实 push 当场验，
+> 自动部署**一直是通的**（18:13:36 推完、18:14:39 线上就换版）。那条债已删，
+> 教训留在这里——它比「文档里多了一条假债」严重得多。
+
+**为什么查出来是 0**：Vercel 的 Git 集成把部署结果写在 **legacy Commit Status API** 上
+（`gh api .../commits/<sha>/status` 里就有 `Vercel: success`）。它**不写 GitHub Deployments、
+不建仓库 webhook、也不进 Checks**。于是 `/deployments` 的空、webhook 的空、
+check-runs 里只看到 Actions——这三个「没有」全都是**查错了地方**，一个都不等于「没发生」。
+
+最坑的是**这个动作看起来完全像取证**：敲了命令、拿到输出、数字还是 0，
+比「我压根没查」可信太多，写进文档时就自带了「已实测」的背书。
+同一天复核时也差点重犯：只查 check-runs，看到里面只有 `typecheck / test / build`，
+脱口就是「没看到 Vercel 部署」。
+
+- **动手前问一句**：这东西**由谁负责、它把状态记在哪张表上**。查不到之前，
+  先确认你翻的不是它记账的那个地方。
+- **多个出处一起翻**：部署类至少看遍 checks / status / deployments / hooks，
+  只查一处就下结论，等于没查。
+- **有更近的证据就别查元数据**：想知道新版上没上，直接看线上行为或首页底部的构建时间，
+  一次 `curl` 就够——比翻 GitHub 的账近得多，也不容易骗人。
