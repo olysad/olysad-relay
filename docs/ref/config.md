@@ -53,6 +53,7 @@
 | `web_search_key` | ✅ | 联网搜索的 Key（DeepSeek Search）。**站长付钱**，所以必须加密 |
 | `r2_account_id` / `r2_bucket` / `r2_endpoint` / `r2_access_key_id` | — | 图片存储。管理员要能看见自己配的是什么。**`r2_endpoint` 的例外**：没填时按 account id 拼成 `https://<account>.r2.cloudflarestorage.com`（Cloudflare 的固定规则，不算猜）；其余四项没有默认值，少一个就算没配 |
 | `r2_secret_key` | ✅ | S3 签名私钥。拿到它 + access key id 就能读写整个桶 |
+| `waffo_webhook_public_key` | — | Waffo webhook 验签公钥（PEM）。公开信息，只能验签、伪造不了请求，所以明码存；Test 与正式是**两套**密钥，配错的表现是验签恒失败 |
 
 **R2 的「配齐」判定**：`account_id` / `bucket` / `endpoint` / `access_key_id` / `secret_key`
 五项都非空才算配了（fail-closed，和 `statsEnabled()` 同款）。

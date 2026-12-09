@@ -213,6 +213,15 @@ key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形�
 
 **`quote` 的字段**：`{usd_amount, fee_usd, fee_percent, total_usd, cny, rate}`。
 
+## Waffo
+
+| 方法 | 路径 | 限流 | 说明 |
+| --- | --- | --- | --- |
+| `POST` | `/api/pay/waffo/webhook` | 60/分（进程内） | 公开接口，**不认 Cookie / 密钥**，只认 `X-Waffo-Signature`。首次与重试都回 `200 {ok, duplicate}`；验签不过 → **401**；body 不是合法事件 → **400**；公钥没配 / 落库失败 → **503**（让对端重试） |
+
+- 验签口径、时间窗、去重键见 [Waffo 方案](../future/WAFFO.md)与 `lib/waffo.ts` 的文件头。
+- 当前**只收、验、存**（落 `relay_pay_webhook_events`），**不入账**——方案第一步。
+
 - `usd_amount` = 目标本金（美元）；`fee_usd` = 服务费（美元）；`total_usd` = 两者之和。
 - `fee_percent` = **平均费率**（`fee_usd / usd_amount`），不是某一档的费率。
 - `cny` = 应付人民币；`rate` = **这次报价用的实时汇率**。前端拿到的 `cny` 只是预览，

@@ -57,6 +57,14 @@ export const SETTING_KEYS = {
   r2AccessKeyId: "r2_access_key_id",
   /** S3 secret（加密存储，读取一律走 getSecret） */
   r2SecretKey: "r2_secret_key",
+  /**
+   * Waffo Pancake Webhook 验签公钥（PEM，明码存）。2026-12-10 新增。
+   *
+   * 公开信息：公钥只能**验**签，泄漏它伪造不了任何请求（私钥仍在 Waffo 手里）。
+   * 所以不登记进 SECRET_KEYS——登记了反而让管理员读不回来、没法核对页面上的键对不对。
+   * 读的地方是 `getWaffoWebhookPublicKey()`。
+   */
+  waffoWebhookPublicKey: "waffo_webhook_public_key",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -818,4 +826,21 @@ export async function settingsSummary(): Promise<SettingsSummary> {
     },
     r2,
   };
+}
+
+/* ---------------- Waffo Pancake Webhook 公钥 ---------------- */
+
+/**
+ * Waffo webhook 的验签公钥（PEM 明文）。未配置 / 读不到返回 null，不抛。
+ *
+ * 为什么明文存：公钥只能验签，泄漏它伪造不了请求，管理员还要能读回来核对
+ * 「页面上填的是不是 Test 那一把」（Test 与正式是两套密钥，配错的表现是验签恒失败）。
+ *
+ * ⚠️ **Test 和 Production 是两套平台级密钥**，当前只存了一把。
+ * 两套都要支持时必须再加一个键，**不要**把两把钥匙拼成一个字符串——
+ * 验签时试哪一把是有安全含义的判断，不能靠字符串拼接蒙。
+ */
+export async function getWaffoWebhookPublicKey(): Promise<string | null> {
+  const v = (await getSetting(SETTING_KEYS.waffoWebhookPublicKey))?.trim();
+  return v || null;
 }

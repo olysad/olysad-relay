@@ -255,7 +255,7 @@ API 路径不传，沿用老规则 `keyId != null ? relay:key:<id> : relay:globa
 
 ### 公开接口的限流
 
-两个不需要登录的入口是最容易被拿去打的，各有一道闸：
+不需要登录的入口是最容易被拿去打的，各有一道闸：
 
 | 接口 | 阈值 | 桶的键 | 为什么 |
 | --- | --- | --- | --- |
@@ -264,10 +264,12 @@ API 路径不传，沿用老规则 `keyId != null ? relay:key:<id> : relay:globa
 | `/api/balance` | **60 次/分钟** | 密钥 id | 免登录查余额 |
 | `/api/chat`（网页对话） | **300 次/分钟** | **账号 id**（`relay:user:<id>`） | Cookie 鉴权、不收密钥；不按账号分桶的话所有网页用户会挤进同一个 `relay:global` 桶互相限流，见上节 |
 | `/api/auth/login` | **20 次/5 分钟，按用户名 + 按 IP 双桶**（任一超限即拒） | 用户名（小写归一化）**和** 客户端 IP | 暴力破解 + scrypt 是 CPU 重活，打满就把整个实例拖慢；只按用户名挡不住「换着名字扫」 |
+| `/api/pay/waffo/webhook` | **60 次/分钟**（进程内） | 固定桶名 | 匿名可达，**唯一的门是 RSA 验签**（不认 Cookie / 密钥）。不用共享计数：被打时每请求写一行库等于帮对方放大成数据库攻击（同「无效密钥」那条） |
 
 阈值出处：`[...path]/route.ts` 与 `forward.ts` 的 `KEY_RATE_PER_MINUTE`（300）、
 `[...path]/route.ts` 的 `INVALID_KEY_RATE_PER_MINUTE`（100）、`api/balance/route.ts` 的 `LIMIT_PER_MINUTE`（60）、
-`api/auth/login/route.ts` 的 `LOGIN_LIMIT` / `LOGIN_WINDOW_MS`（20 / 5 分钟）。实现分在 `ratelimit.ts`：
+`api/auth/login/route.ts` 的 `LOGIN_LIMIT` / `LOGIN_WINDOW_MS`（20 / 5 分钟）、
+`api/pay/waffo/webhook/route.ts` 的 `WEBHOOK_LIMIT`（60）。实现分在 `ratelimit.ts`：
 `hitLoginRateLimit` 双桶、`hitRateLimitShared` 共享后端、`hitRateLimit` 进程内。
 
 **登录只有两道，不要多写**（2026-12-04 核查逐行看过 `api/auth/login/route.ts` + `users.ts` 的 `login()`）：
