@@ -1,9 +1,16 @@
-# 换收款渠道：Waffo Pancake（草案，未实施）
+# 换收款渠道：Waffo Pancake（第一步已上线，入账未做）
 
-> **状态：草案，代码一行没写、一张表没建。** 2026-12-09 第一次落档。
-> **2026-12-10 更新**：第一步开工——`/api/pay/waffo/webhook` 已建，**只收、验签、落库去重，不入账**；
-> 表 `relay_pay_webhook_events`（只存事件，不是订单表）。接口契约见 [ref/api.md](../ref/api.md)。
-> 下面「本地订单表」「入账」两节仍是**未做**的。
+> **状态：第一步已完成，入账未做。** 2026-12-09 落档，2026-12-10 开工。
+>
+> **已做**：`/api/pay/waffo/webhook` 收事件 → 验签 → 落库去重 → 回 2xx，**不入账**。
+> 表 `relay_pay_webhook_events` 只存事件，不是订单表；契约见 [ref/api.md](../ref/api.md)。
+> 测试环境真实推送 20 条已全部收到（`order.completed`、11 种 `subscription.*`、
+> `refund.*`、`chargeback.*`、`dispute.*`），字段核对结果见下面「实测样本比文档多了什么」。
+>
+> **已验**：API Key 签名、`priceSnapshot` 建会话与锁价、CNY 金额精度、支付方式筛选、
+> **真实付款两笔（国内 + 保加利亚 IP）扣款与快照逐分一致**。结果写在各节「实测」里。
+> **未做**：本地订单表、入账、渠道开关、两套公钥分离（`relay_settings` 现在只存一把，
+> 真实付款走 `prod` 环境会验签失败）、退款/拒付/争议的处置。
 >
 > **为什么现在写它**：爱发电的创作者资质审核一直没出结果（2026-12-02 实测被拒一次，
 > 之后一直在审核中）。等待没有时限，**「不做 Webhook、靠用户点『我已支付』查单」这个
@@ -61,6 +68,18 @@ Webhook → 我们在事务里入账。**用户不再需要手动点「我已支
 | **只有 API Key 能用** | Store Slug（浏览器端那条路）传了会被**静默忽略**，不报错 |
 | 必须先有 `productId` | 得先建一个一次性商品当「槽位」，快照只换金额不换商品 |
 | 金额格式很严 | 非负小数字符串；**小数位不能超过币种精度**，超了 400，**平台不替你四舍五入** |
+
+**实测（2026-12-10，Test 环境真建会话，11 组金额）**：
+
+| 输入 | 结果 |
+| --- | --- |
+| `"73.30"` / `"73.3"` / `"73"` / `"73.00"` | ✅ 都接受 —— 尾零可有可无，**不要求补齐两位** |
+| `"73.345"` | ❌ 400 `CNY allows at most 2 decimal places` —— **CNY 是两位，不是零位** |
+| `"73.30"` 配 `JPY` | ❌ 400 `JPY does not allow decimal places` —— 精度随币种变，**不能写死两位** |
+| `"-73.30"` / `"1,073.30"` / `"7.33e1"` | ❌ 400 `must be a non-negative decimal string` |
+
+**结论**：`calcQuote` 出来的 `cny` 本来就是「四舍五入到分」（两位小数），
+`toFixed(2)` 直接能填进快照，**不用再补取整**；但换成别的币种就必须按币种精度输出。
 | 整个会话期锁价 | 默认锁 24 小时；按需传 `expiresInSeconds`（建议 1 分钟 ~ 7 天） |
 
 ### 2. 微信 / 支付宝
@@ -76,17 +95,84 @@ Webhook → 我们在事务里入账。**用户不再需要手动点「我已支
 用 `includePaymentMethods` / `excludePaymentMethods`（取值 `card` / `applepay` /
 `googlepay` / `wechat` / `alipay`）可以只显示其中一种；传了该组合不支持的方式会 400。
 
+**实测（2026-12-10，CNY + 一次性商品）**：
+
+| 传法 | 结果 |
+| --- | --- |
+| `includePaymentMethods: ["alipay"]` / `["wechat"]` / `["alipay","wechat"]` | ✅ 200 都能建会话 |
+| `includePaymentMethods: ["card"]` | ❌ 400 `Payment methods not supported for CNY (onetime): card` |
+| `includePaymentMethods` 与 `excludePaymentMethods` 同时传 | ❌ 400 `mutually exclusive` |
+| `["paypal"]` 这种无效值 | ❌ 400，**错误信息里直接列出全部合法取值**（拿到这份清单就不用猜） |
+
+**关键**：**CNY 一次性商品只支持 `alipay` / `wechat`**，`card` 不行。
+草案里写的「卡、Apple Pay、Google Pay 都能付」在 CNY 定价下**不成立**——
+这条直接推翻了「换个收银台而已」的判断，也影响「海外用户怎么充值」这个产品问题。
+
+**另一条**：店铺商品锚定的价格是 `CNY 1.00`（`onetimeProducts.prices`），
+**不传 `priceSnapshot` 也能建会话**（回落到商品价）。所以快照是「改价」不是「定价」，
+`productId` 那个商品的底价要设成一个**不会被误用**的值。
+
 ### 3. Webhook
 
-- 验签：请求头 `X-Waffo-Signature: t=<ms>,v1=<base64>`，用 **原始 body** 验，
+- 验签：请求头 `X-Waffo-Signature: t=<ms>,v1=<base64>`，用**原始 body** 验，
   签名输入是 `${t}.${rawBody}`，RSA-SHA256。**时间窗要放到 45 分钟**——
-  重试会沿用原时间戳，放 5 分钟会把合法的重试全拒掉。
+  重试会重放最初的签名头，最后一次在首发 31 分钟后到达，5 分钟窗会把合法重试全拒掉。
+  `v1` 的 base64 变体（标准 / url-safe / 省 padding）实现时**三种都试**，否则静默解出错字节。
 - 去重键：`(eventType, eventId)`。**单次投递可能多次到达**，必须幂等。
 - 响应：**10 秒内**回 2xx，否则重试（最多 3 次，间隔 12 秒 / 2 分 28 秒 / 30 分 8 秒）。
-- 关注的事件：`order.completed`（付款成功）、`refund.succeeded` / `refund.failed`。其余事件
-  按官方建议**也返回 200**，不要因为没处理就报错触发无谓重试。
+  **先落盘再回 2xx**：先回 200 再异步写，写失败就是丢事件而对方已认为送达。
+- 事件信封：`{ id, timestamp, eventType, eventId, storeId, storeName, mode, data }`，
+  顶层没有签名、没有通知 id，**签名只在请求头里**。`mode` 是 `test` / `prod`，
+  **验签通过之后才可信**。
+- 环境是**两套平台级公钥**（Test / Prod，所有店铺共用同一对），另按 `X-Environment`
+  头选择投递。配错的表现是验签恒失败。
 - `includePaymentMethods` 里的**支付方式取值必须被「产品类型 × 货币」组合支持**，
   否则建会话直接 400。
+
+### 4. 实测样本比文档多了什么（2026-12-10，测试环境真实推送 20 条）
+
+**下面每一条都是实测出来的，和官方文档不一致时以实测为准。**
+
+| 发现 | 后果 |
+| --- | --- |
+| **`eventId` 两种形状**：带 `-<ISO时间戳>` 后缀的是「可重复发生」的事件（`past_due` / `canceling` / `*.updated`），不带的是「一个对象一个号」 | 说明 `(eventType, eventId)` 去重键是对的；别按 id 前缀猜「是不是同一条」 |
+| **`order.completed` 的 `listPrice` 里没有 `listTotal` / `discountAmount`** | 官方表格说「总是带」，实测没带（文档自己留了「引入前的付款不带」）。**代码不能假定这两项存在** |
+| **`amount` 字段官方标了 Deprecated**，实测里和 `chargedAmount` 并存 | 一律读 `chargedAmount` 或 `listPrice.total`，**不要读 `amount`** |
+| **退款有两个金额**：`originalChargedAmount`（原支付实收）与 `originalPayment.total`（原支付应收） | 退款的金额上限是 `originalChargedAmount`，不是 `originalPayment` |
+| **退款有自己的业务号** `refundTicketMerchantExternalId`，和 `orderMerchantExternalId` 不是一回事 | 退款归户用退款单号，订单号只能用来找原订单 |
+| **订阅退款在测试推送里不带 `periodNumber`**（生产会带） | 别用测试样本断言「退款没有 `periodNumber`」 |
+| **`chargeback.*` 的字段在 `data.chargeback` 块里**（`chargebackId` / `deadline` / `lifeCycle` / `chargebackFee`），费率为 `null` | 拒付有响应时限，不能当通知看完就扔 |
+| **`dispute.*` 是全新的一类**：`data.dispute`，微信支付投诉会带 `source: "wechat"` 与 `respondBy` 响应时限 | **原方案完全没考虑**。微信投诉有监管响应时限，不处理是合规风险 |
+| **测试推送金额恒为 0、商品名 `[TEST] Webhook Verification`、`buyerEmail` 是 `test-webhook@waffo.com`** | 测试推送永远验不出「真实扣款 vs 本地快照」这类金额问题，必须走 Test 模式真实下单 |
+| **`orderMerchantExternalId` 只在结算时设置过才出现** | 真实建会话必须填本地订单号，否则归户找不到 |
+| **`checkout.completed` / `checkout.expired` 在测试推送里可发，但本次没测** | 建会话 → 跳转那条流程要用它判断会话是否过期，做那步时补测 |
+
+### 5. 真实付款验到了什么（2026-12-10，Test 环境实付两笔）
+
+测试推送金额恒为 0，这一节是**真走了一遍收银台**才拿到的。两笔：¥1 用国内 IP、¥2 用保加利亚 IP。
+
+| 项目 | #23（国内） | #24（保加利亚） |
+| --- | --- | --- |
+| `billingDetail.country` | `CN` | **`BG`** |
+| `chargedAmount` | `1.00` | **`2.00`** |
+| `currency` / `amount` | `CNY` / `1.00` | **`CNY`** / `2.00` |
+| `paymentMethod` / `Brand` | `ewallet` / `wechatpay` | 同左 |
+
+**结论**：**CNY 定价 + 境外 IP 没有被按当地币种扣款**，`chargedAmount` 与下单快照逐分一致。
+`priceSnapshot` 锁价是真的，用户改不了金额。
+
+另外三条只在真实付款里才出现：
+
+- **`billingDetail` 只有真实付款才带**（测试推送里没有），里面是 `{country, isBusiness}`。
+- **真实付款的 `listPrice` 带 `listTotal` 和 `discountAmount`**；测试推送里没有（见上一节）。
+  所以「不能假定这两个字段存在」这条**同时适用于真实付款**，只是旧订单才缺。
+- **`billingDetail.country` 是账单地址、不是 IP**，只影响税务预览和地址表单，
+  **不影响收银台提供的支付方式**。收银台显示什么币种由「打开收银台那一刻的 IP」决定。
+
+> ⚠️ **这条结论的边界**：两笔的 `billingDetail.country` 都记录正确（`CN` / `BG`），
+> 但支付方式都是微信（`wechatpay`）。所以验到的是「境外账单地址 + CNY 定价 → 扣款仍是 CNY」，
+> **没有单独验证「收银台页面本身报价成什么币种」**——那要看付款前页面上显示的数字，
+> Webhook 里拿不到。要彻底闭环得在境外 IP 下**付款前**看一眼收银台。
 
 ## 定下来的方案：CNY 定价
 
@@ -172,7 +258,20 @@ Webhook 到 → 用 orderMerchantExternalId 找回本地订单行
 
 **幂等**沿用爱发电同样三层：数据库事务函数里 CAS 订单置 `credited` + 加额度；
 `external_id` 唯一约束是最后一道闸；额度加法在 SQL 里做自增，不 read-modify-write。
-另外再加一层：**`(eventType, eventId)` 先去重表**，因为同一投递会重试到达。
+另外再加一层：**`(eventType, eventId)` 先去重表**，因为同一投递会重试到达
+（已在第一步落地：`relay_pay_webhook_events` 的 `event_key` 唯一约束）。
+
+**退款 / 拒付 / 争议不是入账的补充，是必须一并设计的另一半**（2026-12-10 实测补）：
+
+| 事件 | 必须做的事 | 不做的后果 |
+| --- | --- | --- |
+| `refund.succeeded` | 冲减已给的额度（可退成负）；金额上限取 `originalChargedAmount` | 用户付了又退，额度还在 |
+| `refund.failed` | 只记录，不冲减 | 误冲减会把没退成的钱退掉 |
+| `chargeback.filed` / `updated` | 立刻停用相关额度 + **盯 `deadline`**，逾期不响应直接判输并加 $25 拒付费 | 钱和额度双输 |
+| `dispute.*` | 微信支付投诉有 `respondBy` 监管响应时限；转人工处理 | **合规风险**，不是技术问题 |
+
+退款的另一个硬约束：**退款金额不能超过账户当前可提款余额**，钱还在 10 个工作日清算期里时退不了，
+这条必须写进退款政策，否则会变成客服事故（见「钱上的代价」）。
 
 ## 和爱发电的共存与切换
 
@@ -194,12 +293,13 @@ Webhook 到 → 用 orderMerchantExternalId 找回本地订单行
 
 ## 分四步走，每步都能独立回滚
 
-| 步 | 做什么 | 回滚方式 |
+| 步 | 做什么 | 状态 |
 | --- | --- | --- |
-| 1 | 建 `relay_pay_orders` + Webhook 去重表；写 `waffo.ts`（建会话、验签） | 表空着不影响任何东西 |
-| 2 | Webhook 路由 + 入账事务函数；**测试模式**跑通一次付款 | 删路由即可，没有真实钱 |
-| 3 | `/orders` 加渠道开关和 Waffo 分支 | 开关退回 `afdian` |
-| 4 | 订单列表合并展示；老渠道降级为备用 | 恢复 `orderStore.listOrders` |
+| 0 | Webhook 收事件 + 验签 + 去重落库（`relay_pay_webhook_events`），**不入账** | ✅ 2026-12-10 上线，已用测试环境真实推送验收 |
+| 1 | 建 `relay_pay_orders` + 写 `waffo.ts`（建会话、验签）；**补两套公钥分离** | 未做 |
+| 2 | Webhook 路由接入账事务函数；**测试模式**跑通一次真实付款 | 未做 |
+| 3 | `/orders` 加渠道开关和 Waffo 分支 | 未做 |
+| 4 | 订单列表合并展示；老渠道降级为备用 | 未做 |
 
 **每一步都只在测试环境验证之前，不碰真钱。** KYB 通过前 `prod` 环境建会话会直接
 403（`Store is not approved for production payments`），这条正好当安全网。
@@ -249,12 +349,15 @@ AI 产品（`/chat`），就要做到：
 
 ## 动手前必须验证的三件事（测试模式就能做）
 
-1. **CNY 定价 + 境外 IP 会不会被按当地币种扣**。如果会，`chargedAmount` 就和本地
-   快照对不上——决定是「接受差异只做告警」，还是「改成 USD 定价」。
-2. **微信 ¥1,000 月度累计的限制怎么表现的**。是收银台上直接不显示微信，还是显示后
-   付款失败？前者要在建会话前预筛 `includePaymentMethods`，后者要给用户提示。
-3. **`priceSnapshot` 的小数位规则在 CNY 上的实际表现**。文档只说「不能超过币种精度」，
-   CNY 到底两位还是零位，用 `"73.30"` 和 `"73.3"` 各试一次就能确认。
+| # | 要验的 | 状态 |
+| --- | --- | --- |
+| 1 | **CNY 定价 + 境外 IP 会不会被按当地币种扣**。会的话 `chargedAmount` 就和本地快照对不上 | ✅ **已验**：BG 账单国家实付 ¥2，`chargedAmount` 仍是 `CNY 2.00`（边界见上面第 5 节） |
+| 2 | **微信 ¥1,000 月度累计怎么表现**：收银台不显示微信，还是显示后付款失败 | ⚠️ **验了一半**：`["wechat"]` 能建会话（预筛这条路通），额度用完时的表现没验 |
+| 3 | **`priceSnapshot` 的小数位规则** | ✅ **已验**：CNY 两位，`"73.30"` / `"73.3"` / `"73"` 都收，三位 400 |
+
+> 上面三条**没有任何一条能靠 Webhook 测试推送验出来**：测试推送金额恒为 0、
+> 支付方式是 `test`、`chargedAmount` 永远是 `"0.00"`（2026-12-10 实测 20 条）。
+> 必须走 **Test 模式的真实下单**，跑一次收银台。
 
 ## 已知的、否掉的选项
 
@@ -272,3 +375,9 @@ AI 产品（`/chat`），就要做到：
 - **公开定价页怎么表达**：公开梯子（本金 + 服务费）还是做固定面值套餐？
   这个决定定价页长什么样，也决定 `priceSnapshot` 还要不要用。
 - KYB 用哪个主体提交（个人 / 公司），站点要不要为审核单独做一个落地页。
+- **CNY 定价下海外/卡用户怎么充值**：实测 CNY 一次性商品只支持 `alipay` / `wechat`，
+  `card` 直接 400。要么接受「只有支付宝微信」，要么对海外用户另开 USD 定价会话
+  （那要处理汇率和 `chargedAmount` 差异）。
+- **两套公钥怎么存**：`relay_settings` 现在只有一把（`waffo_webhook_public_key`），
+  真实付款走 `prod` 环境会验签失败。得按环境分成两把，按 `X-Environment` 头选；
+  **不要**把两把钥匙拼进一个字符串——验签时试哪一把有安全含义，不能靠拼接蒙。
