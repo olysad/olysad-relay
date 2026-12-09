@@ -2,6 +2,7 @@
 
 > **本文件是全项目文档的唯一目录。** 找东西从这里进；写文档按下面的分工找位置。
 > 新增文档要在这里登记一行，别指望别人能翻到。
+> **别的文档不要再自己维护一份入口表**——包括 `README.md`，它只讲「现在怎么用」，指向这里。
 
 ## 读文档之前先明白这条规矩
 
@@ -66,8 +67,8 @@
 
 | 你想干什么 | 看哪份 |
 | --- | --- |
-| 调 API、传图片、接入客户端 | [../README.md](../README.md) |
-| 部署到 Vercel、开管理员、配域名 | [../README.md](../README.md) |
+| 调 API、传图片、接入客户端 | [../README.md](../README.md)「调用方式」「传图片」 |
+| 部署到 Vercel、开管理员、配域名 | [../README.md](../README.md)「部署」 |
 | 部署完照着验一遍 | [DEPLOY-CHECK.md](DEPLOY-CHECK.md) |
 | 改前端页面、加接口 | [WEB.md](WEB.md) |
 | 网页对话 `/chat` 的设计与取舍 | [CHAT-UI.md](CHAT-UI.md) |
@@ -78,10 +79,29 @@
 | 充值 / 订单 / 爱发电 | [AFDIAN.md](AFDIAN.md) |
 | 改鉴权 / 限流 / 转发 / 取客户端 IP | [SECURITY.md](SECURITY.md) |
 | 搞懂代码结构、模块依赖 | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| 看以后想做成什么样（尚未实施） | [future/](future/) |
+| 看以后想做成什么样（尚未实施） | [future/](future/)（见下表） |
 | 看已知技术债 / 打算重构 | [ledger/TECH-DEBT.md](ledger/TECH-DEBT.md)（修没修只以它为准） |
 | 过去改过什么、为什么这么改 | [ledger/HISTORY.md](ledger/HISTORY.md) |
 | 动手前扫一眼别踩已知的坑 | [ledger/PITFALLS.md](ledger/PITFALLS.md) |
+
+## 尚未实施的方案（`future/`）
+
+**全项目的方案清单只在这里。** 各方案的状态写在方案文件自己的文件头里，本表不重复记。
+
+| 方案 | 一句话 |
+| --- | --- |
+| [future/REDEEM.md](future/REDEEM.md) | 兑换码自助提额：管理员发码，用户自助兑换 |
+| [future/MULTI-UPSTREAM.md](future/MULTI-UPSTREAM.md) | 多上游资源池 + 客单价：多上游 × 多把 key，调度与容灾 |
+| [future/WAFFO.md](future/WAFFO.md) | 换收款渠道：记录商代收支付宝/微信，动态金额走 `priceSnapshot` |
+
+### 明确否掉的
+
+**在线支付（天一支付）**：无支付牌照、支付域名授权没过，代码一行没写，**已放弃**。
+按这个原因，换别的支付渠道也一样——除非拿到牌照，别再重新评估。
+
+**金数据小金商户**：API 和 Webhook **不提供支付状态**（只有应付金额，没有交易状态），
+而且表单是「先提交数据、再付款」，未付款的也会推过来，分不清谁付了。
+最多做人工兜底，不适合自动到账。
 
 ## 每份文档管什么（分工边界）
 
@@ -98,7 +118,7 @@
 | [AUDIT.md](AUDIT.md) | 审计动作白名单、隐私红线、写入时的归一化 | 审计页的界面细节、审计表的列结构 |
 | [AFDIAN.md](AFDIAN.md) | 充值流程、订单状态机、幂等 | 服务费算法本身 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 代码放哪、模块之间怎么依赖、为什么这么切 | 功能规则、技术债状态 |
-| [future/](future/) | 还没做的方案（草案 / 规划 / 已放弃） | 已经实施的东西 |
+| [future/](future/) | 还没做的方案的**正文**（每份一个文件） | 方案清单（清单在上面的表里）、已经实施的东西 |
 | [ledger/TECH-DEBT.md](ledger/TECH-DEBT.md) | 技术债的**编号与状态**（修没修的唯一出处） | 各功能的设计与规则 |
 | [ledger/HISTORY.md](ledger/HISTORY.md) | 每次大改的来龙去脉、事故复盘 | 现在是什么样、修没修 |
 | [ledger/PITFALLS.md](ledger/PITFALLS.md) | 动手前的教训（每条都是真踩过的） | 事故的完整经过（那是 HISTORY 的） |

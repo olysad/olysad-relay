@@ -9,31 +9,8 @@ AIHubMix 反向代理，跑在 Vercel + Next.js 上。带网站账号、分用�
 
 ## 文档地图
 
-README 只讲**现在怎么用**；细节都在 `docs/` 里，按你要改的东西选：
-
-> **三份「总账」在 `docs/ledger/`**（技术债 / 踩坑 / 变更史），跨专题汇总，不归某一个功能：
-> 技术债的**状态**以 TECH-DEBT 为准，踩坑给**动手前的教训**，变更史记**来龙去脉**。
-> 其余文档按功能平铺在 `docs/`，未实施的方案在 `docs/future/`，事故复盘也在 `docs/ledger/HISTORY.md`。
-> **完整索引见 [docs/INDEX.md](docs/INDEX.md)。**
-
-| 你想干什么 | 看哪份 |
-| --- | --- |
-| 调 API、传图片、接入客户端 | 本文「调用方式」「传图片」 |
-| 部署到 Vercel、开管理员、配域名 | 本文「部署」 |
-| **过去改过什么、为什么这么改** | [docs/ledger/HISTORY.md](docs/ledger/HISTORY.md)（最近的在前，含每次大改的完整复盘） |
-| 改前端页面、加接口 | [docs/WEB.md](docs/WEB.md) |
-| **网页对话 `/chat` 的设计与取舍** | [docs/CHAT-UI.md](docs/CHAT-UI.md)（2026-12-05 已实施；V2 加了服务端会话存储、多会话、硬删、Markdown。用户视角的页面说明在 [docs/WEB.md](docs/WEB.md)） |
-| 动金额结算、单价、费率刷新 | [docs/BILLING.md](docs/BILLING.md) |
-| 动用量限额 | [docs/QUOTA.md](docs/QUOTA.md) |
-| 查审计日志 / 加审计动作 | [docs/AUDIT.md](docs/AUDIT.md) |
-| **充值 / 订单 / 爱发电** | [docs/AFDIAN.md](docs/AFDIAN.md)（V1 已实施并实付验证） |
-| **看以后想做成什么样（未实施）** | [docs/future/](docs/future/)（天一支付已放弃；兑换码规划；客单价规划也在多上游文档里；爱发电 Webhook 设想在 [docs/AFDIAN.md](docs/AFDIAN.md)） |
-| **网页对话的图片存 R2** | [docs/CHAT-IMAGES.md](docs/CHAT-IMAGES.md)（已实施，含实施差异记录） |
-| **部署完照着验一遍** | [docs/DEPLOY-CHECK.md](docs/DEPLOY-CHECK.md)（curl 检查 + 后台人工确认项） |
-| **改鉴权 / 限流 / 转发** | [docs/SECURITY.md](docs/SECURITY.md) **必读** |
-| 搞懂代码结构、模块依赖 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| **看已知技术债 / 打算重构** | **[docs/ledger/TECH-DEBT.md](docs/ledger/TECH-DEBT.md)**（全项目技术债的唯一汇总处，「修没修」只以它为准） |
-| 动手前扫一眼别踩已知的坑 | [docs/ledger/PITFALLS.md](docs/ledger/PITFALLS.md) |
+README 只讲**现在怎么用**（调 API、传图片、部署、配域名）；**改代码查文档去
+[docs/INDEX.md](docs/INDEX.md)**——那里是全项目文档的唯一目录，按「你想干什么」列了全部去向。
 
 ## 它做什么
 
@@ -62,6 +39,8 @@ README 只讲**现在怎么用**；细节都在 `docs/` 里，按你要改的东
 
 ## 已知限制
 
+- **充值现在走爱发电**（用户手动点「我已支付」，服务端查单入账）。
+  换记录商收款的方案在 [docs/future/WAFFO.md](docs/future/WAFFO.md)，**未实施**。
 - **管理页的脚本用「哑标签 + 客户端插入」注入**，不能改成直接写 `<script>` 或 `next/script`。
   见下面「管理页脚本为什么这么注入」。
 - **`vercel.app` 域名在国内会被 DNS 污染**（实测连续三次解析出三个不相关的 IP，
