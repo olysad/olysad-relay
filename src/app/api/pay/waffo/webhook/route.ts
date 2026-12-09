@@ -69,14 +69,8 @@ export async function POST(req: NextRequest) {
   // 原始 body **必须**原样读：签名原文是 `${t}.${原始字节}`，先 parse 再 stringify 会恒失败
   const rawBody = await req.text();
   const signature = req.headers.get("x-waffo-signature");
-  const sigDebug = req.headers.get("x-sig-debug") === "1";
 
   const pem = await getWaffoWebhookPublicKey();
-  // 【临时诊断，查完删】把验签失败的**原因**带回来
-  if (sigDebug) {
-    const v = pem ? verifyWebhookSignature(rawBody, signature, pem) : { ok: false, reason: "pem 为空" };
-    return Response.json({ debug: true, pemLen: pem ? pem.length : 0, bodyLen: rawBody.length, sigHead: String(signature).slice(0, 20), reason: (v as any).reason, statsEnabled: statsEnabled() });
-  }
   if (!pem) {
     // 没配公钥 ≠ 验签失败。单独 503：管理员一眼能看出「是还没配」，不然会去查签名算法
     console.error("[waffo] 收到 webhook，但 relay_settings.waffo_webhook_public_key 未配置");
