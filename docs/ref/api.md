@@ -213,29 +213,6 @@ key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形�
 
 **`quote` 的字段**：`{usd_amount, fee_usd, fee_percent, total_usd, cny, rate}`。
 
-## Waffo
-
-| 方法 | 路径 | 限流 | 说明 |
-| --- | --- | --- | --- |
-| `POST` | `/api/pay/waffo/webhook` | 60/分（进程内） | 公开接口，**不认 Cookie / 密钥**，只认 `X-Waffo-Signature`。首次与重试都回 `200 {ok, duplicate}` |
-
-状态码按处理顺序：
-
-| 状态码 | 什么时候 |
-| --- | --- |
-| `429` | 进程内限流 |
-| `503` | 两把公钥都没配，或配了但解析不了 |
-| `401` | 验签不通过、缺签名头，**或**验中的那把钥匙所属环境与 body 的 `mode` 不符（含没有 `mode`） |
-| `400` | 验签通过但 body 不是合法事件 |
-| `503` | 统计未启用、落库失败——**让对端重试，不是丢事件** |
-| `200` | 已落库（重试撞唯一约束也算，`duplicate: true`） |
-
-- 选钥**不看 `X-Environment` 头**：两把都验，验中的那把所属环境必须严格等于 body 的 `mode`。
-  环境头的原值只进日志，不参与判断。
-- 验签口径、时间窗、去重键见 [Waffo 方案](../future/WAFFO.md)与 `lib/waffo.ts` 的文件头；
-  公钥怎么配见 [config.md](config.md)。
-- 当前**只收、验、存**（落 `relay_pay_webhook_events`），**不入账**——方案第一步。
-
 - `usd_amount` = 目标本金（美元）；`fee_usd` = 服务费（美元）；`total_usd` = 两者之和。
 - `fee_percent` = **平均费率**（`fee_usd / usd_amount`），不是某一档的费率。
 - `cny` = 应付人民币；`rate` = **这次报价用的实时汇率**。前端拿到的 `cny` 只是预览，
@@ -256,6 +233,129 @@ key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形�
 | `check` | `credited` / `pending` / `cancelled` / `expired` / `ignored`（回查单后的订单状态） |
 | `cancel` | `cancelled`（真取消了）/ `credited`（其实已付、先入了账）/ `not_available`（当前状态不允许取消） |
 | `DELETE` | `deleted`（删成了，此时 `order` 为 `null`）/ `credited`（其实已付、先入了账、删不了）/ `not_allowed`（`credited` 单不许删） |
+
+## Waffo
+
+爱发电那条线的**报价字段口径、订单视图、`result` 三张表同样适用**（金额怎么算不分渠道，
+另有规定的，从其规定）。这里只写 Waffo 独有的部分。
+
+| 方法 | 路径 | 权限 / 限流 | 说明 |
+| --- | --- | --- | --- |
+| `POST` | `/api/pay/waffo/orders` | 登录，10/分（进程内，按账号） | `{usd_amount}`（**目标本金美元**，1–1 000 000）→ `{order, checkout_url}` |
+| `POST` | `/api/admin/waffo/test?env=test\|prod&remote=0\|1` | 仅管理员 | 测试连接。**一律回 200**，见下 |
+| `POST` | `/api/admin/waffo/reconcile?limit=N` | 仅管理员，20 秒 3 次（进程内） | 补录入账 → 全是计数，见下 |
+| `POST` | `/api/pay/waffo/webhook` | 公开，60/分（进程内） | 平台推送。**不认 Cookie / 密钥**，只认 `X-Waffo-Signature` |
+
+### 下单
+
+- **金额由服务端算死**：用户填的是目标美元本金，应付人民币由服务端算好后锁进收银台会话，
+  **用户改不了**。所以 Waffo 订单的 `creditedUsd` **恒等于下单时的 `usdAmount`**，
+  不像爱发电那样按「实付 / 应付」折算。`paidAmountCny` 只做对账。
+- **回的是 `checkout_url`，不是 `pay_url`**，前端必须用 `window.location.href` 或 `<a>` 跳——
+  `window.open` 在 Safari / 移动端会被拦。
+- **渠道开关关着（`afdian`）或凭据没配齐 → 403**，由服务端判定，**不信任前端隐藏按钮**。
+- 本接口**不提供订单列表**，列表走另一条（见下面的接口表）。
+
+状态码：
+
+| 状态码 | 什么时候 |
+| --- | --- |
+| `400` | body 不是合法 JSON / `usd_amount` 越界或类型不对 |
+| `401` | 没登录 |
+| `403` | 渠道没开，或凭据没配齐 |
+| `429` | 建单限流（进程内，多实例下实际放行量 ≈ 实例数 × 10） |
+| `500` | 查汇率、写库这类**我们自己**的失败 |
+| `502` | **订单已落库但平台建会话失败**——带可读原因，**订单保留 `pending`** |
+
+**`502` 和 `500` 故意分开**：500 是我们的问题，502 是对方的问题。502 时本地已经留了一条
+`pending` 行，用户可以对该行重试，**不会多出废单**——前端据此提示「收银台暂时打不开，订单已保存」，
+比笼统的「服务器错误」有用。
+
+**`WaffoOrderView` 的字段**：`{id, orderNo, usdAmount, feeUsd, amountCny, rateUsdCny, status, environment, checkoutUrl, sessionId, sessionExpiresAt, paidAmountCny, creditedUsd, createdAt, paidAt, creditedAt}`。
+
+- 比爱发电的 `OrderView` **多 `environment` / `checkoutUrl` / `sessionId` / `sessionExpiresAt`，
+  没有 `outTradeNo` / `remark`**（那是爱发电的归户方式，Waffo 靠单号归户）。
+- `checkoutUrl` 在还没建会话、或建会话失败时为 `null`。
+- 状态值未知时按 `pending` 返回，环境值未知时按 `test` 返回（失败安全侧）。
+
+### 测试连接
+
+`POST /api/admin/waffo/test?env=test|prod&remote=0|1` → `{ok, env, remote, missing, steps:[{name, level, detail}]}`。
+
+- **一律回 200**。凭据错、没配置、私钥坏了都是**正常的检测结果**，用 `ok:false` + `steps` 表达；
+  回 4xx/5xx 会让后台只剩一句「网络错误」，把「该去补哪个字段」这个最有用的信息弄丢。
+  只有「没登录 / 不是管理员」和「没配 Supabase」才不是 200。
+- `level` 是 `ok` / `warn` / `fail`；**`warn` 只表示「看着不像但有可能是对的」，不影响 `ok`**。
+- **两层检测**：
+  - **本地层**：凭据齐不齐 → ID 形状 → 私钥能否解析 → 能否算出签名。验签函数和下单用的是
+    同一份，所以「这里通过、下单却签名失败」不会发生。
+  - **远程层**：只读探针，验「平台认不认这把钥匙」。**默认开**，`?remote=0` / `false` 关掉
+    只跑本地层（平台维护中、或只想快速确认私钥格式时用）。
+    `remote: false` 表示远程层没过，`steps` 里会说明是跳过还是失败。
+- **远程层通了也只代表「钥匙被认了」，不等于一定能收款**——商品配置、环境、风控都可能在后头拦。
+- **不建会话、不花钱、不写库**。想验「平台认不认」只能调建会话，那等于往商户后台扔一张订单，
+  prod 之下还可能真被付掉；所以远程探针只用只读接口，宁可少验一步。
+- `?env` 非法 / 不传 → 按当前生效的环境；**非法值按 `test`，绝不落 `prod`**。
+- **凭据内容任何情况下不出现在响应里**，`detail` 只描述「能不能解析」，不描述「它长什么样」。
+
+### 补录入账
+
+`POST /api/admin/waffo/reconcile?limit=N` → `{scanned, credited, stillAwaiting, needsAttention, skipped, errors, limit, em?}`。
+
+**补的是什么**：`order.completed` 比本地订单行先到时会标 `awaiting_order` 并回 200——
+对方认为送达、不会再推。这类事件**只能靠这个入口重走一遍入账**，否则永久堆积。
+「钱付了、额度没加」是这条链路上最不能留死角的状态，所以它不是锦上添花。
+
+- **除鉴权和限流外一律回 200**，结果全在 body 里。鉴权不通过才回 401 / 403——
+  用 200 表达会让后台把「没登录」显示成「补账完成 0 条」。
+- `needsAttention` = `anomaly` + `unattributable` 的**合计**，**不拆**。要细节去看事件行的
+  `credit_note`，那里写着每条的具体原因。
+- `errors` = 这次没补成的条数 + 「整次查询失败」记的那一条。
+  `skipped` 单独给：被别的补账占着而跳过的，**不是错误**（多人同时点很正常）。
+- `limit` 默认 50、硬上限 200，非法值按默认不报错，超上限**夹到上限**。
+  库侧另有更低的一道扫描上限，所以传 200 实际也可能只处理更少的条数。
+- **每次调用都写一条审计**，包括「点了但一条没补」和「跑挂了」——那同样是运维事实。
+  detail 只有计数和 limit，**不记事件内容、订单号、凭据**。
+- 撞限流也回 200 + `em`，和「补账没跑成」用同一个表达。
+
+### Webhook
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/pay/waffo/webhook` | 首次与重试都回 `200 {ok, duplicate}` |
+
+状态码按处理顺序：
+
+| 状态码 | 什么时候 |
+| --- | --- |
+| `429` | 进程内限流 |
+| `503` | 两把公钥都没配，或配了但解析不了 |
+| `401` | 验签不通过、缺签名头，**或**验中的那把钥匙所属环境与 body 的 `mode` 不符（含没有 `mode`） |
+| `400` | 验签通过但 body 不是合法事件 |
+| `503` | 统计未启用、落库失败，**或入账没成功**——**让对端重试，不是丢事件** |
+| `200` | **已落库且已处理完**（重试撞唯一约束也算，`duplicate: true`） |
+
+- 选钥**不看 `X-Environment` 头**：两把都验，验中的那把所属环境必须严格等于 body 的 `mode`。
+  环境头的原值只进日志，不参与判断。
+- 验签口径、时间窗、去重键见 [Waffo 方案](../future/WAFFO.md)与 `lib/waffo.ts` 的文件头；
+  公钥怎么配见 [config.md](config.md)。
+
+**收到之后做什么**，按事件行自己的 `credit_state` 决定（六态的完整语义见 [schema.md](schema.md)）：
+
+| 事件形态 | 落库后 | 处理结果 | 回给对端 |
+| --- | --- | --- | --- |
+| `order.completed`，入账成功或幂等命中 | `pending` | `credited` | `200` |
+| `order.completed`，订单行还没落 | `pending` | `awaiting_order`（等补账） | `200` |
+| `order.completed`，连归户键都没有 | `pending` | `unattributable` | `200`（重试无用） |
+| `order.completed`，撞单 / 状态不对 / 环境不符 | `pending` | `anomaly`（要人工） | `200`（重试无用） |
+| `order.completed`，入账抛异常 | `pending`（**不动**） | 保持 `pending` | **`503`（等重试）** |
+| `refund.*` / `chargeback.*` / `dispute.*` | `null` | `recorded_only` | `200` |
+| `subscription.*` 及其它 | `null` | **不变** | `200` |
+
+- **`duplicate` 不等于「已入账」**。撞去重键只说明事件存过了；首次投递入账失败回了 503，
+  重试到达时**仍然会重新尝试入账**——判据是事件行自己的 `credit_state`，不是重复与否。
+- **`503` 是「还没处理完」**，不是错：事件已经落库，对端重试不会重复落库。
+- 「入账成功」「异常」「需人工」的完整口径见 [PAY.md](../PAY.md)。
 
 ## 健康检查
 

@@ -40,7 +40,10 @@ README 只讲**现在怎么用**（调 API、传图片、部署、配域名）�
 ## 已知限制
 
 - **充值现在走爱发电**（用户手动点「我已支付」，服务端查单入账）。
-  换记录商收款的方案在 [docs/future/WAFFO.md](docs/future/WAFFO.md)，**未实施**。
+  Waffo 记录商收款已经落地了**接口链路**，但**订单页还没有入口**，对用户来说暂时用不到；
+  两条线怎么切换、共同口径是什么见 [docs/PAY.md](docs/PAY.md)，实现到哪一步见
+  [docs/future/WAFFO.md](docs/future/WAFFO.md)，还欠什么见
+  [docs/ledger/TECH-DEBT.md](docs/ledger/TECH-DEBT.md)。
 - **管理页的脚本用「哑标签 + 客户端插入」注入**，不能改成直接写 `<script>` 或 `next/script`。
   见下面「管理页脚本为什么这么注入」。
 - **`vercel.app` 域名在国内会被 DNS 污染**（实测连续三次解析出三个不相关的 IP，
@@ -190,6 +193,11 @@ curl https://你的域名/v1/chat/completions \
 > **`20261213_afdian_orders_revoke_public.sql` 是纯加固、不赶时间**：
 > 收回 `anon` / `authenticated` 对订单表的表级权限，跑不跑都不影响功能（应用全走
 > `service_role`）。它的意义是给「RLS 被误关」补一层保险——生产库 2026-12-04 已手工执行。
+> **Waffo 收款要跑 `20261220_waffo_pay_orders.sql` + `20261221_w2_credit_state.sql` 两个**
+> （订单表 / 事件提额与入账函数）。不跑：Waffo 下单接口 500，
+> 且「钱付了额度不加」这种情况无法被判定。跑完还要在 `/admin`「收费管理」里配
+> Waffo 的渠道开关与凭据——**渠道默认是不启用的**，对用户没有任何影响。
+> 取值与默认值见 [docs/ref/config.md](docs/ref/config.md)；为什么分两个开关见 [docs/PAY.md](docs/PAY.md)。
 
 ### 1. 建 Supabase 项目
 

@@ -14,7 +14,7 @@
 
 ## 记录什么
 
-`AuditAction` / `AUDIT_ACTIONS`（`src/lib/audit.ts`）一共 **21 个**动作，与下表一一对应。
+`AuditAction` / `AUDIT_ACTIONS`（`src/lib/audit.ts`）一共 **27 个**动作，与下表一一对应。
 `target_type` / `detail` 列的是调用点的实际字段名：
 
 | 动作 | 触发点 | target_type / target_id | detail 里放什么 |
@@ -39,15 +39,29 @@
 | `afdian.order_credited` | 充值入账：查单确认（`POST …/orders/[id]/check`）、取消或删除时发现已付款（`…/[id]/cancel`、`DELETE …/[id]`） | `afdian_order` / 订单号 | `{orderNo, paidAmountCny, creditedUsd, outTradeNo}` |
 | `afdian.order_cancelled` | 用户取消充值订单（`POST /api/pay/afdian/orders/[id]/cancel`） | `afdian_order` / 订单号 | `{orderNo, amountCny, usdAmount}` |
 | `afdian.order_deleted` | 用户删除充值订单（`DELETE /api/pay/afdian/orders/[id]`） | `afdian_order` / 订单号 | `{orderNo, prevStatus, usdAmount, amountCny}` |
+| `chat.delete` | 用户删除网页对话（`DELETE /api/me/chats/[id]`） | `chat` / 会话 id | 只有会话 id 与操作者，**不含对话内容** |
+| `waffo.order_created` | 用户创建 Waffo 充值订单（`POST /api/pay/waffo/orders`） | `waffo_order` / 订单号 | `{orderNo, usdAmount, feeUsd, amountCny, rateUsdCny, environment}`——**环境必须记**，test / prod 的钱性质完全不同 |
+| `waffo.orders_reconciled` | 管理员点「补录入账」（`POST /api/admin/waffo/reconcile`） | `waffo_webhook_events` / null | 只有计数：`{scanned, credited, stillAwaiting, needsAttention, skipped, errors, limit}`。**每次调用都写**，包括「一条没补」和「跑挂了」 |
 
 > `pricing.sync` 有一条例外：**`applied === 0` 时不写审计**（没有任何写入，不算一次「应用费率」）。
 >
 > `billing.charge` 的 `set` 模式还有一个静默分支：目标值和当前充值额差 < **0.0001** 时
 > 直接返回 `{ok:true, changed:false}`，**不写流水、也不写审计**。
 >
-> 管理动作的 actor 是管理员；`afdian.*` 这几个是**用户自己**的充值动作，
-> actor 记的是下单人（`target_type = afdian_order`、`target_id` 是 relay 订单号），
-> 管理员在审计 Tab 里也能按这些动作筛出来。
+> 管理动作的 actor 是管理员；`afdian.*` / `waffo.*` 这几个是**用户自己**的充值动作，
+> actor 记的是下单人（`target_type` 是渠道订单、`target_id` 是 relay 订单号），
+> 管理员在审计 Tab 里也能按这些动作筛出来。`waffo.orders_reconciled` 例外：那是管理员点的。
+>
+> **三个动作目前没有调用点，但都是有原因的预留，不是漏写、别当 bug 删掉：**
+>
+> - `waffo.order_credited` —— **故意空的**。入账由平台推送触发，那是**系统事件**，
+>   不是「管理员干了什么」。给它挂审计等于往管理员审计里塞系统事件，会稀释这份日志的定位。
+>   **要查入账看事件表自己的入账状态与入账时刻**（列结构见 [ref/schema.md](ref/schema.md)）。
+> - `waffo.order_cancelled` / `waffo.order_deleted` —— **Waffo 的取消与删除订单入口还没做**。
+>   动作先登记好，等订单页的 Waffo 分支落地时直接接上。
+>
+> 换句话说：白名单里有、暂时不产生日志，**每一条都写清了什么时候会有**。
+> 看到某条迟迟没日志，先回来对这一节，而不是去补一个假的调用点。
 >
 > 登录失败那条的 `actor` 是 `null`（`actor_id` / `actor_username` 都空），用户名只落在 `detail` 里，
 > 因为这时账号还没验证通过、不该拿它当「谁做的」。`auth.logout_all` / `user.force_logout` / `auth.login`

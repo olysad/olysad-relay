@@ -76,7 +76,8 @@
 | 动金额结算、单价、费率刷新 | [BILLING.md](BILLING.md) |
 | 动用量限额 | [QUOTA.md](QUOTA.md) |
 | 查审计日志 / 加审计动作 | [AUDIT.md](AUDIT.md) |
-| 充值 / 订单 / 爱发电 | [AFDIAN.md](AFDIAN.md) |
+| 充值流程 / 订单状态机 / 爱发电这条线 | [AFDIAN.md](AFDIAN.md) |
+| 换收款渠道、渠道开关、两条线的共用口径 | [PAY.md](PAY.md) |
 | 改鉴权 / 限流 / 转发 / 取客户端 IP | [SECURITY.md](SECURITY.md) |
 | 搞懂代码结构、模块依赖 | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | 看以后想做成什么样（尚未实施） | [future/](future/)（见下表） |
@@ -116,7 +117,8 @@
 | [QUOTA.md](QUOTA.md) | 限额怎么判、超额什么样、余额校核 | 金额本身怎么算 |
 | [SECURITY.md](SECURITY.md) | 鉴权、限流、CSRF、可信 IP、封禁 | 接口字段形状 |
 | [AUDIT.md](AUDIT.md) | 审计动作白名单、隐私红线、写入时的归一化 | 审计页的界面细节、审计表的列结构 |
-| [AFDIAN.md](AFDIAN.md) | 充值流程、订单状态机、幂等 | 服务费算法本身 |
+| [AFDIAN.md](AFDIAN.md) | 充值流程、订单状态机、幂等（爱发电这条线） | 服务费算法本身、换渠道的共同口径 |
+| [PAY.md](PAY.md) | 两条充值渠道的共用口径、渠道开关的设计意图、Waffo 这条线 | 爱发电那条线的流程与状态机（那是 AFDIAN 的）、表列与接口定义 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 代码放哪、模块之间怎么依赖、为什么这么切 | 功能规则、技术债状态 |
 | [future/](future/) | 还没做的方案的**正文**（每份一个文件） | 方案清单（清单在上面的表里）、已经实施的东西 |
 | [ledger/TECH-DEBT.md](ledger/TECH-DEBT.md) | 技术债的**编号与状态**（修没修的唯一出处） | 各功能的设计与规则 |
