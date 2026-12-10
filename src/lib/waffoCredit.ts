@@ -28,7 +28,9 @@
  *   其余（null / pending / awaiting_order）→ **重新尝试入账**
  *
  * 真正的幂等由下面两层兜住，与「这是第几次到达」无关：
- *   1. 事务函数的 `status in ('pending','expired')` CAS —— 同一笔单只可能被翻一次；
+ *   1. 事务函数的 `status in ('pending','cancelled')` CAS —— 同一笔单只可能被翻一次
+ *      （**`cancelled` 在列内是有意的**：取消后补入账是竞态自愈，见 `creditOrderEvent` 里
+ *      「状态对不上」那一段的说明；`expired` 已废除并入 `cancelled`）；
  *   2. `credit_pay_order` 的返回值：抢不到就是 `already` / `wrong_status`，不加钱。
  *
  * ## 为什么入账失败要回 503
@@ -256,9 +258,12 @@ export type CreditRpcResult = "credited" | "already" | "missing" | "env_mismatch
  * | --- | --- | --- | --- |
  * | `credited` | `credited` | 是 | 这次真的入账了 |
  * | `already` | `credited` | 是 | 就是这一条事件之前入的（external_id 相同），幂等命中 |
- * | `wrong_status` | `anomaly` | 是 | 状态是 cancelled / ignored，或已 credited 但 external_id 是**另一笔**（撞单），重试也改变不了，要人看 |
+ * | `wrong_status` | `anomaly` | 是 | 订单是 `unexpected`、或已 credited 但 external_id 是**另一笔**（撞单），重试也改变不了，要人看 |
  * | `env_mismatch` | `anomaly` | 是 | 订单的环境和事件的不一致（例如 test 单收到了 prod 事件），重试无用 |
  * | `missing` | `awaiting_order` | 是 | 订单行还没落（下单先落库再建会话，理论上不该发生），等补账 |
+ *
+ * ⚠️ 这里的 `anomaly` 是**事件行的**入账状态（`credit_state`），不是订单状态
+ * （订单那边叫 `unexpected`）。两者不许混用：订单状态由事务函数写，本文件只写事件行。
  *
  * 没列出来的值（将来 RPC 多返回一个词）→ `anomaly`：宁可疑心要人看，也不要静默当成已入账。
  */
@@ -557,7 +562,9 @@ async function creditOrderEvent(
   }
 
   /*
-   * 状态对不上：订单已 cancelled / ignored（或已 credited 但被上面那段认出来不是同一笔）。
+   * 状态对不上：只有 `unexpected`（以及已 credited 但被上面那段认出来不是同一笔的撞单）
+   * 才转 anomaly。**`pending` 和 `cancelled` 都必须放行到入账**。
+   *
    * 先看是不是「同一笔已经入过了」——那是重试到达的正常路径，走 RPC 让它回 already，
    * 这样 credited 判定只有事务函数一个来源，代码里不会再出现第二份「算不算入过账」。
    */
@@ -565,7 +572,46 @@ async function creditOrderEvent(
     order.status === "credited" &&
     order.external_id != null &&
     (order.external_id === attribution.value || order.external_id === eventPrimaryId(event));
-  if (!alreadySame && order.status !== "pending" && order.status !== "expired") {
+
+  /*
+   * ## 为什么 `cancelled` 在放行名单里（这是 2026-12-10 修掉的那个真 bug）
+   *
+   * ### 这个窗口是什么
+   *
+   * 取消 Waffo 订单只能做到「看一眼有没有入账事件，没有就本地标 cancelled」——
+   * Waffo 没有查单接口，**也没有「关闭收银台会话」的接口**（见 `cancelWaffoOrder`）。
+   * 所以用户点「取消」之后，他手里那个收银台链接在会话过期前**仍然能付款**。
+   * 于是存在两笔都合法的操作的交错：
+   *
+   *   用户关窗 → 我们没查到事件 → 本地标 cancelled → 用户其实之前已经付了（或刚付完），
+   *   Webhook 随后才到。
+   *
+   * 这一步里谁都没做错：用户确实取消了（关窗 / 点取消），钱也确实进了平台。
+   * **钱在平台侧是真的，平台会把款结给商户**，本地若不认，就是「收了钱不给额度」。
+   *
+   * ### 为什么收回到人工判断是错的
+   *
+   * 旧判定把 cancelled 也一并挡在入账之外、直接 `anomaly` 转人工。三条理由说明它错：
+   *
+   *   1. **数据库层的 CAS 已经明确允许** ``status in ('pending','cancelled')``。
+   *      应用层在调到 RPC 之前就先拦下，等于把一条已经写进事务函数的自愈路径从中间掐断：
+   *      能力有、代码不让用。改数据库不改这里，两边会永远对不上。
+   *   2. **这不是「异常」，是设计内的竞态**。`cancelWaffoOrder` 的注释、`payOrders.canRecheck()`
+   *      都把 cancelled 当成「可以后补入账」的正常态。若这里判 anomaly，
+   *      用户点「补查」也救不回来（anomaly 是事件行终态，`needsCreditAttempt` 直接返回 false），
+   *      于是同一笔钱**只有人工改库一条路**——本来 0 人工的操作变成必人工。
+   *   3. **代价不对称**：放行错了（比如真不该入账）后果可见、可追（事件行有 note、订单有
+   *      external_id 可对账）；不放行错了的后果是用户付了钱拿不到额度，还只有人盯着才可能发现。
+   *      而这种「转人工」并没有提示用户，等于让用户替我们的状态机缺陷等着。
+   *
+   * 入账本身**不需要**额外担心：额度只取订单快照 `usd_amount`，真正加钱由事务函数
+   * 的 CAS 兜底（一次只能从 pending / cancelled 翻成 credited，翻过就只回 `already`）。
+   * 这里只是「允不允许走到事务函数去问一句」，不是「在这里决定加钱」。
+   *
+   * `unexpected` 仍然转 anomaly：那是「对不上的单」，可能已经被标成异常的原因
+   * （金额异常 / 归户冲突）还没清，交给事务函数也只会回 `wrong_status`，白试。
+   */
+  if (!alreadySame && order.status !== "pending" && order.status !== "cancelled") {
     const note = `订单 ${order.order_no} 状态是 ${order.status}，不能入账（需要人工处置）`;
     console.error(`[waffo] ${note}；eventId=${event.eventId}`);
     return await finish(eventRow.id, "anomaly", note, "ok");
@@ -958,9 +1004,13 @@ export type OrderRecheckResult = "credited" | "already" | "notified" | "unattrib
  * ## 什么时候可以补查
  *
  * **状态判定不在这里做**——`payOrders.ts` 的 `canRecheck()` 统一决定
- * （与爱发电口径一致：pending / expired / cancelled 可以）。
+ * （pending / cancelled 可以；`expired` 已废除并入 cancelled；`unexpected` / credited 不可以）。
  * 本函数只管「去把这个动作执行了」，不管「这个单该不该被允许查」。
  * 路由层负责先判 `canRecheck`，再调这里。
+ *
+ * ⚠️ 注意这条约束和 `cancelWaffoOrder` 的互相依赖：那边会**绕过** `canRecheck`
+ * 直接调本函数来「查单」。所以「cancelled 能不能补入账」这件事最终落在
+ * `creditOrderEvent` 的状态放行判定上，不只是 `canRecheck` 一行。
  */
 export async function creditOrderByNo(orderNo: string): Promise<OrderRecheckResult> {
   const no = (orderNo ?? "").trim();

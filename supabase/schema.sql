@@ -303,6 +303,29 @@ $$;
 -- ============================================================
 -- 爱发电充值订单（2026-12，见 migrations/20261210_afdian_orders.sql）
 -- 新装全量跑这里；老库跑迁移文件。
+--
+-- 状态机（2026-12-22 收口，见 migrations/20261222_order_status_collapse.sql）：
+--
+--   pending ──付款确认──→ credited（终态：对账依据，不可再改、不可删）
+--      │
+--      ├──用户点 ×──────┐
+--      └──超 24h 未付───┴──→ cancelled ──补查确认已付款──→ credited
+--                              （cancelled 可补入账，见下方入账函数的 CAS）
+--
+--   unexpected（异常）：走到系统没预期的状态（如实付 0 的兑换码/测试单），
+--      **不可补查**，等人工核对。可以删。
+--
+-- 为什么只有四个状态：
+--   - 原 `expired` 并入 `cancelled`：「超 24h 没付款」和「用户点 × 取消」后果完全一样
+--     （钱没来、单子作废），区别只在触发者。状态回答「这笔单现在算什么」，不回答
+--     「谁按的按钮」；两个名字并存只会让人问「过期和取消有什么区别」，也让每处判断
+--     多一条分支。自动过期现在写 cancelled。
+--   - 原 `ignored` 改名 `unexpected`：原名像「系统忽略」，真实含义是「走到系统没预期的
+--     状态、要人看」。「异常」是通用词，以后各种对不上的单都归这里，不必再造新状态。
+--
+-- ⚠️ cancelled 必须能被入账 CAS 认回来（本文件两处入账函数都是）：
+--   「关窗那一刻恰好付完款」「超时之后才付款」都会留下「已作废但其实付过钱的单」。
+--   收窄任何一处 CAS 等于吞掉已付的钱。
 -- ============================================================
 
 create table if not exists public.relay_afdian_orders (
@@ -323,7 +346,7 @@ create table if not exists public.relay_afdian_orders (
   remark          text          not null unique,
   status          text          not null default 'pending'
                   constraint relay_afdian_orders_status_check
-                  check (status in ('pending', 'credited', 'cancelled', 'expired', 'ignored')),
+                  check (status in ('pending', 'credited', 'cancelled', 'unexpected')),
   raw             jsonb,
   created_at      timestamptz   not null default now(),
   paid_at         timestamptz,
@@ -336,6 +359,8 @@ comment on column public.relay_afdian_orders.fee_usd is
   '下单时按服务费阶梯算出的服务费（美元），随订单快照';
 comment on column public.relay_afdian_orders.amount_cny is
   '应付人民币 =（usd_amount + fee_usd）× rate_usd_cny，预填到爱发电付款页';
+comment on column public.relay_afdian_orders.status is
+  'pending 待支付 / credited 已入账（对账依据）/ cancelled 作废（用户取消或超时自动取消，仍可补入账）/ unexpected 异常待人工';
 
 create index if not exists relay_afdian_orders_user_created_idx
   on public.relay_afdian_orders (user_id, created_at desc);
@@ -379,6 +404,11 @@ end;
 $$;
 
 -- 订单入账（事务内完成「订单置 credited + 账户加额度」，见 migrations/20261210）
+--
+-- CAS 条件含 cancelled 是**故意**的：cancelled 里既有用户点 × 的单，也有超时自动取消的单，
+-- 两者都可能对应一笔真实付款（关窗那一刻付完 / 超时后才付）。不含 cancelled =
+-- 「页面允许补查、后端 CAS 抢不到」，钱永远卡在 cancelled 里。
+-- 与迁移 20261222 保持一致，也是 credit_pay_order 同一条口径。
 create or replace function public.relay_afdian_credit_order(
   p_order_id     bigint,
   p_user_id      bigint,
@@ -404,7 +434,7 @@ begin
          paid_at         = p_paid_at,
          credited_at     = now(),
          raw             = p_raw
-   where id = p_order_id and user_id = p_user_id and status in ('pending', 'expired', 'cancelled')
+   where id = p_order_id and user_id = p_user_id and status in ('pending', 'cancelled')
   returning status into v_status;
 
   if v_status is null then
@@ -571,7 +601,7 @@ create table if not exists public.relay_pay_orders (
                       constraint relay_pay_orders_environment_check check (environment in ('test', 'prod')),
   status              text          not null default 'pending'
                       constraint relay_pay_orders_status_check
-                      check (status in ('pending', 'credited', 'cancelled', 'expired', 'ignored')),
+                      check (status in ('pending', 'credited', 'cancelled', 'unexpected')),
   credited_usd        numeric(12, 4),
   paid_amount_cny     numeric(12, 2),
   paid_at             timestamptz,
@@ -595,6 +625,8 @@ comment on column public.relay_pay_orders.external_id is
   '平台侧单号（ORD_… / PAY_…），唯一约束是去重最后一道闸；付款前为 null';
 comment on column public.relay_pay_orders.environment is
   'test / prod；测试单永不入真额度（入账函数只在 prod 加额度）';
+comment on column public.relay_pay_orders.status is
+  'pending 待支付 / credited 已入账 / cancelled 作废（仍可被入账事务补认）/ unexpected 异常待人工；四态与 relay_afdian_orders 同一套';
 
 create index if not exists relay_pay_orders_user_created_idx
   on public.relay_pay_orders (user_id, created_at desc);
@@ -662,8 +694,13 @@ revoke all on table public.relay_pay_webhook_events from authenticated;
 -- ============================================================
 -- credit_pay_order —— Waffo 订单入账事务（2026-12-10，见 migrations/20261221）
 --
--- 一个事务里完成「订单 CAS（pending/expired → credited）+ 回填 + 加额度」，
+-- 一个事务里完成「订单 CAS（pending/cancelled → credited）+ 回填 + 加额度」，
 -- 任何一步失败整体回滚。返回 credited / already / missing / env_mismatch / wrong_status。
+--
+-- CAS 含 cancelled 的理由与 relay_afdian_credit_order 完全相同：收口后 cancelled
+-- 吸收了「超时作废」和「用户取消」，这两种单背后都可能有真实付款。
+-- 20261222 之前这里是 ('pending','expired')——那时超时单是 expired 所以还能入账；
+-- 收口后若不改成 cancelled，自动超时的单就再也入不了账，用户 25 小时后回来付款，钱会卡死。
 --
 -- 三条口径（和 relay_afdian_credit_order 的区别）：
 --   1. 入账额度由 SQL 自己取 usd_amount，**不接受调用方传入**——回调金额不参与折算；
@@ -706,7 +743,7 @@ begin
          updated_at      = now()
    where id          = p_order_id
      and environment = p_environment
-     and status      in ('pending', 'expired')
+     and status      in ('pending', 'cancelled')
      and (external_id is null or external_id = p_external_id)
   returning user_id, usd_amount into v_user_id, v_usd;
 

@@ -228,7 +228,7 @@ function rowsByTable(table: string): Map<number, Row> {
  * 假的事务函数 `credit_pay_order`。
  *
  * 它把迁移里的三件事**显式**实现出来，好让编排层能对着它们断言：
- *   - CAS 条件：`status in (pending, expired)` 且 `environment` 相等且 external_id 兼容；
+ *   - CAS 条件：`status in (pending, cancelled)` 且 `environment` 相等且 external_id 兼容；
  *   - `credited_usd = usd_amount`（**没有任何额度入参**）；
  *   - **只有 `p_environment === 'prod'` 才写 relay_users**。
  *
@@ -260,7 +260,18 @@ function fakeRpc(fn: string, args: Row): FakeResult {
   if (!order) return { data: "missing", error: null };
   if (order.environment !== args.p_environment) return { data: "env_mismatch", error: null };
   const externalOk = order.external_id == null || order.external_id === args.p_external_id;
-  const statusOk = order.status === "pending" || order.status === "expired";
+  /*
+   * CAS 的放行名单：`pending` 和 `cancelled`。
+   *
+   * `cancelled` 必须在里面——这是迁移里那句 `status in ('pending','cancelled')` 的
+   * 一字不差地搬过来。取消 Waffo 单只能「看一眼有没有入账事件，没有就本地标 cancelled」，
+   * 而收银台会话在过期前**仍然能付款**，于是「本地已取消、平台钱已到」是设计内的竞态
+   * （详见 `waffoCredit.ts` 里 2026-12-10 修 bug 那段注释）。
+   *
+   * ⚠️ 这里原来写的是 `pending || expired`：`expired` 已废除并入 `cancelled`，
+   * 不改的话文档里的「cancelled 能入账」在测试里根本没有库支持，等于假绿。
+   */
+  const statusOk = order.status === "pending" || order.status === "cancelled";
   if (!statusOk || !externalOk) {
     if (order.status === "credited" && order.external_id === args.p_external_id) {
       return { data: "already", error: null };
@@ -786,7 +797,22 @@ describe("编排 · 入账", () => {
     assert.equal(userCredit(7), 10);
   });
 
-  it("订单已 cancelled → anomaly，额度不动", async () => {
+  it("**订单已 cancelled + 付款事件到达 → 走 RPC 入账，事件行 credited（不是 anomaly）**", async () => {
+    /*
+     * 这是 2026-12-10 那个真 bug 的回归测试，也是**唯一**能挡住它回退的东西。
+     *
+     * `waffo-layer` 用变异测试证明了：把 `waffoCredit.ts` 里那句判定改回旧语义
+     * （`order.status !== "pending"`，也就是把 cancelled 也挡掉、转 anomaly），
+     * **`tsc` 依然全绿**——因为两版都只用到四态里的名字，类型层看不出区别。
+     * 所以守卫只能落在这里，而且必须断言到「走到 RPC 且事件行是 credited」这一层，
+     * 不能只断言「没抛错」。
+     *
+     * 这个窗口从哪来：取消 Waffo 单只能「看一眼有没有入账事件，没有就本地标 cancelled」，
+     * 而 Waffo 没有查单接口、也没有关闭收银台会话的接口，用户关窗之后手里那个链接
+     * 在会话过期前**仍然能付款**，Webhook 随后才到。此时钱在平台侧是真的、平台会结款给商户，
+     * 本地若不认就是「收了钱不给额度」，而且 anomaly 是终态，点「补查」也救不回来
+     * （`needsCreditAttempt('anomaly') === false`），只剩人工改库一条路。
+     */
     seedUser(7, "0");
     seedOrder({ status: "cancelled" });
     const event = completedEvent();
@@ -794,9 +820,40 @@ describe("编排 · 入账", () => {
 
     const outcome = await credit.processEventCredit({ event, environment: "prod" });
 
+    // ① 判定必须放行到事务函数：这三条一红就说明又退回「cancelled = 挡掉」了
+    assert.equal(ctl().rpcCalls.length, 1, "cancelled 订单必须走到入账 RPC，不能被应用层提前拦下");
+    assert.equal(outcome.state, "credited");
+    assert.equal(outcome.action, "ok");
+
+    // ② 事件行是 credited 而不是 anomaly（anomaly 是终态，补查入口再也捞不到）
+    assert.equal(row.credit_state, "credited");
+    assert.ok(row.credited_at, "入账成功要盖时间戳");
+    assert.ok(!String(outcome.note ?? "").includes("不能入账"), `不许出现「不能入账」：${String(outcome.note)}`);
+
+    // ③ 钱真的进了：额度按订单快照 usd_amount 加，订单从 cancelled 翻成 credited
+    assert.equal(userCredit(7), 10, "钱在平台侧是真的，额度必须加上");
+    assert.equal(orderRows.get(101)!.status, "credited");
+    assert.equal(orderRows.get(101)!.external_id, "PAY_3gRGK2yjdqfINfCdiDx7ji");
+  });
+
+  it("unexpected → anomaly（放行名单只放进 cancelled，异常单不许借这条路入账）", async () => {
+    /*
+     * 上一条的反面。两条必须成对存在：只测 cancelled 放行的话，把判定改成
+     * 「什么都放行」一样是绿的——那样 `unexpected`（对不上的单，原因还没清）
+     * 也会被推到事务函数，撞单 / 坏金额的单被反复白试。
+     */
+    seedUser(7, "0");
+    seedOrder({ status: "unexpected" });
+    const event = completedEvent();
+    const row = seedEvent(event);
+
+    const outcome = await credit.processEventCredit({ event, environment: "prod" });
+
+    assert.equal(ctl().rpcCalls.length, 0, "unexpected 不许调事务函数");
     assert.equal(outcome.state, "anomaly");
     assert.equal(row.credit_state, "anomaly");
     assert.equal(userCredit(7), 0);
+    assert.equal(orderRows.get(101)!.status, "unexpected", "被挡下的单不许被改状态");
   });
 
   it("撞单：订单已由另一笔平台单认领 → anomaly，不重复加额度", async () => {

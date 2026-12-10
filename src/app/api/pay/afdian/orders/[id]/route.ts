@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
  *
  * 规则（见 lib/orderStore.ts 的 deleteOrder）：
  *   - **credited 不能删**（对账依据）；
- *   - cancelled / expired / ignored 可以删；
+ *   - cancelled / unexpected 可以删；
  *   - pending 删除 = 先取消、再删除；
  *   - **删前先查单**：这几种状态都可能其实已经付过款（晚付款、取消竞态），
  *     直接删记录会让钱永远无法入账；查到已付款会先按正常路径入账，返回 credited。

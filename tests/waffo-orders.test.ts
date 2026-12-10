@@ -1391,7 +1391,12 @@ describe("I. 审计与按单号查单", () => {
   it("I-3 按单号查单反映的是**库里的真实状态**（页面只能念状态，不能自己推断）", async () => {
     /*
      * 成功页只能念库里的状态。这条钉住：把库里的行改成 credited 之后，
-     * 查询立刻反映 credited；改成 expired 也同样。
+     * 查询立刻反映 credited；改成 cancelled 也同样。
+     *
+     * 这里原本用的是 expired。状态 2026-12-10 收口成四态后 `expired` 已废除、
+     * 并入 `cancelled`（Waffo 没有查单接口，会话过期和用户点取消在库里是同一个结局），
+     * 所以 fixture 换成 `cancelled`——**测的东西没变**：查询只是如实转述库里那一格，
+     * 包括「已到账后又被标取消」这种不该因为状态机收口就念不出来的值。
      */
     await configureTestChannel();
     const { order } = await orders.createWaffoOrder(12, 10);
@@ -1403,8 +1408,11 @@ describe("I. 审计与按单号查单", () => {
     assert.equal(credited!.status, "credited");
     assert.equal(credited!.creditedUsd, order.usdAmount);
 
-    orderRows.get(order.id)!.status = "expired";
-    assert.equal((await orders.getWaffoOrderByNo(12, order.orderNo))!.status, "expired");
+    orderRows.get(order.id)!.status = "cancelled";
+    assert.equal((await orders.getWaffoOrderByNo(12, order.orderNo))!.status, "cancelled");
+    // 反过来也要念得出来：unexpected 是四态里的第四个，读单不许把它吞成别的值
+    orderRows.get(order.id)!.status = "unexpected";
+    assert.equal((await orders.getWaffoOrderByNo(12, order.orderNo))!.status, "unexpected");
   });
 
   it("I-4 单号格式：只认我们自己发的形状", () => {

@@ -22,10 +22,17 @@
  * 3. **分页必须跨渠道正确**。两表各自分页再拼接是错的（第 2 页会重复/漏单），
  *    所以这里做「各自取够 → 合并排序 → 切页」。
  *
+ * ## 状态只有四个：pending / credited / cancelled / unexpected
+ *
+ * `expired` 已废除，并入 `cancelled`——超 24 小时没付款 = 系统替用户取消，
+ * 用户自己没点任何按钮也会发生，所以「过期」不是用户能理解的一种独立状态。
+ * `ignored` 改名 `unexpected`，中文统一叫「异常」：订单走到了系统没预期的状态，
+ * 需要人工看一眼（不再是「0 元单」那一个特例的意思）。
+ *
  * ## 补查的判定**复用爱发电那套**（用户 2026-12-10 明确要求）
  *
  * `CAN_RECHECK_STATUSES` 与 `orderStore.checkAndCreditOrder` 的口径一致：
- * `pending` / `expired` / `cancelled` 都能补查，`credited` / `ignored` 直接回当前状态。
+ * `pending` / `cancelled` 都能补查，`credited` / `unexpected` 直接回当前状态。
  * 两边**共用同一个常量**，不允许各写一份。
  */
 import {
@@ -73,28 +80,34 @@ export const CHANNEL_TABLES: Record<PayChannel, string> = {
 /** 所有渠道表，按 `CHANNEL_TABLES` 的定义顺序 */
 export const ALL_CHANNEL_TABLES: readonly string[] = Object.values(CHANNEL_TABLES);
 
-/** 订单状态。五态沿用爱发电那套，两条线共用一套心智 */
-export type PayOrderStatus = "pending" | "credited" | "cancelled" | "expired" | "ignored";
+/**
+ * 订单状态。四态，两条线共用一套心智。
+ *
+ * `expired` 已并入 `cancelled`，`ignored` 已改名 `unexpected`（中文「异常」）——
+ * 数据库约束已经收口，这里再出现旧值就是撞约束。
+ */
+export type PayOrderStatus = "pending" | "credited" | "cancelled" | "unexpected";
 
 export const STATUS_LABELS: Record<PayOrderStatus, string> = {
   pending: "等待支付",
   credited: "已到账",
   cancelled: "已取消",
-  expired: "已过期",
-  ignored: "未入账",
+  unexpected: "异常",
 };
 
 /**
  * **能补查的状态**。与爱发电 `checkAndCreditOrder` 完全一致，也是用户 2026-12-10 定的口径。
  *
- * 为什么 `expired` / `cancelled` 也算：
- *   - `expired`：过期只是展示态，用户可能几天后才回来，查到已付款仍要补入账；
- *   - `cancelled`：取消流程是「先查单（空）→ 再标取消」，两步之间用户恰好付款，
- *     就会变成「取消单其实已付款」——允许从 cancelled 补入账，竞态能自愈。
+ * 为什么 `cancelled` 也算：
+ *   - 取消流程是「先查单（空）→ 再标取消」，两步之间用户恰好付款，
+ *     就会变成「取消单其实已付款」——允许从 cancelled 补入账，竞态能自愈；
+ *   - 超 24h 未支付由系统自动取消的单，用户几天后回来才付款，同样要能查回来。
  *
- * `credited` / `ignored` 不在里面：已入账的单再补查只会重复点击，直接回当前状态即可。
+ * `credited` / `unexpected` 不在里面：已入账的单再补查只会重复点击，直接回当前状态即可；
+ * `unexpected` 是系统没预期的状态，再点一次补查也不会自己变对，只能人工处理。
+ * **`cancelled` 必须留在集合里**——少了它，取消后才发现已付款的钱就悬空了。
  */
-export const CAN_RECHECK_STATUSES: readonly PayOrderStatus[] = ["pending", "expired", "cancelled"];
+export const CAN_RECHECK_STATUSES: readonly PayOrderStatus[] = ["pending", "cancelled"];
 
 /** 这个状态的订单能不能点「补查」 */
 export function canRecheck(status: PayOrderStatus): boolean {
@@ -448,7 +461,7 @@ function num(v: unknown): number | null {
 /** 未知状态按 pending（还能再操作），与 orderStore 的取舍一致 */
 function asStatus(raw: unknown): PayOrderStatus {
   const s = String(raw ?? "");
-  return (["pending", "credited", "cancelled", "expired", "ignored"] as const).includes(
+  return (["pending", "credited", "cancelled", "unexpected"] as const).includes(
     s as PayOrderStatus,
   )
     ? (s as PayOrderStatus)
@@ -464,7 +477,7 @@ export interface RecheckResult {
   order: UnifiedOrder;
   /** 补查后订单处于什么状态 */
   status: PayOrderStatus;
-  /** 这次补查**有没有真的把单入账**（true = 原来是 pending/cancelled/expired，现在 credited） */
+  /** 这次补查**有没有真的把单入账**（true = 原来是 pending/cancelled，现在 credited） */
   credited: boolean;
   /** 给人看的一句话（渠道层给的，原样展示） */
   message: string;
@@ -487,31 +500,63 @@ export async function recheckOrder(
   if (channel === "afdian") {
     const r = await checkAfdianOrder(userId, id);
     const order = fromAfdian(r.order, null);
+    /*
+     * 状态直接用**补查后的订单行**算，不信 `r.result` 的类型形状。
+     *
+     * 两个原因，都不是洁癖：
+     *   1. `r.result` 是 `orderStore` 自己的返回口径，和这里的 `PayOrderStatus` 是两套
+     *      各自的联合类型。直接 `as PayOrderStatus` 是把差异藏进类型断言里，值域对不上时
+     *      编译器不会报，运行时会静默落到兜底分支——用户会看到和事实不符的话。
+     *   2. `order.status` 已经过 `fromAfdian` 收口，和 `RecheckResult.status` 同源，
+     *      只有这一条来源。
+     */
+    const status = order.status;
     return {
       order,
-      status: r.result as PayOrderStatus,
-      credited: r.result === "credited",
+      status,
+      credited: status === "credited",
       message:
-        r.result === "credited"
+        status === "credited"
           ? "已确认付款，额度已加到你的账号"
-          : r.result === "pending"
+          : status === "pending"
             ? "还没有查到付款记录，过一会儿再点一次试试"
-            : r.result === "ignored"
-              ? "这笔订单未入账，请联系客服并附上订单号"
-              : "这笔订单已失效，不会扣款",
+            : status === "cancelled"
+              ? // 补查没查到付款记录、订单仍是取消态：不是出错，只是钱还没到账
+                "还没查到付款记录，过一会儿再点一次试试"
+              : // 走到这里说明订单是「异常」态：系统没预期的状态，只能人工看
+                "这笔订单状态异常，请带上订单号联系客服",
     };
   }
 
-  // Waffo：id 是订单表主键，先换成本地单号（入账事务按单号归户）
-  const row = await getWaffoOrderByNo(userId, String(id));
-  if (!row) throw new Error("订单不存在");
-  const r = await creditOrderByNo(row.orderNo);
-  const fresh = await getWaffoOrderByNo(userId, row.orderNo);
+  /*
+   * Waffo：`id` 是订单表**主键**，入账事务按**单号**归户，所以先换单号。
+   *
+   * ⚠️ 必须用 `getOrder()`（按 id 查），**不能**用 `getWaffoOrderByNo(userId, String(id))`：
+   * 后者是 `.eq("order_no", ...)`，而 Waffo 单号恒为 `WAF-` + 16 位，
+   * `String(42)` 永远匹配不上 → 每次补查都 404。2026-12-10 就是这么错的
+   * （同一次改动里 `cancelOrder` 的 Waffo 分支写对了，这里写错了），
+   * 后果是**「取消后补查入账」这条底线在 Waffo 渠道实际是断的**，
+   * 用户付了钱只剩人工改库一条路。改这里之前先看 `cancelOrder` 是怎么换单号的。
+   */
+  const unified = await getOrder(userId, "waffo", id);
+  if (!unified) throw new Error("订单不存在");
+  const orderNo = unified.orderNo;
+  const r = await creditOrderByNo(orderNo);
+  const fresh = await getWaffoOrderByNo(userId, orderNo);
   if (!fresh) throw new Error("订单不存在");
   return {
     order: fromWaffo(fresh),
     status: fresh.status,
     credited: r === "credited",
+    /*
+     * 这句台词按「补查动作的结果」分支，不是按订单状态分支——它们的值域不一样：
+     * `creditOrderByNo` 只回 credited / already / notified / unattributable。
+     *
+     * 「订单是取消态，但重跑入账没找到付款事件」在这是 `notified`（平台还没送达），
+     * 不是另一个专门的值。所以别在这里加 `r === "cancelled"`——那个分支永远不成立，
+     * 类型检查会直接报 no overlap（2026-12-10 踩过）。
+     * 订单侧的取消 / 异常状态由 `fresh.status` 带出去，页面据此显示徽章和可补查性。
+     */
     message:
       r === "credited"
         ? "已确认付款，额度已加到你的账号"
@@ -519,7 +564,8 @@ export async function recheckOrder(
           ? "这笔订单之前已经入账"
           : r === "notified"
             ? "支付平台还没把付款结果送达，过一会儿再点一次试试"
-            : "这笔订单未入账，请联系客服并附上订单号",
+            : // unattributable：事件归不到这笔单上，自动化修不好，只能人工看
+              "这笔订单状态异常，请带上订单号联系客服",
   };
 }
 
@@ -531,7 +577,8 @@ export async function recheckOrder(
 export type CancelResult = "cancelled" | "credited" | "not_available";
 
 /**
- * 取消一笔订单。**两条渠道的规则对齐**，都能从 `pending` / `expired` 取消，
+ * 取消一笔订单。**两条渠道的规则对齐**，都能从 `pending` 取消
+ *（超时未支付自动变 `cancelled` 的那条路也走同样的 CAS），
  * 都已付款的不可取消（会先尝试入账，入账成功即返回 `credited`）。
  *
  * 底层差别（不影响调用方）：

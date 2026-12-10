@@ -153,6 +153,20 @@ export async function quoteForWaffo(usdAmount: number): Promise<WaffoQuote> {
 
 /* ---------------- 落库 ---------------- */
 
+/**
+ * Waffo 订单状态的对外取值域。**四值**，和库里的 check 约束一一对应。
+ *
+ *   `pending`    —— 已下单、还没付款（唯一能建 / 重开收银台的状态）
+ *   `credited`   —— 已入账，额度已加
+ *   `cancelled`  —— 用户取消 / 收银台会话作废 / 过期**并入其中**（旧 `expired` 已废）
+ *   `unexpected` —— 异常，**要人工看**（旧 `ignored` 改名而来；不是「忽略」而是「对不上」）
+ *
+ * `cancelled` 与 `unexpected` 的区别是**要不要人动手**：
+ * cancelled 是正常终态，且**仍可被后来到达的付款事件自愈成 credited**（见 `cancelWaffoOrder`）；
+ * unexpected 是「这张单和平台侧对不上、代码判不了」，补查也不会好。
+ */
+export type WaffoOrderStatus = "pending" | "credited" | "cancelled" | "unexpected";
+
 /** 对外暴露的订单形状（camelCase，numeric 一律 Number() 收口） */
 export interface WaffoOrderView {
   id: number;
@@ -161,7 +175,7 @@ export interface WaffoOrderView {
   feeUsd: number | null;
   amountCny: number;
   rateUsdCny: number | null;
-  status: "pending" | "credited" | "cancelled" | "expired" | "ignored";
+  status: WaffoOrderStatus;
   environment: WaffoEnv;
   /** 收银台地址；还没建会话 / 建会话失败时为 null */
   checkoutUrl: string | null;
@@ -195,12 +209,11 @@ interface WaffoOrderRow {
   credited_at: string | null;
 }
 
-const KNOWN_STATUS = new Set<WaffoOrderView["status"]>([
+const KNOWN_STATUS = new Set<WaffoOrderStatus>([
   "pending",
   "credited",
   "cancelled",
-  "expired",
-  "ignored",
+  "unexpected",
 ]);
 
 function toNumber(v: unknown): number | null {
@@ -209,10 +222,21 @@ function toNumber(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-/** 库里一行 → 对外视图。未知状态按 pending（还能再操作），环境未知按 test（失败安全侧） */
+/**
+ * 库里一行 → 对外视图。未知状态按 pending（还能再操作），环境未知按 test（失败安全侧）。
+ *
+ * 库里的 check 约束已经只允许四值，这里的兜底是**防御性**的：手工改过的行、
+ * 将来加值但先上了库没上代码、或者读到的行比代码新。落到 `pending` 的后果是
+ * 「看起来还能操作」，比落到 `credited`（假装钱到账）安全；真有人点「去支付」
+ * 也只是重新建一个收银台。
+ *
+ * 注意它**不是**为旧 `expired` 行准备的：那个状态已经并入 `cancelled`，
+ * 迁移 `20261222_order_status_collapse.sql` 会把存量行改写成 `cancelled`，
+ * 生产库实测零行受影响。别拿「兼容旧 expired」当写兜底的理由。
+ */
 export function toWaffoOrderView(row: WaffoOrderRow): WaffoOrderView {
-  const status = KNOWN_STATUS.has(row.status as WaffoOrderView["status"])
-    ? (row.status as WaffoOrderView["status"])
+  const status = KNOWN_STATUS.has(row.status as WaffoOrderStatus)
+    ? (row.status as WaffoOrderStatus)
     : "pending";
   return {
     id: Number(row.id),
@@ -478,7 +502,7 @@ export async function retryWaffoCheckout(
 ): Promise<{ order: WaffoOrderView; checkoutUrl: string }> {
   const row = await fetchOrderRow(userId, orderId);
   if (row.status !== "pending") {
-    // 已入账 / 已取消 / 已过期：没有「再建一个收银台」的意义
+    // 已入账 / 已取消 / 异常：没有「再建一个收银台」的意义
     throw new Error(`订单 ${row.order_no} 当前状态是 ${row.status}，不能再去支付`);
   }
 
@@ -570,6 +594,8 @@ export async function getWaffoOrderByNo(userId: number, orderNo: string): Promis
  * 过期只能靠它自己判）。这里入账由 Webhook 驱动，而 Webhook 可能比我们想的晚到
  * （重试窗口 33 分钟），读列表就改状态会让「其实已经付了」的单看起来过期。
  * 展示层看 `sessionExpiresAt` 判断收银台还能不能开。
+ * （重点：**Waffo 这边本来就没有 `expired` 这个状态**，逾期只体现在 `sessionExpiresAt`；
+ * 2026-12-10 起全项目废除了 `expired`，语义并入 `cancelled`。）
  */
 export async function listWaffoOrders(
   userId: number,
@@ -610,11 +636,16 @@ export async function listWaffoOrders(
  * 所以 Webhook 后来到达时仍能把订单从 `cancelled` 改成 `credited`（竞态自愈）。
  * `payOrders.canRecheck()` 也把 `cancelled` 算作可补查，用户能手动救。
  *
+ * ⚠️ **这个兜底依赖 `waffoCredit.ts` 的应用层判定也放行 `cancelled`**（2026-12-10 修掉的
+ * 那个 bug 就是它没放行）。数据库的 CAS 允许归允许，应用层在调到 RPC 之前就先判成
+ * anomaly 转人工的话，自愈根本走不到 —— 两处判定必须同时对上，改一处必改另一处。
+ *
  * ## 唯一没做到的事
  *
  * **收银台会话不会被关掉**：我们没有 Waffo 的「取消会话」接口（`waffoApi.ts` 里没有，
  * 官方文档也没记录）。所以用户手里那个收银台链接在过期前**仍然能付款**。
- * 这是能力边界，不是 bug——真要关，得先确认 Waffo 有没有对应 API。
+ * 这是能力边界，不是 bug——真要关，得先确认 Waffo 有没有对应 API；
+ * 而在关掉之前，上面那个「取消单仍能付款」的窗口就是常态，不是例外。
  *
  * 返回语义与爱发电 `cancelOrder` 对齐：`cancelled` / `credited` / `not_available`。
  */
@@ -629,10 +660,13 @@ export async function cancelWaffoOrder(
   if (!row) throw new Error("订单不存在");
 
   /*
-   * 只有 pending / expired 能取消。
-   * credited 回 credited（已经是到账单，不能再取消）；其余回 not_available。
+   * 只有 pending 能取消。
+   * credited 回 credited（已经是到账单，不能再取消）；cancelled / unexpected 回 not_available。
+   *
+   * 这里**不再带 `expired`**：该状态已废除并入 cancelled，表里不会再有它的行，
+   * 留着只会让人以为还有一个「过期单可取消」的分支（而且撞约束会直接报错）。
    */
-  if (row.status !== "pending" && row.status !== "expired") {
+  if (row.status !== "pending") {
     return {
       order: toWaffoOrderView(row),
       result: row.status === "credited" ? "credited" : "not_available",
@@ -652,13 +686,13 @@ export async function cancelWaffoOrder(
     };
   }
 
-  // 没查到付款事件：CAS 标 cancelled（只从 pending / expired 抢）
+  // 没查到付款事件：CAS 标 cancelled（只从 pending 抢）
   const { data, error } = await adminClient()
     .from("relay_pay_orders")
     .update({ status: "cancelled", updated_at: new Date().toISOString() })
     .eq("id", row.id)
     .eq("user_id", userId)
-    .in("status", ["pending", "expired"])
+    .in("status", ["pending"])
     .select("*");
   if (error) throw new Error(`取消订单失败：${error.message}`);
 

@@ -193,7 +193,8 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
                 font-variant-numeric: tabular-nums; letter-spacing: -0.5px; }
 .refundamount.zero { color: #8b949e; }
 .modalacts .primary, .modalacts .ghost { flex: 1; min-width: 0; padding: 11px 8px; font-size: 13.5px; white-space: nowrap; }
-/* 「去这里付款」是主操作：独占一行、字大一点；「我已付款」「取消」并排在第二行 */
+/* 「去这里付款」是主操作：独占一行、字大一点；「我已付款」在第二行。
+ * 取消不是按钮，是右上角的 ×（点它会先核对付款再关窗）。 */
 .modalacts #paymodal-open { flex: 1 1 100%; padding: 12px; font-size: 14.5px; }
 /* 订单号很长（WAF- 十六位），手机上单列放不下：单独一行，全宽 */
 .modalkv .kv.wrap { flex-direction: column; gap: 2px; }
@@ -218,6 +219,10 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 .modal.loading .modalkv,
 .modal.loading .modalacts,
 .modal.loading .modaltip { display: none; }
+/* 点 × 核对付款时的中间态：内容照常显示（用户要看得到单号），只把按钮置灰、
+ * 标题和说明换成「正在核对付款状态…」，避免用户以为已经关掉了又去点 */
+.modal.closing .modalacts { opacity: .45; pointer-events: none; }
+.modal.closing .modal-x { pointer-events: none; color: #d0d7de; }
 .modalspin {
   width: 34px; height: 34px; border-radius: 50%;
   border: 3px solid #e5e7eb; border-top-color: #1f2328;
@@ -280,8 +285,10 @@ const STATUS = {
   pending: { label: '待支付', cls: 'pending' },
   credited: { label: '已到账', cls: 'credited' },
   cancelled: { label: '已取消', cls: 'done' },
-  expired: { label: '已过期', cls: 'done' },
-  ignored: { label: '已忽略', cls: 'done' },
+  // 异常 = 订单走到了系统没预期的状态，要人工看。文案和 /pay/success 那一页**必须一致**，
+  // 同一个状态在两张页面上有两个叫法，客服和用户会说岔。
+  // 配色用红：异常是唯一一个要用户「去找人」的状态，不能和已取消混成一个灰。
+  unexpected: { label: '异常', cls: 'bad' },
 };
 
 /** 当前页订单（原样保留后端返回的字段） */
@@ -391,24 +398,39 @@ function openPay(url) {
  * 为什么要有：用户在新窗口付完款、切回本页时经常不知道下一步干什么，
  * 也找不到「我已付款」在哪。这里用遮罩 + 居中卡片把订单信息和按钮怼到眼前：
  * 从爱发电切回来一眼就能看到。弹窗**不自动消失**，直到用户点「我已付款」
- * （成功后自动关）或点「取消 / ×」手动关。「取消」只关提示，不取消订单——
- * 取消订单仍然走订单卡片上那个按钮（它带「先查单」的确认）。
+ * （成功后自动关）或点右上角 ×。
+ *
+ * **× 不是「只是关掉窗口」**（2026-12-10 用户定为语义变更）：点 × 时会先核对付款，
+ * 已付的入账、没付的作废，然后才关。见 closePayModalByCancel。
  */
 let payModalOrderId = null;
 /** 弹窗对应订单的付款页地址（「去这里付款」按钮用） */
 let payModalPayUrl = null;
 
 /**
+ * 「正在创建订单」那一刻用户点了 ×。
+ *
+ * 建单请求已经发出去了，但我们手上还没有订单 id：没法等它回来再作废，
+ * 那个请求的响应回来时用户可能早就离开这一页了。**这里的取舍**：
+ *   - 立刻关窗（用户点了就得有反应），订单可能被建成一张 pending 单；
+ *   - 那张单不会悬空：用户在列表里能看到它，点「去付款」继续付，或者再关一次弹窗把它作废。
+ * 所以它不是「漏了一步取消」，而是**没有 id 可传**的必然结果。
+ * 建单失败 / 成功之后都会重新打开或关掉弹窗，见 create() / createWaffo() 的收尾。
+ */
+let cancelWhileCreating = false;
+
+/**
  * 弹窗按钮整体可用性（建单期间禁用，避免用户点到一个还没建好的单）。
- * Waffo 这边「已付款」和「取消」都保留：**取消只关这个弹窗**，订单不会被改；
- * 「已付款」点了只会得到一句「付款完成会自动到账，不用点这里」（见事件绑定处）——
- * 那个按钮的 id 是 Waffo 订单的 id，拿去查爱发电路由必然查错，所以根本不能进 check()。
+ *
+ * 弹窗里**没有单独的「取消」按钮**：右上角的 × 就是取消（见 closePayModalByCancel）。
+ * 所以这里管的是「去付款」「已付款」和那个 ×。
+ * Waffo 的「已付款」点了只会得到一句「付款完成会自动到账，不用点这里」（见事件绑定处）——
+ * 那个按钮的 id 是 Waffo 订单的 id，渠道是 Waffo 时页面不会真去查单。
  * 直链按钮单独算可用性（见 setPayModalLink）：建单期间没有地址，隐藏。
  */
 function setPayModalButtons(disabled) {
   $('paymodal-open').disabled = disabled;
   $('paymodal-check').disabled = disabled;
-  $('paymodal-cancel').disabled = disabled;
   $('paymodal-close').disabled = disabled;
 }
 
@@ -436,6 +458,8 @@ function setPayModalLink(url, primary) {
 function showPayModalLoading() {
   payModalOrderId = null;
   payModalPayUrl = null;
+  // 新一轮建单：上一次「建单中途点过 ×」的标记作废，否则这张新单的弹窗会被它挡住
+  cancelWhileCreating = false;
   $('paymodal').classList.add('loading');
   $('paymodal-title').textContent = '正在创建订单…';
   $('paymodal-lead').textContent = '';
@@ -447,7 +471,10 @@ function showPayModalLoading() {
   document.body.classList.add('modalopen');
 }
 
-/** 弹窗展示订单信息 + 三个按钮：去这里付款 / 我已付款 / 取消（取消只关弹窗） */
+/**
+ * 弹窗展示订单信息 + 两个按钮：去这里付款 / 我已付款。
+ * **「取消」不是一个按钮，而是右上角的 ×**（见 closePayModalByCancel）。
+ */
 function showPayModal(o, payUrl) {
   if (!o || o.id == null) return;
   payModalOrderId = o.id;
@@ -462,9 +489,11 @@ function showPayModal(o, payUrl) {
     kvHtml('应付', cny(o.amountCny)) +
     (o.remark ? kvHtml('留言码', o.remark, true) : '');
   $('paymodal-tip').style.display = '';
+  /* 必须写清 × 的后果：用户以为它只是「关掉窗口」，实际上会把这笔单作废。
+   * 同时给出放心的话：作废之后仍能补查入账，钱不会丢。 */
   $('paymodal-tip').textContent = '付款页在新窗口打开；没看到的话再点一次「去这里付款」。'
-    + '「取消」会先查单：确认未支付才把订单置为已取消（记录保留，可在下方卡片删除）；'
-    + '已经付过款的会先入账、不能取消。';
+    + '点右上角 × 关闭时会先核对付款：付过款的就当作到账；没付款的把这笔单作废'
+    + '（之后确认付过款，在列表里点「我已支付」仍能补查入账）。';
   $('paymodal-open').style.display = payModalPayUrl ? '' : 'none';
   setPayModalLink(null);
   setPayModalButtons(false);
@@ -499,8 +528,8 @@ function showWaffoModal(o, checkoutUrl) {
   $('paymodal-tip').style.display = '';
   $('paymodal-tip').textContent = '付款完成后额度由平台通知自动加上，不用回本页点任何按钮；'
     + '到账可能有几秒延迟，收银台会把你带到「支付结果」页。'
-    + 'Waffo 的充值记录在支付结果页可查；这里不显示 Waffo 订单。'
-    + '点「取消」只关本窗口，不会取消订单。';
+    + '点右上角 × 关闭时会先核对付款：付过款的就当作到账；没付款的把这笔单作废'
+    + '（之后确认付过款，在列表里点「我已支付」仍能补查入账）。';
   setPayModalButtons(false);
   $('paymask').classList.add('open');
   document.body.classList.add('modalopen');
@@ -589,7 +618,8 @@ function refundRateUsdCny() {
 function hidePayModal() {
   payModalOrderId = null;
   payModalPayUrl = null;
-  $('paymodal').classList.remove('loading');
+  // closing 是「点 × 正在核对付款」的中间态（见 closePayModalByCancel），关窗时一并清掉
+  $('paymodal').classList.remove('loading', 'closing');
   $('paymask').classList.remove('open');
   document.body.classList.remove('modalopen');
   setPayModalLink(null);
@@ -656,7 +686,7 @@ function kvHtml(k, v, mono, wrap) {
  * 能不能补查：**直接用后端算好的 canRecheck**，页面不自己判断状态。
  *
  * 判定口径只有一份，在中介层 lib/payOrders.ts 的 canRecheck()，与爱发电一致：
- * pending / expired / cancelled 可以，credited / ignored 不可以。
+ * pending / cancelled 可以，credited / unexpected 不可以。
  * 页面自己再写一份的话，两边迟早不一致——比如前端漏了 pending，
  * 用户在「等待支付」的单上就点不到补查。
  */
@@ -677,27 +707,34 @@ function checkBtnHtml(o) {
 
 /**
  * 订单卡片按钮：
- *   - pending：去付款 / 我已支付 / 取消订单；
- *   - cancelled / expired：重新下单 / 我已支付（补查）；
- *   - ignored（0 元单）：无操作；
- *   - credited：什么都不给（对账依据，不能删）。
+ *   - pending：去付款 / 我已支付；
+ *   - cancelled：重新下单 / 我已支付（补查）；
+ *   - unexpected（异常）：无操作，等人工处理；
+ *   - credited：什么都不给（对账依据）。
+ *
+ * **卡片上故意没有「取消订单」**（2026-12-10 用户定的语义）：取消只发生在付款弹窗里——
+ * 点右上角 × 就是取消。用户不需要在列表里再找一个取消按钮，
+ * 也避免了「列表里误点取消」把一笔正要付的单作废。
  */
 function actsHtml(o) {
 
   /*
-   * Waffo 那条线与爱发电**按钮一致**（用户 2026-12-10 要求补上取消/删除）。
-   * 唯一差别是「去付款」在 Waffo 下是收银台直链 <a>，不是弹爱发电弹窗。
+   * Waffo 那条线与爱发电**按钮一致**：data-act="pay" 会先弹付款引导窗
+   * （见 onListClick 的 pay 分支），窗口里的 × 就是取消。
    *
-   * 语义两边已经对齐：取消 / 删除都会先确认没付款，
-   * 删除是**软删除**（记录隐藏但入账仍能找到这一行）。
+   * ⚠️ 这里**不能只放一个收银台直链 <a>**（2026-12-10 复核抓到的洞）：直链是纯链接，
+   * 点它不会弹窗；而「取消」只存在于弹窗的 × 上。于是用户一旦关掉建单时那个弹窗
+   * （或者建单后换了设备、× 请求失败），这类 pending 单在列表里就**永远没有取消入口**，
+   * 只能一直挂着「待支付」。而 Waffo 那边读列表时不自动作废（见 listWaffoOrders），
+   * 没有任何兜底会替它收尾。
+   * 所以按钮一律走 data-act="pay"：先弹窗，用户想付就在窗里点「去收银台付款」，
+   * 不想付就把窗关掉(=取消)。收银台地址失效时按钮置灰，理由写进 title。
    */
   if (o.channel === 'waffo') {
     if (o.status === 'pending') {
-      const payBtn = o.payUrl
-        ? '<a class="primary" href="' + esc(o.payUrl) + '" target="_blank" rel="noopener">去付款</a>'
-        : '<button class="ghost" disabled title="收银台地址已失效，请重新下单">去付款</button>';
-      return payBtn + checkBtnHtml(o) +
-        '<button class="ghost danger" data-act="cancel" data-id="' + esc(o.id) + '">取消订单</button>';
+      return '<button class="primary" data-act="pay" data-id="' + esc(o.id) + '"' +
+          (o.payUrl ? '' : ' disabled title="收银台地址已失效，请重新下单"') +
+          '>去付款</button>' + checkBtnHtml(o);
     }
     if (canRecheck(o)) {
       return '<button class="ghost" data-act="reorder" data-id="' + esc(o.id) + '">重新下单</button>' +
@@ -706,17 +743,17 @@ function actsHtml(o) {
     return '';
   }
 
-  // 爱发电：维持原有的四个按钮
+  // 爱发电：pending 只有「去付款 / 我已支付」两个按钮（取消见弹窗的 ×）
   if (o.status === 'pending') {
     const noPay = !o.payUrl;
     return '<button class="ghost" data-act="pay" data-id="' + esc(o.id) + '"' +
         (noPay ? ' disabled title="当前未启用爱发电充值"' : '') + '>去付款</button>' +
-      checkBtnHtml(o) +
-      '<button class="ghost danger" data-act="cancel" data-id="' + esc(o.id) + '">取消订单</button>';
+      checkBtnHtml(o);
   }
   if (canRecheck(o)) {
-    // 过期 / 已取消也要留「我已支付」：后端的查单入账对这两种状态同样适用，
+    // 已取消也要留「我已支付」：后端的查单入账对这两种状态同样适用，
     // 不补这一刀，用户付了款但由于到账延迟 / 取消竞态，钱就悬空了。
+    // 超 24 小时自动取消的单也走这里——用户几天后回来才付款照样能查回来。
     return '<button class="ghost" data-act="reorder" data-id="' + esc(o.id) + '">重新下单</button>' +
       checkBtnHtml(o);
   }
@@ -783,7 +820,7 @@ function cardHtml(o) {
   if (o.outTradeNo) rows += kvHtml('平台单号', o.outTradeNo, true);
   // 还没到账的订单露出归户码：用户要在付款页的「订单留言」里核对它没被改过。
   // 只有爱发电那条线有归户码，Waffo 单不会带这个字段。
-  if (o.channel === 'afdian' && o.status !== 'credited' && o.status !== 'ignored' && o.remark) {
+  if (o.channel === 'afdian' && o.status !== 'credited' && o.status !== 'unexpected' && o.remark) {
     rows += kvHtml('留言码', o.remark, true);
   }
 
@@ -985,7 +1022,10 @@ async function createAfdian() {
     // 「正在创建订单」至少展示 CREATE_MIN_SHOW_MS，再切换成订单信息
     const wait = CREATE_MIN_SHOW_MS - (Date.now() - startedAt);
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    if (data.order) showPayModal(data.order, data.pay_url);
+    /* 建单期间用户已经点过 ×（cancelWhileCreating）：**别再把弹窗弹回来**，
+     * 否则用户以为关掉了的窗口自己又冒出来，接着关一次就等于取消这笔刚建好的单。
+     * 单子照样建出来了，会出现在下面的列表里，用户想付就点它的「去付款」。 */
+    if (data.order && !cancelWhileCreating) showPayModal(data.order, data.pay_url);
     // 不自动开窗：异步栈里的 window.open 会被浏览器拦，体验反而更差。
     // 跳转交给模态里的「去这里付款」按钮（用户点击 = 同步手势，一定放行）。
     // 新订单按创建时间倒序排在最前：回第 1 页刷新
@@ -1082,7 +1122,8 @@ async function createWaffo() {
     // 和爱发电那边一样：「正在创建订单」至少展示一会儿再换成订单信息，别让模态一闪而过
     const wait = CREATE_MIN_SHOW_MS - (Date.now() - startedAt);
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    showWaffoModal(data.order, url);
+    // 建单期间点过 ×：不再把弹窗弹回来（同 create 里的说明）
+    if (!cancelWhileCreating) showWaffoModal(data.order, url);
   } catch (e) {
     hidePayModal();
     if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '创建订单失败'));
@@ -1134,10 +1175,10 @@ function setCoolingButtons(id) {
 
 async function check(id, btnEl) {
   const o = findOrder(id);
-  // pending 和 expired/cancelled 都允许查单：后两种是「补查补入账」，
-  // 过期只是展示态、取消也可能是竞态（用户取消后其实已经付了款）。
-  // 已到账 / 已忽略（0 元单）没有再查的必要。
-  if (!o || o.status === 'credited' || o.status === 'ignored') return;
+  // pending 和 cancelled 都允许查单：后者是「补查补入账」，
+  // 取消可能是竞态（用户取消后其实已经付了款），也可能是超 24h 系统自动取消的。
+  // 已到账 / 异常（要人工看）没有再查的必要。
+  if (!o || o.status === 'credited' || o.status === 'unexpected') return;
   if (cooldownUntil[id] > Date.now()) return;
   const fromStatus = o.status;
   // 列表卡片和弹窗里的「我已付款」共用这个函数：优先操作传进来的按钮，
@@ -1146,13 +1187,13 @@ async function check(id, btnEl) {
   if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
   try {
     /*
-     * 走统一补查接口：渠道 + id 一起传。
-     * 两条渠道的 id 是各自表的主键、**数字会撞**，所以路径里必须带渠道，
+     * 走统一补查接口：id 在路径里、**渠道在查询串里**。
+     * 两条渠道的 id 是各自表的主键、**数字会撞**，所以必须带上渠道；
      * 只给 id 会查到另一条渠道的单——那在钱上是不可接受的。
+     * 渠道为什么不做成路径段，见 api/pay/orders/[id]/cancel/route.ts 的文件头注释。
      */
-    const { res, data } = await api('/api/pay/orders/' +
-      encodeURIComponent(String(o.channel)) + '/' + encodeURIComponent(String(id)) + '/check',
-      { method: 'POST' });
+    const { res, data } = await api('/api/pay/orders/' + encodeURIComponent(String(id)) +
+      '/check?channel=' + encodeURIComponent(String(o.channel)), { method: 'POST' });
     if (!res.ok) {
       // 查询失败也进冷却：连续失败时用户会反复点，每次都打爱发电接口，
       // 既容易被平台限流，也会让「限流 429 → 再点 → 再 429」自我放大。
@@ -1180,28 +1221,21 @@ async function check(id, btnEl) {
       toast('暂未查到支付记录，可能还没到账，30 秒后可再试');
       return;
     }
-    if (result === 'expired') {
-      // 补查后仍然没有支付记录：保持过期，冷却后再试或重新下单
+    if (result === 'cancelled') {
+      // 注意**不是**「订单已取消」：补查只在 cancelled / pending 上开放，
+      // 这里回到 cancelled 几乎总是「本来就是取消单、还是没查到付款」，
+      // 说成「刚刚取消」会让用户以为订单被自己弄没了。
       startCooldown(id);
       toast('仍未查到支付记录，30 秒后可再试');
-      // 原是待支付却收到 expired = 被并发标过期，刷新成真实状态
-      if (fromStatus !== 'expired') await load(page);
+      // 点之前不是取消态（pending 被并发取消 / 被超时自动取消）：刷新成真实状态
+      if (fromStatus !== 'cancelled') await load(page);
       return;
     }
-    if (result === 'cancelled') {
+    if (result === 'unexpected') {
+      // 异常 = 系统没预期的状态：库里已经落了这个状态，页面必须刷新让它显示出来，
+      // 再告诉用户去找人看，而不是假装修好了或再点几次就好。
       startCooldown(id);
-      if (fromStatus === 'cancelled') {
-        // 点之前就是「已取消」：说明补查没查到已付款记录（后端会从 cancelled 补查入账）
-        toast('仍未查到支付记录，30 秒后可再试');
-      } else {
-        // 其它状态收到 cancelled = 被并发取消，刷新成真实状态
-        toast('这笔订单已经取消了');
-        await load(page);
-      }
-      return;
-    }
-    if (result === 'ignored') {
-      toast('这笔订单金额为 0，未计入额度');
+      toastErr('这笔订单状态异常，请带上订单号联系客服');
       hidePayModal();
       await load(page);
       return;
@@ -1217,34 +1251,87 @@ async function check(id, btnEl) {
   }
 }
 
-/* ---------------- 取消订单 ---------------- */
+/* ---------------- 关闭弹窗 = 取消订单 ---------------- */
 
-async function doCancel(id, fromModal) {
+/**
+ * 付款弹窗右上角的 ×：**这就是用户的「取消订单」**（2026-12-10 用户定的语义）。
+ *
+ * 流程必须**先查付款、再决定**，不能直接关窗了事：
+ *
+ *   点 × → 按钮进「处理中」→ POST /api/pay/orders/<id>/cancel?channel=
+ *          ├─ 已付款  → 后端先入账（result=credited）→ 关窗 + 「已确认付款，额度已加上」
+ *          └─ 没付款  → 后端把 pending 改成 cancelled → 关窗 + 「订单已取消」
+ *
+ * 为什么要在关窗的那一刻查：
+ *   用户常常是「付完款顺手把弹窗叉掉」。如果叉掉只是关窗、什么都不做，
+ *   这笔单会停在 pending 一直占着待支付的位置；如果叉掉就无条件标取消，
+ *   用户可能刚付的钱就变成「取消单」（钱还在，但后台看着像白付了）。
+ *   先查一次平台（爱发电查单 / Waffo 看入账事件）就能两种都对：
+ *   付了就认账，没付就作废。
+ *
+ * **取消不是死态**：后端入账事务的 CAS 条件含 cancelled，卡片上的「我已支付」也仍然
+ * 对已取消的单开放（canRecheck）。所以这里标了 cancelled 之后用户回来补查，
+ * 钱照样认得回来。改这段时不要「顺手」把 cancelled 从补查集合里去掉。
+ *
+ * 注意取消和查单打的是同一个后端的「先查单再取消」逻辑：lib/payOrders.ts 的
+ * cancelOrder()，它内部就是 cancel 前的那次核对。这里不额外再调一次 check，
+ * 否则用户点一下 × 要打两次平台接口。
+ */
+async function closePayModalByCancel() {
+  const id = payModalOrderId;
+  if (id == null) {
+    // 弹窗还在「正在创建订单」的加载态，没有订单 id 可取消（见 cancelWhileCreating 的说明）
+    cancelWhileCreating = true;
+    hidePayModal();
+    return;
+  }
   const o = findOrder(id);
-  if (!o) return;
-  // 文案必须说清「先查单」：已付款但还没点「我已支付」的订单取消时会先入账，不能取消
-  if (!window.confirm('取消前会先查单，已支付的订单不能取消。确认取消订单 ' + o.orderNo + ' 吗？')) return;
-  const btn = document.querySelector('[data-act="cancel"][data-id="' + String(id) + '"]');
-  if (btn) { btn.disabled = true; btn.textContent = '取消中…'; }
+  // 列表里可能还没刷新到这笔新单（建单后 load 是异步的）：渠道从入口常量 / 订单上取
+  const ch = o ? o.channel : CHANNEL;
+  const btn = $('paymodal-close');
+  if (btn) btn.disabled = true;
+  $('paymodal').classList.add('closing');
+  $('paymodal-title').textContent = '正在核对付款状态…';
+  $('paymodal-lead').textContent = '核对完会关闭本窗口：已付款的就当作到账，没付款的把这笔订单作废。';
   try {
-    // 统一接口：渠道 + id 一起传（两条渠道的 id 是各自表主键，数字会撞）
-    const { res, data } = await api('/api/pay/orders/' +
-      encodeURIComponent(String(o.channel)) + '/' + encodeURIComponent(String(id)) + '/cancel',
-      { method: 'POST' });
+    const { res, data } = await api('/api/pay/orders/' + encodeURIComponent(String(id)) +
+      '/cancel?channel=' + encodeURIComponent(String(ch)), { method: 'POST' });
     if (!res.ok) {
-      toastErr('取消失败：' + (data.error || ('HTTP ' + res.status)));
-      if (btn) { btn.disabled = false; btn.textContent = '取消订单'; }
+      // 关窗失败不能默默吞掉：弹窗留在原地，把真实原因告诉用户
+      if (res.status !== 401) {
+        toastErr('核对付款状态失败：' + (data.error || ('HTTP ' + res.status)) + '，请稍后再点一次 ×');
+      }
+      restorePayModalAfterCloseFail();
       return;
     }
-    if (data.result === 'cancelled') toast('订单已取消（记录会保留在下方，可随时删除）');
-    else if (data.result === 'credited') toast('这笔订单已经付款到账，不能取消');
-    else toast('订单状态已变化，已刷新列表');
-    // 从弹窗点「取消」：关掉遮罩，订单留成已取消状态（不删记录）
-    if (fromModal) hidePayModal();
+    if (data.result === 'credited') {
+      toast('已确认付款，额度已经加到你的账号');
+    } else if (data.result === 'cancelled') {
+      toast('订单已取消。如果之后确认付过款，在订单列表点「我已支付」仍能补查入账');
+    } else {
+      // not_available：状态被并发改了（另一标签页付了款 / 已取消过），以刷新后的列表为准
+      toast('订单状态刚刚变化，已刷新列表', 'info');
+    }
+    hidePayModal();
     await load(page);
   } catch (e) {
-    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '取消失败'));
-    if (btn) { btn.disabled = false; btn.textContent = '取消订单'; }
+    if (String(e && e.message) !== '需要登录') {
+      toastErr(String(e && e.message || '核对付款状态失败，请稍后再点一次 ×'));
+    }
+    restorePayModalAfterCloseFail();
+  }
+}
+
+/** 关窗请求失败：把弹窗恢复成可关闭的原样（用户能重新点 × 或继续去付款） */
+function restorePayModalAfterCloseFail() {
+  const btn = $('paymodal-close');
+  if (btn) btn.disabled = false;
+  $('paymodal').classList.remove('closing');
+  // 标题 / lead 是被 closePayModalByCancel 改掉的，恢复成打开时那句
+  if (payModalOrderId != null) {
+    const o = findOrder(payModalOrderId);
+    if (o && o.channel === 'waffo') showWaffoModal(o, payModalPayUrl);
+    else if (o) showPayModal(o, payModalPayUrl);
   }
 }
 
@@ -1262,7 +1349,7 @@ function reorder(id) {
   } else if (o.amountCny != null && Number(o.rateUsdCny) > 0) {
     fill = Math.round((Number(o.amountCny) / Number(o.rateUsdCny)) * 100) / 100;
   }
-  $('amount').value = String(Number.isFinite(fill) && fill > 0 ? Math.max(fill, AMOUNT_MIN) : ${AMOUNT_MIN});
+  $('amount').value = String(Number.isFinite(fill) && fill > 0 ? Math.max(fill, AMOUNT_MIN) : AMOUNT_MIN);
   toast('已把额度填回上面，点「去付款」重新下单', 'info');
   const input = $('amount');
   if (input.scrollIntoView) input.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -1297,17 +1384,31 @@ function onListClick(e) {
   }
   if (act === 'pay') {
     const o = findOrder(id);
-    if (o && o.pay_url) {
-      openPay(o.pay_url);
+    if (!o || !o.payUrl) {
+      toast('这笔订单没有可用的付款地址，请点「重新下单」重开一笔', 'info');
+      return;
+    }
+    /*
+     * 两条渠道都先弹引导窗，再让用户在窗里决定去不去付款。
+     * **弹窗是唯一的取消入口**（右上角 ×），所以这个分支必须覆盖 Waffo：
+     * 只用直链的话，用户关掉建单弹窗之后这张 pending 单就再也没地方取消了。
+     *
+     * 爱发电：这里顺手把付款页开出去（老行为，用户点「去付款」就是想付）。
+     * Waffo：**不自动开窗**，由窗里的「去收银台付款」链接跳——那是 <a href>，
+     *   比脚本开窗可靠（Safari / 手机内核对 window.open 的拦截见 openPay 注释）。
+     */
+    if (o.channel === 'waffo') {
+      showWaffoModal(o, o.payUrl);
+    } else {
+      openPay(o.payUrl);
       // 打开已有订单的付款页也弹引导：用户从爱发电回来同样需要看到「我已付款」
       showPayModal(o);
-    } else {
-      toastErr('当前未启用爱发电充值，暂时无法打开付款页');
     }
     return;
   }
   if (act === 'check') { check(id); return; }
-  if (act === 'cancel') { doCancel(id); return; }
+  /* 没有 act === 'cancel'：列表上不再有取消按钮，取消只发生在付款弹窗的 ×
+   * （见 closePayModalByCancel）。这一段留个说明，免得后来人以为漏了。 */
   if (act === 'reorder') { reorder(id); return; }
 }
 
@@ -1330,19 +1431,14 @@ document.addEventListener('DOMContentLoaded', () => {
   $('amount').addEventListener('input', scheduleQuote);
   $('prev').addEventListener('click', () => { if (page > 1) load(page - 1); });
   $('next').addEventListener('click', () => load(page + 1));
-  // 付款引导弹窗：关闭 / 取消订单（保留记录）/ 我已付款
-  $('paymodal-close').addEventListener('click', hidePayModal);
+  // 付款引导弹窗：× = 取消订单（先核对付款，已付就入账、没付就作废）/ 我已付款
+  $('paymodal-close').addEventListener('click', closePayModalByCancel);
   $('paymodal-open').addEventListener('click', () => {
     if (payModalPayUrl == null) return;
     // 用户点击的同步调用栈：浏览器一定放行（这就是不自动开窗的原因）
     if (openPay(payModalPayUrl)) {
       $('paymodal-lead').textContent = '请在付款页完成支付，然后回到本页点「我已付款」。';
     }
-  });
-  $('paymodal-cancel').addEventListener('click', () => {
-    if (payModalOrderId == null) return;
-    // 模态里的「取消」= 把订单置为已取消（不删记录）+ 关闭模态
-    doCancel(payModalOrderId, true);
   });
   $('paymodal-check').addEventListener('click', () => {
     if (payModalOrderId == null) return;
@@ -1429,7 +1525,7 @@ export default async function OrdersPage() {
             {channel === "afdian" && <>
               金额以实际付款页为准。付款页的「订单留言」REL-… 是到账凭证，请勿修改。
               付款完成后回到本页点「我已支付」入账；到账可能有延迟，查不到时等 30 秒再试
-              （已过期 / 已取消的订单也能点「我已支付，补查」补入账）。
+              （已取消的订单也能点「我已支付，补查」补入账，超时自动取消的同样可以）。
             </>}
             {channel === "waffo" && <>
               付款完成后额度由平台通知自动加上，不用回本页点任何按钮；
@@ -1460,12 +1556,16 @@ export default async function OrdersPage() {
         </section>
 
         {/* 付款引导弹窗：创建订单 / 打开付款页后弹出；用户从爱发电切回来一眼看到「我已付款」。
-            Waffo 复用同一块遮罩，但把「去这里付款」换成收银台直链（见 showWaffoModal）。 */}
+            Waffo 复用同一块遮罩，但把「去这里付款」换成收银台直链（见 showWaffoModal）。
+
+            右上角的 × **就是「取消订单」**（2026-12-10 用户定的语义）：点它会先核对
+            这笔单到底付没付（已付就入账、没付就把单作废），然后关窗。所以这里不另放
+            「取消」按钮，aria-label 也不能只写「关闭」——它做的事比关闭多。 */}
         <div className="modal-mask" id="paymask">
           <div className="modal" id="paymodal" role="dialog" aria-modal="true" aria-labelledby="paymodal-title">
             <div className="modalhead">
               <h2 id="paymodal-title">正在创建订单…</h2>
-              <button className="modal-x" id="paymodal-close" aria-label="关闭">×</button>
+              <button className="modal-x" id="paymodal-close" aria-label="取消订单并关闭">×</button>
             </div>
             <div className="modalloading" id="paymodal-loading">
               <span className="modalspin" aria-hidden="true"></span>
@@ -1481,7 +1581,6 @@ export default async function OrdersPage() {
               <a className="ghost channellink" id="paymodal-link" href="#" target="_blank"
                 rel="noopener noreferrer" hidden>去这里付款</a>
               <button className="ghost" id="paymodal-check" disabled>我已付款</button>
-              <button className="ghost" id="paymodal-cancel" disabled>取消</button>
             </div>
             <p className="modaltip" id="paymodal-tip"></p>
           </div>

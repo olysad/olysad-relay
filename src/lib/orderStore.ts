@@ -9,7 +9,7 @@
  *
  * **幂等与并发是本文件的核心**，靠三层保证：
  *   ① 入账只走数据库函数 relay_afdian_credit_order：它在**一个事务**里完成
- *      「订单 CAS（pending/expired/cancelled → credited）+ 账户加额度」，要么全成、要么全回滚。
+ *      「订单 CAS（pending/cancelled → credited）+ 账户加额度」，要么全成、要么全回滚。
  *      因此不存在「订单标了 credited 但钱没加」或「钱加了订单还能再加」的半截状态，
  *      重复点击 / 并发查单最多只有一个请求能把状态抢到 credited；
  *   ② out_trade_no 唯一约束是最后一道闸：同一笔爱发电订单只可能回填到一条记录；
@@ -30,6 +30,31 @@
  *
  * 依赖方向：orderStore → afdian / settings / serviceFee / supabase，单向，不成环；
  * 不 import 路由 / React / next 的 request 上下文，方便单测里只测纯函数部分。
+ *
+ * 订单状态：四个值，收口于 2026-12-22（迁移 20261222_order_status_collapse.sql）
+ *
+ *   pending     待支付，等用户去爱发电付款
+ *   credited    已入账，额度已加到账号（对账依据，不可再改、不可删）
+ *   cancelled   作废（用户点 × 取消，或超 24h 没付款由系统替用户取消）
+ *   unexpected  异常：订单走到了系统没预期的状态，需要人工看
+ *
+ * **为什么没有 expired**：状态要回答的是「这笔单现在算什么」，不是「谁按的按钮」。
+ * 「超 24h 没付款」和「用户点 × 取消」后果完全一样——钱没来、单子作废，
+ * 区别只在触发者是时间还是用户。两个名字并存只会让人问「过期和取消有什么区别」，
+ * 也让每处判断多一条分支。典型场景：用户没点 ×，而是直接把浏览器后台清了，
+ * 24 小时后自动作废——这本来就是取消，不是另一种东西。
+ * 所以自动过期现在写 cancelled，函数叫 cancelStalePending（系统替用户取消）。
+ *
+ * **为什么叫 unexpected 而不是 ignored**：原名描述「系统忽略了它」，
+ * 但真实含义是「这笔单走到了系统没预期的状态，要人看」。「异常」是个通用词：
+ * 以后所有「自动化走完了但对不上」的订单都归这里，不用为每种异常再造一个状态。
+ *
+ * 两条硬约束（改状态集合前必须先读这两条）：
+ *   - **cancelled 必须能补查入账**：用户关闭付款弹窗就是取消，但「关窗」和
+ *     「刚刚付完款」可能只差几秒。入账事务的 CAS 含 cancelled，补查才能把这笔钱认回来。
+ *     收窄 CAS 或 canRecheck 等于吞掉已付的钱。
+ *   - **unexpected 不可补查**：它是要人看的状态，再跑一遍自动化不会改变结论，
+ *     硬跑只会在日志里刷屏。
  */
 
 import { adminClient } from "./supabase";
@@ -57,7 +82,8 @@ export interface OrderView {
   paidAmountCny: number | null;
   creditedUsd: number | null;
   rateUsdCny: number | null;
-  status: "pending" | "credited" | "cancelled" | "expired" | "ignored";
+  /** 四态，含义见文件头「订单状态」一节；库里 check 约束与这里必须一致 */
+  status: "pending" | "credited" | "cancelled" | "unexpected";
   createdAt: string;
   paidAt: string | null;
   creditedAt: string | null;
@@ -88,25 +114,34 @@ interface AfdianOrderRow {
 }
 
 type OrderStatus = OrderView["status"];
-const KNOWN_STATUS = new Set<OrderStatus>(["pending", "credited", "cancelled", "expired", "ignored"]);
+const KNOWN_STATUS = new Set<OrderStatus>(["pending", "credited", "cancelled", "unexpected"]);
 
 /**
- * 取消 CAS / 标 ignored 允许的起始状态。
+ * CAS（取消 / 标异常）允许的起始状态：**只有 pending**。
  *
- * 注意这里**不含 cancelled**：checkAndCreditOrder 会处理 cancelled（补查单救竞态），
- * 但 cancelOrder 本身没有「把 cancelled 再取消一次」的需求（已经是取消态）。
+ * 收口后 cancelled 自己就是终态「作废」，再取消一次没有意义，
+ * 所以这里不含 cancelled——但它不等于「cancelled 死了」：
+ * checkAndCreditOrder 仍会为 cancelled 单补查，查到已付款照样入账（钱不丢的底线）。
+ * 谁要动这个集合，先读文件头「两条硬约束」。
  */
-const ACTIVE_STATUSES: OrderStatus[] = ["pending", "expired"];
+const ACTIVE_STATUSES: OrderStatus[] = ["pending"];
 
 /**
  * relay_afdian_credit_order 的返回值（见迁移 20261210_afdian_orders.sql）。
- * 注意它返回的是**函数视角的结果**：'credited' 才是本次抢到并成功入账。
+ * 注意它返回的是**函数视角的结果**：'credited' 才是本次抢到并成功入账；
+ * 没抢到时会原样回读库里的真实状态，所以类型就是「四种状态 + missing」。
+ *
+ * 收口后这里不可能再出现 expired / ignored：库里的约束已经不允许这两个值，
+ * 沿用旧名字只会在类型上留一个永远碰不到的分支，反而让人以为它们还活着。
  */
-type CreditRpcResult = "credited" | "cancelled" | "expired" | "ignored" | "missing";
+type CreditRpcResult = OrderStatus | "missing";
 
 /** 订单列表每页条数（和迁移里的 user_created_idx 配合，按 created_at desc 翻页） */
 const ORDERS_PAGE_SIZE = 20;
-/** pending 超过这么久没付款视为过期（展示用；过期后仍允许补查单入账） */
+/**
+ * pending 超过这么久没付款就自动取消（展示用；取消后仍允许补查单入账）。
+ * 叫「取消」而不是「过期」：见文件头为什么 expired 并入 cancelled。
+ */
 const PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
@@ -191,12 +226,12 @@ async function findPaidByRemark(remark: string): Promise<AfdianOrder | null> {
 
 /**
  * CAS：只有 status 还是给定的可处理状态时才更新，返回真正被更新的行。
- * statuses 默认 pending / expired（取消用）；标 ignored 时把 cancelled 也算上
- * （取消单之后又查到一笔 0 金额订单，说明它是兑换码/测试单，标 ignored 更准确）。
+ * statuses 默认 pending（取消用）；标 unexpected 时把 cancelled 也算上
+ * （取消单之后又查到一笔 0 金额订单，说明它是兑换码/测试单，标异常比留在 cancelled 更准确）。
  *
  * 返回空数组 = 没抢到（别的请求先改了状态）。**调用方必须判长度**，
  * 空数组不代表出错，恰恰是幂等生效的表现。
- * 仅用于不进钱的状态变更（取消、标 ignored）；入账必须走事务 RPC。
+ * 仅用于不进钱的状态变更（取消、标异常）；入账必须走事务 RPC。
  */
 async function casUpdateActive(
   orderId: number,
@@ -222,11 +257,19 @@ function isUniqueViolation(e: unknown): boolean {
   return rec?.code === "23505" || /duplicate key|unique constraint/i.test(rec?.message ?? "");
 }
 
-/** 把订单标记成 ignored（实付 0 / 非订单等），不入账，返回对应结果 */
-async function markIgnored(
+/**
+ * 把订单标记成 unexpected（异常），不入账，返回对应结果。
+ *
+ * 触发条件：查到的那笔已付款订单实付 0（兑换码抵扣 / 测试单），或金额字段异常。
+ * 这类单**不能入账**（没进钱），但也**不能算取消**（用户确实操作过、平台侧确实有这笔单），
+ * 它走到了我们对账逻辑没预期的分支——所以是异常，要人看。
+ *
+ * 不给它补查路径：再跑一遍自动化还是同一个结论，只会刷屏日志。
+ */
+async function markUnexpected(
   row: AfdianOrderRow,
   paidOrder: AfdianOrder,
-): Promise<{ order: OrderView; result: "ignored" | OrderStatus }> {
+): Promise<{ order: OrderView; result: OrderStatus }> {
   const paid = Number(paidOrder.total_amount);
   const now = new Date().toISOString();
   let updated: AfdianOrderRow[];
@@ -234,14 +277,14 @@ async function markIgnored(
     updated = await casUpdateActive(
       row.id,
       {
-        status: "ignored",
+        status: "unexpected",
         out_trade_no: paidOrder.out_trade_no,
         paid_amount_cny: Number.isFinite(paid) ? Math.max(paid, 0) : 0,
         paid_at: now,
         raw: paidOrder,
       },
       // cancelled 也算：checkAndCreditOrder 会为 cancelled 单补查单，
-      // 查到的是 0 金额订单时把它标成 ignored 比留在 cancelled 更准确
+      // 查到的是 0 金额订单时把它标成 unexpected 比留在 cancelled 更准确
       [...ACTIVE_STATUSES, "cancelled"],
     );
   } catch (e) {
@@ -256,18 +299,24 @@ async function markIgnored(
     const fresh = await fetchOrderRow(Number(row.user_id), row.id);
     return { order: toOrderView(fresh), result: toStatus(fresh.status) };
   }
-  return { order: toOrderView(updated[0]), result: "ignored" };
+  return { order: toOrderView(updated[0]), result: "unexpected" };
 }
 
 /**
  * 确认一笔爱发电订单已支付并入账（checkAndCreditOrder / cancelOrder 共用）。
  *
  * **订单状态 + 加额度在一个 DB 事务里完成**（relay_afdian_credit_order）：
- *   - 事务内先 CAS（id + user_id + status in ('pending','expired','cancelled')）→ credited 并回填
+ *   - 事务内先 CAS（id + user_id + status in ('pending','cancelled')）→ credited 并回填
  *     out_trade_no / paid_amount / credited_usd / paid_at / raw；
  *   - 抢不到 CAS 说明别处已经处理过，函数返回真实状态，本次不加钱（幂等）；
  *   - CAS 成功后同一事务里加额度，任何一步失败整体回滚 → 用户重试是安全的，
  *     不会出现「加了一次钱但订单还是 pending」导致重复加钱的情况。
+ *
+ * 为什么 CAS 里含 **cancelled**（收口后这条更关键）：expired 并进 cancelled 之后，
+ * 「超时自动作废」和「用户点 × 作废」都是 cancelled，而这两种单都可能对应一笔真实付款
+ * （超时之后才付、关窗那一刻恰好付完）。CAS 含 cancelled 才能把钱认回来。
+ * 这条口径必须与 payOrders.canRecheck 和数据库函数保持一致，缺一边就是「页面允许补查、
+ * 后端 CAS 抢不到」，钱永远卡在 cancelled 里。
  * RPC 抛错（out_trade_no 唯一冲突 / user_not_found）直接向上抛：事务已回滚，
  * 接口回 500 让用户重试即可。
  *
@@ -284,11 +333,11 @@ async function creditPaidOrder(
   paidOrder: AfdianOrder,
 ): Promise<{ order: OrderView; result: OrderStatus }> {
   const paid = Number(paidOrder.total_amount);
-  // total_amount <= 0（兑换码抵扣 / 测试单 / 字段异常）不是真实入账，标 ignored
+  // total_amount <= 0（兑换码抵扣 / 测试单 / 字段异常）不是真实入账，标 unexpected
   if (!Number.isFinite(paid) || paid <= 0) {
-    const ignored = await markIgnored(row, paidOrder);
-    // markIgnored 也可能因为并发没抢到 CAS，这时返回本地真实状态（如已被别的请求 credited）
-    return { order: ignored.order, result: toStatus(ignored.result) };
+    const unexpected = await markUnexpected(row, paidOrder);
+    // markUnexpected 也可能因为并发没抢到 CAS，这时返回本地真实状态（如已被别的请求 credited）
+    return { order: unexpected.order, result: toStatus(unexpected.result) };
   }
 
   // 到账本金口径（2026-12-03 起）：按「实付 / 应付」比例折算目标本金。
@@ -338,9 +387,11 @@ async function creditPaidOrder(
   switch (result) {
     case "credited":
     case "cancelled":
-    case "expired":
-    case "ignored": {
-      // RPC 只返回结果字符串，重新读一次拿最新字段（到账金额、时间等）
+    case "pending":
+    case "unexpected": {
+      // RPC 只返回结果字符串，重新读一次拿最新字段（到账金额、时间等）。
+      // pending / cancelled / unexpected 都是「没抢到 CAS」时 RPC 回读的真实状态，
+      // 原样返回给调用方，由上层决定怎么展示（cancelled 仍可再补查）。
       const fresh = await fetchOrderRow(Number(row.user_id), row.id);
       return { order: toOrderView(fresh), result };
     }
@@ -425,28 +476,34 @@ export async function createOrder(
 }
 
 /**
- * 顺手把该账号超 24h 的 pending 单标成 expired。
+ * 顺手把该账号超 24h 的 pending 单标成 cancelled。
+ *
+ * **这是系统替用户做的取消**，不是另一种状态：用户没点 ×，直接把浏览器后台清了，
+ * 24 小时后自动作废——后果和主动取消完全一样（钱没来、单子作废）。
+ * 所以它写 cancelled，前端看到的就是「已取消」。（以前叫 expireStalePending / 写 expired，
+ * 2026-12-22 收口时改掉，理由见文件头。）
  *
  * 放在「读列表」时做（而不是单开 cron）：用户看订单页时才需要这份状态，
  * 而且 update ... where status='pending' and created_at < cutoff 是幂等的，
  * 两个请求同时跑也只有一个会改到，结果一样。
- * 失败只记日志：过期标记是展示优化，不能因为它把订单列表打成 500。
+ * 失败只记日志：自动取消是展示优化，不能因为它把订单列表打成 500。
  *
- * 注意 expired **不是终态**：用户付了款但过了 24h 才回来点「我已支付」，
- * 入账 RPC 仍允许从 expired / cancelled 补入账（见 creditPaidOrder / 迁移里的 CAS 条件）。
+ * 注意 cancelled **不是终态**：用户付了款但过了 24h 才回来点「我已支付」，
+ * 入账 RPC 仍允许从 cancelled 补入账（见 creditPaidOrder / 迁移里的 CAS 条件）。
+ * 这条是钱不丢的底线，改这里时不要以为「取消了就不用管了」。
  */
-async function expireStalePending(userId: number): Promise<void> {
+async function cancelStalePending(userId: number): Promise<void> {
   const cutoff = new Date(Date.now() - PENDING_TTL_MS).toISOString();
   try {
     const { error } = await adminClient()
       .from("relay_afdian_orders")
-      .update({ status: "expired" })
+      .update({ status: "cancelled" })
       .eq("user_id", userId)
       .eq("status", "pending")
       .lt("created_at", cutoff);
-    if (error) console.error("[orderStore] 标记过期订单失败:", error.message);
+    if (error) console.error("[orderStore] 自动取消超时订单失败:", error.message);
   } catch (e) {
-    console.error("[orderStore] 标记过期订单出错:", (e as Error).message);
+    console.error("[orderStore] 自动取消超时订单出错:", (e as Error).message);
   }
 }
 
@@ -455,7 +512,7 @@ export async function listOrders(
   userId: number,
   page: number,
 ): Promise<{ orders: OrderView[]; total: number }> {
-  await expireStalePending(userId);
+  await cancelStalePending(userId);
 
   const p = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
   const from = (p - 1) * ORDERS_PAGE_SIZE;
@@ -476,26 +533,30 @@ export async function listOrders(
 /**
  * 「我已支付」：查单确认后入账。
  *
- * 幂等：credited / ignored 直接返回当前状态，既不查单也不加钱。
- * pending / expired / cancelled **都继续查单**：
- *   - expired：用户可能 24h 后才回来点，过期只是展示态，查到已付仍要补入账；
- *   - cancelled：取消流程是「先查单（空）→ 再 CAS 标 cancelled」，两步之间用户
- *     恰好付款就会变成「取消单其实已付款」。这里允许从 cancelled 补入账
- *     （入账事务的 CAS 条件含 cancelled），竞态能自愈；重复入账仍由 out_trade_no
- *     唯一约束和事务内的状态 CAS 挡住。
+ * 幂等：credited / unexpected 直接返回当前状态，既不查单也不加钱。
+ * pending / cancelled **都继续查单**：
+ *   - pending：正常等待中的单，可能有付款了但还没点过；
+ *   - cancelled：这里**必须含**，是钱不丢的底线。取消的两种来路都会出现
+ *     「单子作废了但其实已经付过款」：
+ *       ① 取消流程是「先查单（空）→ 再 CAS 标 cancelled」，两步之间用户恰好付款；
+ *       ② 自动超时取消的单（24h 没付款），用户之后才回来付款。
+ *     所以允许从 cancelled 补入账（入账事务的 CAS 条件含 cancelled），竞态能自愈；
+ *     重复入账仍由 out_trade_no 唯一约束和事务内的状态 CAS 挡住。
+ *     ⚠️ 收窄这个集合等于吞掉已付的钱，改之前先读文件头「两条硬约束」。
+ *   - unexpected 不查：它是「系统没预期的状态，要人看」，重跑自动化结论不变，只会刷屏。
  */
 export async function checkAndCreditOrder(
   userId: number,
   orderId: number,
-): Promise<{ order: OrderView; result: "credited" | "pending" | "cancelled" | "expired" | "ignored" }> {
+): Promise<{ order: OrderView; result: OrderStatus }> {
   const row = await fetchOrderRow(userId, orderId);
-  if (row.status === "credited" || row.status === "ignored") {
-    // 已入账 / 已忽略：直接回真实状态，重复点击的常见路径
+  if (row.status === "credited" || row.status === "unexpected") {
+    // 已入账 / 异常单：直接回真实状态，重复点击的常见路径
     return { order: toOrderView(row), result: toStatus(row.status) };
   }
 
   // 按归户码翻页查已付款订单（见 findPaidByRemark）。查不到 = 还没付，
-  // 保持原状态让用户过会儿再点（cancelled 返回 cancelled，expired 返回 expired）。
+  // 保持原状态让用户过会儿再点（pending 返回 pending，cancelled 返回 cancelled）。
   const matched = await findPaidByRemark(row.remark);
   if (!matched) {
     return { order: toOrderView(row), result: toStatus(row.status) };
@@ -508,9 +569,10 @@ export async function checkAndCreditOrder(
  *
  * **先查单再取消**：用户可能付了款但还没点「我已支付」就来取消，
  * 这时直接标 cancelled 会把已付的钱吞掉。查到已支付就先走入账，返回 credited。
- * pending 和 expired 都适用（过期单同样可能已经付过款）。
- * 查不到才 CAS 标 cancelled（只从 pending/expired 抢）；
- * CAS 没抢到就重读返回真实状态。
+ * 只对 pending 生效——收口后 cancelled 就是「作废」这个终态本身，
+ * 再取消一次没有意义；其它状态（credited / unexpected）不是取消的语义。
+ * 查不到才 CAS 标 cancelled（只从 pending 抢）；
+ * CAS 没抢到就重读返回真实状态（可能与补查入账撞车，变成 credited）。
  *
  * 注意「查单空 → 用户恰好付款 → 标 cancelled」的窗口无法用单条 SQL 消掉，
  * 兜底是 checkAndCreditOrder 允许 cancelled 单再查单补入账（见上）。
@@ -520,7 +582,7 @@ export async function cancelOrder(
   orderId: number,
 ): Promise<{ order: OrderView; result: "cancelled" | "credited" | "not_available" }> {
   const row = await fetchOrderRow(userId, orderId);
-  if (row.status !== "pending" && row.status !== "expired") {
+  if (row.status !== "pending") {
     return {
       order: toOrderView(row),
       result: toStatus(row.status) === "credited" ? "credited" : "not_available",
@@ -560,11 +622,14 @@ export async function cancelOrder(
  *
  * 规则（用户确认过的口径）：
  *   - **已到账（credited）不能删**：那是对账依据，删了账单和额度对不上；
- *   - **已取消 / 过期 / 已忽略可以删**；
+ *   - **已取消（cancelled）/ 异常（unexpected）可以删**；
+ *     cancelled 含「用户点 ×」和「超时自动取消」两种来路——收口后同一种状态，
+ *     删除口径也随之统一，不用再为 expired 单独列一条；
  *   - **待支付（pending）删除 = 先取消、再删除**（未付款且未取消的单）；
- *   - **删之前一定先查单**：cancelled / expired / pending 都可能其实已经付过款
+ *   - **删之前一定先查单**：cancelled / pending 都可能其实已经付过款
  *     （晚付款、取消与查单的竞态），直接删记录会让这笔钱永远无法入账。
  *     查到已付款就先按正常路径入账（返回 credited），这张单就不能删了。
+ *     这条对 cancelled 尤其重要：取消单背后可能就躺着一笔真实付款。
  *
  * 删除用**带状态条件的 DELETE**（`status in (...)`）：从「取消」到「删除」之间
  * 如果被并发的查单入账了（状态变 credited），这条 DELETE 会删 0 行，改为返回
@@ -588,11 +653,11 @@ export async function deleteOrder(
     if (credited.result === "credited") {
       return { order: credited.order, result: "credited" };
     }
-    // 其余结果（ignored 等）：不是真入账，可以继续删
+    // 其余结果（unexpected 等）：不是真入账，可以继续删
   }
 
   // 未付款且还没取消：先取消再删（用户要求「删除就等于直接取消并删除」）
-  if (row.status === "pending" || row.status === "expired") {
+  if (row.status === "pending") {
     try {
       const updated = await casUpdateActive(row.id, { status: "cancelled" });
       if (updated.length === 0) {
@@ -613,7 +678,7 @@ export async function deleteOrder(
     .delete({ count: "exact" })
     .eq("id", row.id)
     .eq("user_id", userId)
-    .in("status", ["pending", "expired", "cancelled", "ignored"]);
+    .in("status", ["pending", "cancelled", "unexpected"]);
   if (error) throw new Error(`删除订单失败：${error.message}`);
   if (!count) {
     // 删除条件没命中 = 期间被并发入账（或已不存在），重读给真实状态

@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
  * 「我已支付」→ 主动查单并入账。
  *
  *   POST /api/pay/afdian/orders/<id>/check → { order, result }
- *   result: credited | pending | cancelled | expired | ignored
+ *   result: credited | pending | cancelled | unexpected
  *
  * 幂等由 orderStore.checkAndCreditOrder 保证（CAS 抢占 + quota 加额度），
  * 所以这里不需要防重复点击：用户连点、两个标签页同时点，都只会入账一次。

@@ -6,7 +6,9 @@
  * 这一层是**前端唯一面对的东西**，它错了用户看到的就是错的订单。四类断言：
  *
  *   1. **补查判定 = 爱发电口径**。`CAN_RECHECK_STATUSES` 必须包含 cancelled
- *      （用户 2026-12-10 明确要求的），且 credited / ignored 不能补查。
+ *      （用户 2026-12-10 明确要求的），且 credited / unexpected 不能补查。
+ *      状态 2026-12-10 收口成四态 `pending` / `credited` / `cancelled` / `unexpected`
+ *      （`expired` 并入 `cancelled`，`ignored` 改名 `unexpected`）。
  *      这条错了的后果是「用户点了没反应」或「点了重复动钱」。
  *   2. **跨渠道分页**。两表各自翻页再拼会重复/漏单，是这类合流最常见、
  *      也最难在线上发现（用户只看到「第 2 页有几笔见过」）。这里用合成的两表数据
@@ -250,21 +252,35 @@ beforeEach(() => {
 /* ================================================================== */
 
 describe("J. 补查判定：复用爱发电口径", () => {
-  it("J-1 pending / expired / cancelled 能补查；credited / ignored 不能", () => {
+  it("J-1 pending / cancelled 能补查；credited / unexpected 不能", () => {
     /*
      * 用户 2026-12-10 明确要求「补查要包括 cancel 的状态」。
      * cancelled 能补查的理由是取消流程有竞态（查单时还没付、取消后恰好付了），
      * 与 orderStore.checkAndCreditOrder 的注释同源。
+     *
+     * 2026-12-10 状态收口后：`expired` 已废除、并入 `cancelled`（「自动超时」和
+     * 「用户取消」在 Waffo 这条线上是同一件事——会话过期前收银台都还能付款，
+     * 所以两者都必须是**可补查**的 cancelled，不能有第二条超时态）；
+     * `ignored` 改名为 `unexpected`，语义也随之收窄成「异常、要人工看」，因此不可补查。
      */
     assert.equal(payOrders.canRecheck("pending"), true);
-    assert.equal(payOrders.canRecheck("expired"), true);
     assert.equal(payOrders.canRecheck("cancelled"), true, "cancelled 必须能补查（用户明确要求）");
     assert.equal(payOrders.canRecheck("credited"), false);
-    assert.equal(payOrders.canRecheck("ignored"), false);
+    assert.equal(payOrders.canRecheck("unexpected"), false, "unexpected 是异常态，补查救不回来，要人工处置");
   });
 
-  it("J-2 能补查的状态集合与常量逐项一致", () => {
-    assert.deepEqual([...payOrders.CAN_RECHECK_STATUSES].sort(), ["cancelled", "expired", "pending"]);
+  it("J-2 能补查的状态集合与常量逐项一致（四态收口后只有两个）", () => {
+    assert.deepEqual([...payOrders.CAN_RECHECK_STATUSES].sort(), ["cancelled", "pending"]);
+    /*
+     * 钉住四态的**全集**：状态类型少一个都会让页面 / 判定表悄悄漂移。
+     * 这条也顺手防「为了过 J-2 把常量改成三个值」——多出来的那个值这里对不上。
+     */
+    assert.deepEqual(Object.keys(payOrders.STATUS_LABELS).sort(), [
+      "cancelled",
+      "credited",
+      "pending",
+      "unexpected",
+    ]);
   });
 });
 
@@ -411,5 +427,38 @@ describe("M. 退款不冲减额度（当前口径）", () => {
      */
     assert.equal(wc.classifyEvent("refund.succeeded"), "recorded_only");
     assert.equal(wc.needsCreditAttempt("recorded_only"), false);
+  });
+});
+
+/* ================================================================== */
+/* N. Waffo 补查：id 与单号的换算                                     */
+/* ================================================================== */
+
+describe("N. Waffo 补查必须按 id 找单、再换单号（不能把 id 当单号查）", () => {
+  it("N-1 cancelled 的 Waffo 单用 **id** 调 recheckOrder 能找到单（不再 404）", async () => {
+    /*
+     * 🔒 回归钉：2026-12-10 复核抓到的真 bug。
+     *
+     * 上一版把 `getWaffoOrderByNo(userId, String(id))` 当成换算用——那是
+     * `.eq("order_no", ...)`，而 Waffo 单号恒为 `WAF-` + 16 位，`String(42)` 永远
+     * 匹配不上，于是**每一次 Waffo 补查都 404**。
+     *
+     * 为什么这条特别要紧：用户关掉付款弹窗（× = 取消）时，这笔单会被标成 cancelled，
+     * 而他可能刚付完款。此时「点『我已支付』补查」是唯一能把钱认回来的自助路径，
+     * 它 404 就等于「用户付了钱，只剩人工改库一条路」。
+     *
+     * 改法：先 `getOrder(userId, "waffo", id)` 按主键找到行，再拿行上的 orderNo 去补查。
+     * 这条测试用**同时有 id 和真实单号**的一行数据来钉：只要有人把 id 当单号查就会红。
+     */
+    payRows.length = 0;
+    payRows.push(waffoOrder({
+      id: 42,
+      order_no: "WAF-54E7RPNX82NTE4PR",
+      status: "cancelled",
+    }));
+
+    // 不能抛「订单不存在」——抛了就说明又是拿 "42" 去匹配 order_no
+    const r = await payOrders.recheckOrder(1, "waffo", 42);
+    assert.equal(r.order.orderNo, "WAF-54E7RPNX82NTE4PR", "取回来的必须是这一行，按 id 找到的");
   });
 });

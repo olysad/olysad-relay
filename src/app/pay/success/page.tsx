@@ -117,11 +117,12 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   function statusText(s) {
-    if (s === 'pending')   return '等待支付结果';
-    if (s === 'credited')  return '已到账';
-    if (s === 'cancelled') return '已取消';
-    if (s === 'expired')   return '已过期';
-    if (s === 'ignored')   return '未入账';
+    if (s === 'pending')    return '等待支付结果';
+    if (s === 'credited')   return '已到账';
+    if (s === 'cancelled')  return '已取消';
+    // 「异常」必须和 /orders 的状态徽章一字不差：同一个状态两个叫法，用户照着页
+    // 上的名字去问客服，客服在订单页上找不到。
+    if (s === 'unexpected') return '异常';
     return s || '未知';
   }
 
@@ -141,16 +142,28 @@ document.addEventListener('DOMContentLoaded', function () {
       els.desc.textContent = '额度已加到你的账号，可以开始使用了。';
       return true;
     }
-    if (o.status === 'cancelled' || o.status === 'expired') {
+    if (o.status === 'cancelled') {
+      /*
+       * ⚠️ 不能写「不会扣款，请重新下单」。
+       *
+       * 「已取消」是本地状态：用户关掉付款弹窗（右上角 ×）就会把这笔单标成取消，
+       * 而那时平台侧的付款可能**刚好已经成功**，入账通知还在重试窗口里没到。
+       * 此时怂恿用户「重新下单」，下一单会再付一次钱，两笔都会入账。
+       * 同理也不能断言没扣款——我们只是「还没收到到账通知」，不等于没付。
+       * 所以这里给的是「稍等会自动补认 + 去哪自助补查」，不是「再来一单」。
+       */
       setIcon('bad', '!');
-      els.title.textContent = '这笔订单没有完成支付';
-      els.desc.textContent = '订单已失效，不会扣款。需要充值请重新下单。';
+      els.title.textContent = '这笔订单已关闭';
+      els.desc.textContent = '如果你已经完成付款，额度通常会在几分钟内自动补到账；'
+        + '超过 10 分钟仍未到账，请到订单页点「我已支付」补查一次，不要重复下单付款。';
       return true;
     }
-    if (o.status === 'ignored') {
+    if (o.status === 'unexpected') {
+      // 异常 = 系统没预期的状态，Webhook 可能到了但数据库没收好。钱可能已经扣了，
+      // 所以这里**不能说「没扣款」**，只能把单号递出去让人工查。
       setIcon('bad', '!');
-      els.title.textContent = '这笔订单未入账';
-      els.desc.textContent = '订单状态异常，请联系客服并附上订单号。';
+      els.title.textContent = '这笔订单状态异常';
+      els.desc.textContent = '系统没能自动确认这笔订单的结果，请带上订单号联系客服核对，不要重复付款。';
       return true;
     }
     // pending：还在等 Webhook

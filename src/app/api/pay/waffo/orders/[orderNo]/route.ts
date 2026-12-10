@@ -17,11 +17,11 @@ export const dynamic = "force-dynamic";
  * 订单行 `status` 变成 `credited`）。所以成功页只做一件事：
  * 拿单号轮询这个接口，把**库里的真实状态**念给用户听。
  *
- * 返回的 `status` 就是库里那一列的五态，页面据此说：
- *   - `pending`   → 「等待支付结果，到账后自动开通」
- *   - `credited`  → 「已到账」
- *   - `cancelled` / `expired` → 「这笔订单已失效」
- *   - `ignored`   → 「这笔订单不入账（异常单）」
+ * 返回的 `status` 就是库里那一列的四态，页面据此说：
+ *   - `pending`    → 「等待支付结果，到账后自动开通」
+ *   - `credited`   → 「已到账」
+ *   - `cancelled`  → 「这笔订单已失效」
+ *   - `unexpected` → 「这笔订单异常，需联系客服」（状态定义见 docs/ref/schema.md）
  * 页面**不自己推断**任何东西，也不在 pending 时就恭喜用户。
  *
  * ## 归属
