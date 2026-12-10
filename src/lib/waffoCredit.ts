@@ -64,6 +64,7 @@
  */
 
 import { adminClient } from "./supabase";
+import { buildChargebackAlert, sendAlert } from "./notify";
 import type { WaffoEventEnvelope } from "./waffo";
 
 /* ================================================================== */
@@ -476,10 +477,72 @@ export async function processEventCredit(input: CreditContext): Promise<CreditOu
       console.error(`[waffo] 写入 recorded_only 失败：${(e as Error).message}`);
       return { state: "recorded_only", action: "retry", idempotent: false, note };
     }
+    /*
+     * 状态写成功之后才发告警。
+     *
+     * 顺序很重要：先落库再发信。反过来的话，发信成功而写库失败 → 对方重试 →
+     * 又发一遍，运营者会收到重复告警，还分不清哪次是真的。
+     *
+     * 只有 `chargeback.*` / `dispute.*` 才发：`refund.*` 是用户主动退款，
+     * 钱退回去是预期行为，没有「到期不响应就判输」的时限，不需要叫醒人。
+     * 这一支**不 await**，见 lib/notify.ts 文件头。
+     */
+    if (event.eventType.startsWith("chargeback.") || event.eventType.startsWith("dispute.")) {
+      void alertChargeback(event, environment);
+    }
     return { state: "recorded_only", action: "ok", idempotent: false, note };
   }
 
   return await creditOrderEvent(event, environment, row);
+}
+
+/**
+ * 拒付 / 争议的告警：把「需要人看」的时限类字段摘出来发信。
+ *
+ * **这个函数不抛异常、不 await**（调用方用 `void`）。发信的失败一律吞掉只打日志——
+ * 告警是旁路，绝不能因为「信没发出去」让 Webhook 回非 2xx、触发 Waffo 重推。
+ *
+ * 为什么要发：`deadline` 一过不响应，平台默认判输并**额外扣一笔拒付费**；
+ * `dispute.*` 的 `respondBy` 是监管响应时限，逾期是合规问题。这些时限现在只躺在
+ * `credit_note` 字符串里，没有任何人会看到——发信是让它们出现在人眼前的最快办法。
+ *
+ * 注意：**通知不等于申诉**。真处理还得去 Waffo 后台提交材料，这封信用处是「知道」。
+ */
+function alertChargeback(event: WaffoEventEnvelope, environment: "test" | "prod"): void {
+  try {
+    const d = event.data ?? {};
+    // 归户键与金额都从事件里取；拿不到照样发信，不能因为缺字段就不告警
+    const attribution = extractAttribution(d);
+    const orderNo = attribution?.value ?? "（事件里没有归户键）";
+
+    const cb = d.chargeback as Record<string, unknown> | undefined;
+    const dp = d.dispute as Record<string, unknown> | undefined;
+    const deadline = typeof cb?.deadline === "string" ? cb.deadline : null;
+    const respondBy = typeof dp?.respondBy === "string" ? dp.respondBy : null;
+
+    // 金额字段两套事件不一样：拒付用 chargedAmount，争议可能在 dispute.amount
+    const rawAmount = d.chargedAmount ?? dp?.amount ?? null;
+    const amountCny = (() => {
+      if (rawAmount == null) return null;
+      const n = typeof rawAmount === "string" ? Number(rawAmount) : Number(rawAmount);
+      return Number.isFinite(n) ? n : null;
+    })();
+
+    const { subject, text } = buildChargebackAlert({
+      eventType: event.eventType,
+      eventId: event.eventId,
+      orderNo,
+      amountCny,
+      deadline,
+      respondBy,
+      environment,
+    });
+
+    void sendAlert(subject, text);
+  } catch (e) {
+    // 拼正文就出错（字段形状不是预期的那样）：记下来，**不影响 Webhook 的响应**
+    console.error(`[waffo] 组装拒付告警失败（不影响入账）：${(e as Error).message}`);
+  }
 }
 
 /** 退款 / 拒付 / 争议的备注：把「需要人看」的时限类字段摘出来，进 credit_note 一眼可见 */

@@ -139,6 +139,25 @@ export const SETTING_KEYS = {
   waffoApiKeyTest: "waffo_api_key_test",
   /** 出站 API 私钥 · Production 环境。**加密存储**——拿到它能替商户签单 */
   waffoApiKeyProd: "waffo_api_key_prod",
+  /*
+   * ---- 告警邮件（2026-12-10，拒付提醒）----
+   *
+   * 用途：Waffo 推来 `chargeback.*` / `dispute.*` 时发信提醒运营者。
+   * 这几项**全部可选**：一个都没配 = 整个告警通道关闭，
+   * 主流程（收 webhook、入账）**完全不受影响**。
+   */
+  /** SMTP 服务器主机名。阿里企业邮箱是 `smtp.mxhichina.com`（不是 `smtp.aliyun.com`） */
+  mailSmtpHost: "mail_smtp_host",
+  /** SMTP 端口。只支持 465（隐式 TLS），见 lib/smtp.ts 文件头 */
+  mailSmtpPort: "mail_smtp_port",
+  /** SMTP 登录名（完整邮箱地址，如 `note@example.com`）。明码：不是秘密 */
+  mailSmtpUser: "mail_smtp_user",
+  /** SMTP 登录密码。**加密存储**——拿到了就能拿这个邮箱发任意信 */
+  mailSmtpPass: "mail_smtp_pass",
+  /** 发件人地址，省略则用 `mailSmtpUser` */
+  mailFrom: "mail_from",
+  /** 收件人，多个用逗号分隔。**告警发到这里**，建议是运营者的个人邮箱而不是客服信箱 */
+  mailTo: "mail_to",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -186,6 +205,11 @@ const SECRET_KEYS = new Set<string>([
    */
   SETTING_KEYS.waffoApiKeyTest,
   SETTING_KEYS.waffoApiKeyProd,
+  /*
+   * SMTP 密码（2026-12-10）。拿到它就能用这个邮箱发任意信——
+   * 包括冒用客服信箱给用户发钓鱼邮件。必须密文。
+   */
+  SETTING_KEYS.mailSmtpPass,
 ]);
 
 /* ---------------- 加密 ---------------- */
@@ -846,6 +870,26 @@ export interface SettingsSummary {
    */
   r2: R2SettingsView;
   /**
+   * 告警邮件（2026-12-10，拒付提醒）。后台「告警邮件」卡片用它回显。
+   *
+   * 密码只有打码预览（`SecretView`），明文永远不出后端——
+   * 拿到它就能用这个邮箱发任意信，包括冒用客服信箱。
+   *
+   * `configured` 是四样齐全的判定（主机 / 登录名 / 密码 / 收件人），
+   * 跟 `lib/notify.ts` 的 `loadMailConfig()` **同一个口径**：
+   * 后台显示「已配齐」而实际发不出去，是最难查的那种不一致。
+   */
+  mail: {
+    smtp_host: string | null;
+    smtp_port: string | null;
+    smtp_user: string | null;
+    smtp_pass: SecretView;
+    from: string | null;
+    to: string | null;
+    /** 四样齐不齐。false = 告警通道关闭，Webhook 照常工作只是不发信 */
+    configured: boolean;
+  };
+  /**
    * Waffo webhook 验签公钥的配置状态（2026-12-10 拆成两把，见 SETTING_KEYS）。
    *
    * **只有布尔，两把公钥连同打码预览都不给**：公钥本身不是秘密，但这里的目的只是
@@ -966,6 +1010,18 @@ export async function settingsSummary(): Promise<SettingsSummary> {
    */
   const waffoChannelRaw = (await getSetting(SETTING_KEYS.waffoChannelMode))?.trim() || null;
   const waffoEnvRaw = (await getSetting(SETTING_KEYS.waffoEnvironment))?.trim() || null;
+  /*
+   * 告警邮件：四项**先各读一次**再判齐，而不是先判齐再各读一次——
+   * 两次读之间万一有人保存了配置，会出现「判齐了但回显是空」这种自相矛盾的响应。
+   */
+  const mailHost = (await getSetting(SETTING_KEYS.mailSmtpHost))?.trim() || null;
+  const mailPort = (await getSetting(SETTING_KEYS.mailSmtpPort))?.trim() || null;
+  const mailUser = (await getSetting(SETTING_KEYS.mailSmtpUser))?.trim() || null;
+  const mailFrom = (await getSetting(SETTING_KEYS.mailFrom))?.trim() || null;
+  const mailTo = (await getSetting(SETTING_KEYS.mailTo))?.trim() || null;
+  const mailPass = await secretView(SETTING_KEYS.mailSmtpPass);
+  // 与 loadMailConfig() 同口径：主机 / 登录名 / 密码 / 收件人 四样齐全才算配好
+  const mailConfigured = Boolean(mailHost && mailUser && mailPass.configured && mailTo);
   // 就绪判定复用 getWaffoReadiness：保证「后台显示配齐了」和「下单能不能过」是同一个口径
   const waffoReady = await getWaffoReadiness();
   return {
@@ -1013,6 +1069,19 @@ export async function settingsSummary(): Promise<SettingsSummary> {
         ready: { test: waffoReady.test, prod: waffoReady.prod },
         missing: waffoReady.missing,
       },
+    },
+    /*
+     * 告警邮件：明码项完整回显（管理员要核对配置对不对），密码只给打码预览。
+     * `configured` 与 `loadMailConfig()` 用同一套判据，见 notify.ts。
+     */
+    mail: {
+      smtp_host: mailHost,
+      smtp_port: mailPort,
+      smtp_user: mailUser,
+      smtp_pass: mailPass,
+      from: mailFrom,
+      to: mailTo,
+      configured: mailConfigured,
     },
   };
 }

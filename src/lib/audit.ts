@@ -64,6 +64,14 @@ export type AuditAction =
    */
   | "waffo.orders_reconciled"
   /**
+   * 管理员点了一次「发送测试邮件」（2026-12-10，拒付告警）。
+   *
+   * 发信是**对外产生副作用**的动作，谁点的、发没发成都要留痕。
+   * detail 只记「成功/失败 + 收件人数」，**不记收件人地址以外的内容**，
+   * 更不记 SMTP 密码。
+   */
+  | "admin.mail_test"
+  /**
    * 用户删自己的网页对话。**硬删**（2026-12-05 用户拍板），删了没有转储。
    * 记这条是因为「用户索要删除权」时服务端要能自证删过——
    * 审计表只记「谁在什么时候删了哪个会话」，**不记对话内容**。
@@ -102,6 +110,7 @@ export const AUDIT_ACTIONS: readonly AuditAction[] = [
   "waffo.order_cancelled",
   "waffo.order_deleted",
   "waffo.orders_reconciled",
+  "admin.mail_test",
   "chat.delete",
 ];
 

@@ -60,6 +60,16 @@
 | `waffo_merchant_id` / `waffo_store_id` | — | 商户号 `MER_…` / 店铺号 `STO_…`。**两环境相同**，不按环境分 |
 | `waffo_product_id_test` / `waffo_product_id_prod` | — | 建会话挂靠的一次性商品 `PROD_…`。**两环境不同，别填反**——填反等于拿测试商品收真钱 |
 | `waffo_api_key_test` / `waffo_api_key_prod` | ✅ | 建会话用的**私钥**，两环境各一把。走加密存储那套，后台只回打码预览 |
+| `mail_smtp_host` | — | 告警邮件的 SMTP 主机。阿里企业邮箱是 `smtp.mxhichina.com`（**不是** `smtp.aliyun.com`，那个不认企业账号） |
+| `mail_smtp_port` | — | SMTP 端口，默认 465。**只支持 465**（隐式 TLS），见 `lib/smtp.ts` |
+| `mail_smtp_user` | — | SMTP 登录名，通常是完整邮箱地址 |
+| `mail_smtp_pass` | ✅ | SMTP 登录密码。**加密存储**——拿到它就能用这个邮箱发任意信，包括冒用客服信箱。⚠️ 阿里企业邮箱**没有授权码**，登录密码就是发信密码 |
+| `mail_from` | — | 发件人地址，省略则用 `mail_smtp_user`。**必须与登录账号一致**，否则阿里报 553 |
+| `mail_to` | — | 告警收件人，多个用逗号分隔。建议填运营者个人邮箱，别用客服信箱（内部告警会把客服收件箱搞乱） |
+
+**告警邮件「配齐」判定**：`mail_smtp_host` / `mail_smtp_user` / `mail_smtp_pass` / `mail_to`
+四项都非空才算配了。**不配 = 整个告警通道关闭，Webhook 照常工作**（`notify.ts` 里
+`loadMailConfig()` 返回 null 时静默跳过，不算错误）。
 
 **R2 的「配齐」判定**：`account_id` / `bucket` / `endpoint` / `access_key_id` / `secret_key`
 五项都非空才算配了（fail-closed，和 `statsEnabled()` 同款）。

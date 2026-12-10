@@ -805,6 +805,70 @@ function AdminView({ username }: { username: string }) {
           </p>
         </section>
 
+        {/* ===== 告警邮件（2026-12-10，拒付提醒）=====
+            用途：Waffo 推来 chargeback.* / dispute.* 时给运营者发一封提醒信。
+            这些事件有时限（拒付 deadline 逾期判输并加收拒付费、争议 respondBy 是监管时限），
+            而时限现在只躺在 credit_note 字符串里没人看——发信是让它出现在人眼前的最快办法。
+
+            数据在 GET /api/admin/settings 的 settings.mail；密码只回打码预览。
+            「测试发信」走独立端点 POST /api/admin/mail/test：它**真的发一封**出去，
+            这是验证 Vercel 能不能连 SMTP 的唯一手段（本机能发不代表线上能发）。
+            渲染与提交见 pageScript.ts 的 renderMail() / 绑定逻辑。 */}
+        <section>
+          <div className="billhead">
+            <h2>告警邮件</h2>
+            <span id="mail-state" className="dim"></span>
+          </div>
+
+          <p className="note">
+            拒付 / 争议事件会发一封提醒信到这里。<b>不配也不影响收款</b>，只是来了拒付没人知道。
+            阿里企业邮箱的主机是 <code>smtp.mxhichina.com</code>——
+            填成 <code>smtp.aliyun.com</code> 会一直认证失败（那个是个人邮箱的地址，不认企业账号）。
+            密码填<b>登录密码</b>，阿里企业邮箱没有「授权码」这回事。
+          </p>
+
+          <div className="grid2">
+            <div className="field">
+              <label htmlFor="mail-host">SMTP 主机</label>
+              <input id="mail-host" type="text" autoComplete="off" placeholder="smtp.mxhichina.com" />
+            </div>
+            <div className="field">
+              <label htmlFor="mail-port">端口</label>
+              <input id="mail-port" type="text" autoComplete="off" placeholder="465" />
+            </div>
+            <div className="field">
+              <label htmlFor="mail-user">登录名</label>
+              <input id="mail-user" type="text" autoComplete="off" placeholder="note@example.com" />
+            </div>
+            <div className="field">
+              <label htmlFor="mail-pass">密码</label>
+              <input id="mail-pass" type="password" autoComplete="new-password" placeholder="留空表示不修改" />
+            </div>
+            <div className="field">
+              <label htmlFor="mail-from">发件人（可留空，默认用登录名）</label>
+              <input id="mail-from" type="text" autoComplete="off" placeholder="note@example.com" />
+            </div>
+            <div className="field">
+              <label htmlFor="mail-to">收件人（多个用逗号分隔）</label>
+              <input id="mail-to" type="text" autoComplete="off" placeholder="you@example.com" />
+            </div>
+          </div>
+
+          <div className="acts">
+            <button id="mail-save" className="primary" type="button">保存</button>
+            <button id="mail-test" className="ghost" type="button">发送测试邮件</button>
+          </div>
+
+          <p className="hint" id="mail-test-result"></p>
+
+          <p className="note">
+            密码只显示「已配置」，<b>不会回显</b>。要换就填新的，留空表示不改。
+            「发送测试邮件」<b>会真的发一封信出去</b>（限 5 次/分钟），
+            收到就说明通道可用——这也是验证线上能不能发信的唯一办法。
+            保存和测试都会记审计（测试只记成功与否和收件人数）。
+          </p>
+        </section>
+
         {/* ===== Waffo 验签公钥（2026-12-10 加界面）=====
             Waffo 的 webhook 用平台公钥签，本站验签。这个键组原先**只有接口、
             没有界面**（管理员只能手打 curl），拆成两把之后补上表单。

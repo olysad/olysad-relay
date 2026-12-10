@@ -865,3 +865,25 @@ check-runs 里只看到 Actions——这三个「没有」全都是**查错了�
 DKIM 也有一条 `default._domainkey`——所以「DNS 配齐了就不会进垃圾箱」是错的，新域名没有发信历史
 本身就会被判保守，**内容是纯文本短邮件更糟**。这一条**没有根治**（用户选择给收件箱加白名单），
 换收件人或发信量大时还会复发。
+
+**构造函数参数属性会让整个模块在测试里加载失败（2026-12-10 真实踩过）**。写最小 SMTP 客户端时
+用了 `constructor(private socket: tls.TLSSocket)` 这种 TS 参数属性写法，`tsc --noEmit` **完全通过**，
+但一跑测试就报：
+
+```
+SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]:
+TypeScript parameter property is not supported in strip-only mode
+```
+
+原因是测试跑在 Node 的 **strip-only 类型剥离**上（`--experimental-strip-types`），
+它只删类型、不做任何转译，**遇到需要生成代码的语法就拒绝加载整个模块**。
+`tsc` 不模拟这个限制，所以类型检查绿了不代表测试能跑。
+
+**判据**：strip-only 只接受「删掉就能变回 JS」的语法。参数属性（`constructor(private x)`）、
+`enum`、`namespace`、装饰器都要生成额外代码 → **一律不能用**。
+改成显式声明字段再在构造函数里赋值即可。
+
+**这条和「tsc 绿但运行时炸」是同一类坑**：类型检查不是运行时的保证。
+这个项目里同类问题还有个更常见的形态——`pageScript.ts` 是字符串，`tsc` 根本看不了里面的内容，
+所以它靠 `tests/admin-dom-contract.test.ts` 做 id 对齐。**新增前端脚本 / 服务端模块时，
+别只看 typecheck，要把对应测试跑一遍。**

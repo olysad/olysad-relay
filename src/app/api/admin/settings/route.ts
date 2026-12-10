@@ -424,6 +424,16 @@ export async function POST(req: NextRequest) {
     waffo_product_id_prod?: unknown;
     waffo_api_key_test?: unknown;
     waffo_api_key_prod?: unknown;
+    /**
+     * 告警邮件（2026-12-10，拒付提醒）。**不传 = 不动，空串 / null = 清除**。
+     * `mail_smtp_pass` 加密落库，**只进不出**，响应里只有打码预览。
+     */
+    mail_smtp_host?: unknown;
+    mail_smtp_port?: unknown;
+    mail_smtp_user?: unknown;
+    mail_smtp_pass?: unknown;
+    mail_from?: unknown;
+    mail_to?: unknown;
   };
   try {
     body = await req.json();
@@ -1035,6 +1045,79 @@ export async function POST(req: NextRequest) {
       })(),
     );
     changedFields.push("web_models");
+  }
+
+  /*
+   * ── 告警邮件（2026-12-10，拒付提醒）───────────────────────────────
+   *
+   * 六个字段：mail_smtp_host / mail_smtp_port / mail_smtp_user /
+   * mail_smtp_pass / mail_from / mail_to。
+   * 语义跟其它字段一致：**不传 = 不动，空串 / null = 清除这一项**。
+   *
+   * **这里只校验「形状」，不验证「能不能发出去」**——后者要真连一次 SMTP，
+   * 那是 POST /api/admin/mail/test 的职责，不是保存按钮该干的
+   * （和 R2 的「保存」与「测试连接」分开是同一个道理）。
+   *
+   * 但形状要管：端口写错、主机名带空格，症状是「保存成功但永远发不出信」，
+   * 而告警信本来就是「不来才知道坏了」的那种功能，等发现时已经错过拒付时限。
+   */
+  if (
+    body.mail_smtp_host !== undefined ||
+    body.mail_smtp_port !== undefined ||
+    body.mail_smtp_user !== undefined ||
+    body.mail_smtp_pass !== undefined ||
+    body.mail_from !== undefined ||
+    body.mail_to !== undefined
+  ) {
+    const MAIL_FIELDS = {
+      mail_smtp_host: SETTING_KEYS.mailSmtpHost,
+      mail_smtp_port: SETTING_KEYS.mailSmtpPort,
+      mail_smtp_user: SETTING_KEYS.mailSmtpUser,
+      mail_smtp_pass: SETTING_KEYS.mailSmtpPass,
+      mail_from: SETTING_KEYS.mailFrom,
+      mail_to: SETTING_KEYS.mailTo,
+    } as const;
+
+    for (const [field, key] of Object.entries(MAIL_FIELDS) as [
+      keyof typeof MAIL_FIELDS,
+      string,
+    ][]) {
+      const raw = body[field];
+      if (raw === undefined) continue;
+      if (raw !== null && typeof raw !== "string") return badRequest(`${field} 必须是字符串`);
+      const v = raw === null ? "" : raw.trim();
+
+      /*
+       * 密码**不许 trim 之后就当真**：这个项目踩过一次真坑——密码结尾是 `;/`，
+       * 存进 ini 时被当注释吃掉，认证一直 526。这里 trim 只为去掉粘贴带来的首尾空白，
+       * 去掉之后如果中间还有空白，说明是复制时混进来的，直接拒绝比存进去更安全
+       * （SMTP 登录名 / 密码带空格几乎都是粘贴事故）。
+       */
+      if (field === "mail_smtp_pass" && v && /\s/.test(v)) {
+        return badRequest("mail_smtp_pass 不能包含空白字符（请检查是否复制时带进了空格或换行）");
+      }
+      if (field === "mail_smtp_host" && v && (/\s/.test(v) || v.includes("://"))) {
+        return badRequest("mail_smtp_host 只填主机名，不要带协议和空格（阿里企业邮箱是 smtp.mxhichina.com）");
+      }
+      if (field === "mail_smtp_port" && v) {
+        const port = Number(v);
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+          return badRequest("mail_smtp_port 必须是 1–65535 的整数");
+        }
+      }
+      if ((field === "mail_from" || field === "mail_smtp_user") && v && !/^[^\s@]+@[^\s@]+$/.test(v)) {
+        return badRequest(`${field} 不是合法邮箱地址`);
+      }
+      if (field === "mail_to" && v) {
+        const list = v.split(/[,;，；\s]+/).map((s) => s.trim()).filter(Boolean);
+        if (list.length === 0) return badRequest("mail_to 至少要有一个收件人");
+        const bad = list.find((a) => !/^[^\s@]+@[^\s@]+$/.test(a));
+        if (bad) return badRequest(`mail_to 里有不合法的地址：${bad}`);
+      }
+
+      tasks.push(setSetting(key, v || null));
+      changedFields.push(field);
+    }
   }
 
   if (!tasks.length) return badRequest("没有要改的设置");

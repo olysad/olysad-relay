@@ -77,6 +77,10 @@ function renderStatus() {
   // syncInput=true：加载时把生效值填进输入框；之后保存完也重填一遍（值就是库里的值）
   renderR2(true);
 
+  // 告警邮件（网站设置 Tab，2026-12-10 加）。密码永远留空（回显不了明文），
+  // 其余五项回显生效值；mailBaseline 在这里建立，保存时据此判断「改了什么」。
+  renderMail();
+
   // 网页对话模型白名单（网站设置 Tab，2026-12-05 加）。
   // 注意它在 last 顶层，不在 last.settings 里（见 lib/modelWhitelist.ts 的依赖方向说明）。
   // syncInput=true：只在加载时把名单写进文本框，之后的保存 / 刷新不覆盖管理员的编辑。
@@ -3076,6 +3080,164 @@ async function testR2() {
   }
 }
 
+/* ================= 告警邮件（2026-12-10） ================= */
+/*
+ * 拒付 / 争议事件发信提醒运营者。三个操作：
+ *   renderMail() —— 回显配置（密码只有「已配置」状态，永远不回显）
+ *   saveMail()   —— 提交六个字段，**只提交改动过的**
+ *   testMail()   —— 调 POST /api/admin/mail/test，**真的发一封出去**
+ *
+ * ## 为什么「测试发信」一定要有
+ *
+ * 告警邮件有一个本地永远验证不了的环节：**Vercel 的出网 IP 能不能连阿里企业邮箱**。
+ * 本机能发不代表线上能发。没有这个按钮，唯一的验证办法是「等真来一笔拒付」，
+ * 那时候钱已经悬着了。有了它，管理员部署完点一下就知道通不通。
+ *
+ * ## 文案里的两个坑要写进提示
+ *
+ *   1. 主机必须是 smtp.mxhichina.com（填 smtp.aliyun.com 会一直 526 认证失败）；
+ *   2. 密码是登录密码，阿里企业邮箱没有「授权码」这回事。
+ * 这两个坑都是真踩过的，写在这里是为了让管理员少走一遍。
+ */
+
+/**
+ * 当前的生效值，用来判断「哪个字段改动过」。
+ *
+ * 为什么要比对：留空 = 不修改（密码框尤其重要——它回显不了明文，
+ * 每次都提交空串会把已存的密码清掉）。只有真改了才提交。
+ */
+let mailBaseline = null;
+
+/** 把 settings.mail 回显到表单 */
+function renderMail() {
+  const el = $('mail-state');
+  if (!el) return;
+  const s = (last && last.settings) || {};
+  const m = s.mail || {};
+
+  el.innerHTML = m.configured
+    ? '<span class="badge ok-badge">已配置</span>'
+    : '<span class="badge off-badge">未配置</span><span class="dim">拒付来了不会通知你</span>' +
+      '<span class="dim">· 密码：</span>' +
+      (m.smtp_pass && m.smtp_pass.configured
+        ? '<span class="badge ok-badge">已配置</span>'
+        : '<span class="badge off-badge">未配置</span>');
+
+  const host = $('mail-host');
+  if (host) host.value = m.smtp_host || '';
+  const port = $('mail-port');
+  if (port) port.value = m.smtp_port || '';
+  const user = $('mail-user');
+  if (user) user.value = m.smtp_user || '';
+  const from = $('mail-from');
+  if (from) from.value = m.from || '';
+  const to = $('mail-to');
+  if (to) to.value = m.to || '';
+  // 密码框永远留空：回显不了明文，留空 = 不改
+  const pass = $('mail-pass');
+  if (pass) pass.value = '';
+
+  mailBaseline = {
+    host: m.smtp_host || '',
+    port: m.smtp_port || '',
+    user: m.smtp_user || '',
+    from: m.from || '',
+    to: m.to || '',
+  };
+}
+
+/** 保存六个字段（只提交改动过的） */
+async function saveMail() {
+  const body = {};
+  const v = (id) => { const e = $(id); return e ? String(e.value).trim() : ''; };
+
+  const host = v('mail-host');
+  if (host !== mailBaseline.host) body.mail_smtp_host = host;
+  const port = v('mail-port');
+  if (port !== mailBaseline.port) body.mail_smtp_port = port;
+  const user = v('mail-user');
+  if (user !== mailBaseline.user) body.mail_smtp_user = user;
+  const from = v('mail-from');
+  if (from !== mailBaseline.from) body.mail_from = from;
+  const to = v('mail-to');
+  if (to !== mailBaseline.to) body.mail_to = to;
+  // 密码：填了才提交，留空 = 不改
+  const pass = v('mail-pass');
+  if (pass) body.mail_smtp_pass = pass;
+
+  if (!Object.keys(body).length) {
+    tip('没有改动。密码框留空表示不修改。', 'info');
+    return;
+  }
+
+  const btn = $('mail-save');
+  if (btn) btn.disabled = true;
+  tip('保存中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderMail();
+    const m = (last && last.settings && last.settings.mail) || {};
+    tip(m.configured
+      ? '告警邮件配置已保存，点「发送测试邮件」确认能不能真发出去。'
+      : '已保存，但还没配齐（需要：主机 / 登录名 / 密码 / 收件人），告警仍然不会发。',
+      m.configured ? 'ok' : 'info');
+  } catch {
+    tip('保存失败：网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 真的发一封测试信——这是验证线上能不能发信的唯一办法 */
+async function testMail() {
+  const btn = $('mail-test');
+  const out = $('mail-test-result');
+  if (out) out.textContent = '';
+  if (btn) btn.disabled = true;
+  tip('正在发送测试邮件…', 'info');
+  try {
+    const res = await fetch('/api/admin/mail/test', { method: 'POST' });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (res.status === 429) { tip('点得太频繁了，等一分钟再试。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      const msg = '测试失败：' + (e.error || res.status);
+      if (out) out.textContent = msg;
+      tip(msg, 'err');
+      return;
+    }
+    const d = await res.json().catch(function () { return {}; });
+    if (d.ok) {
+      const to = (d.to || []).join(', ');
+      if (out) out.textContent = '✓ 已发出，请去 ' + to + ' 查看（注意垃圾箱）。';
+      tip('测试邮件已发送至 ' + to, 'ok');
+    } else {
+      // 失败一律 200 + {ok:false, error}：这里拿到的是「检测结果」不是异常
+      const msg = '发送失败：' + (d.error || '未知错误');
+      if (out) out.textContent = msg;
+      tip(msg, 'err');
+    }
+  } catch {
+    if (out) out.textContent = '请求失败：网络错误';
+    tip('请求失败：网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ================= 上游账单 ================= */
 /*
  * 2026-12 从 /dashboard 整体搬过来。接口 /api/billing 现在也只剩管理员能调，
@@ -4177,6 +4339,18 @@ function init() {
         }
       });
     }
+  });
+
+  /* ---- 告警邮件（2026-12-10 加）----
+   * 六个字段共用一个「保存」，因为它们是一组配置（发一封信用得到全部六样），
+   * 不像 Waffo 两把公钥那样各自独立。
+   * 回车 = 保存；密码框也一样（它不是多行框，不存在 PEM 那种换行问题）。 */
+  $('mail-save').addEventListener('click', saveMail);
+  $('mail-test').addEventListener('click', testMail);
+  ['mail-host', 'mail-port', 'mail-user', 'mail-pass', 'mail-from', 'mail-to'].forEach((id) => {
+    $(id).addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveMail(); }
+    });
   });
 
   /* ---- 请求头 ---- */
