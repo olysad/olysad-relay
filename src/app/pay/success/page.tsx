@@ -152,10 +152,14 @@ const script = `
     setIcon('bad', '!');
     els.title.textContent = title;
     els.desc.textContent = desc;
+    // 停掉轮询：终态之后每 3 秒再打一次既无意义、又会把限流桶打满，
+    // 而且覆盖掉已经写好的文案（2026-12-10 实测「一直转圈」的直接原因之一）
+    if (timer) { clearInterval(timer); timer = null; }
   }
 
   if (!RE.test(orderNo)) {
-    fatal('没有找到订单信息', '请到「我的订单」查看充值记录。如果是刚付完款，刷新一下订单列表即可。');
+    // 没有单号就一定查不到：直接说清，不进入轮询（不然要空转 2 分钟）
+    fatal('没有拿到订单号', '付完款后请回到「我的订单」查看充值记录；如果刚付完款，刷新一下订单列表即可。');
     return;
   }
 
@@ -186,9 +190,16 @@ const script = `
         els.title.textContent = '还在确认到账';
         els.desc.textContent = '支付平台确认得比平时久。可以先去做别的，到账后额度会自动加上；也可以到「我的订单」查看。';
       }
-    }).catch(function () {
-      // 网络抖动不打断轮询、也不吓用户：下一轮会重试
-      els.desc.textContent = '正在重试确认…（网络有点慢）';
+    }).catch(function (e) {
+      // 网络抖动不打断轮询：下一轮会重试。
+      // 但**限流 / 服务端错误**不能一直重试下去——以前全落进这里，用户看到的是
+      // 「正在重试确认…（网络有点慢）」，转圈永远不停、还把原因说错了。
+      var msg = String((e && e.message) || '');
+      if (msg === 'HTTP 429' || /^HTTP 5\d\d$/.test(msg)) {
+        fatal('暂时查不到结果', '查询太频繁或服务暂时异常。请稍后到「我的订单」查看——到账后额度会自动加上。');
+      } else {
+        els.desc.textContent = '正在重试确认…（网络有点慢）';
+      }
     });
   }
 
@@ -201,10 +212,27 @@ const script = `
 })();
 `;
 
-export default async function PaySuccessPage() {
+export default async function PaySuccessPage({
+  searchParams,
+}: {
+  // Next 15：searchParams 是 Promise
+  searchParams: Promise<{ order_no?: string }>;
+}) {
   const me = await requireUser();
-  // 未登录先跳登录：这一页要查「我自己的订单」，没有身份就查不了
-  if (!me) redirect("/login?next=%2Fpay%2Fsuccess");
+  // 未登录先跳登录：这一页要查「我自己的订单」，没有身份就查不了。
+  //
+  // ⚠️ `next` 必须**带上原样的查询串**（`?order_no=`），不能只写路径。
+  // 2026-12-10 实测：付完款从收银台跳回来时，如果会话恰好没带上（新标签页、
+  // cookie 还没同步），会被 307 到 /login；以前这里写死 `next=%2Fpay%2Fsuccess`，
+  // 登录完回到的是**没有单号**的这一页——页面拿不到单号就一直在「正在确认」转圈，
+  // 直到 2 分钟超时才换文案。钱其实早就入账了，用户却以为卡住了。
+  // 登录页的 `safeNext()` 只做「站内路径」校验，查询串会原样保留。
+  if (!me) {
+    const { order_no } = await searchParams;
+    const no = (order_no ?? "").trim();
+    const next = no ? `/pay/success?order_no=${encodeURIComponent(no)}` : "/pay/success";
+    redirect("/login?next=" + encodeURIComponent(next));
+  }
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: css }} />

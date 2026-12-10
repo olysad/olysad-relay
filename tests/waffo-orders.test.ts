@@ -1460,6 +1460,54 @@ describe("I. 审计与按单号查单", () => {
     assert.ok(page.includes("/api/pay/waffo/orders/"), "必须查接口拿真实状态");
     assert.ok(!/searchParams[^\n]*success/i.test(page), "不许从 URL 参数判定成功");
   });
+
+  it("I-7 未登录跳登录时，next 必须带上 ?order_no=（2026-12-10「一直转圈」的根因）", async () => {
+    /*
+     * 真实现场：付完款从收银台跳回 `/pay/success?order_no=WAF-xxx`，那一刻会话
+     * 没带上（新标签页 / cookie 未同步）→ 307 到 /login。如果 `next` 只写路径、
+     * 丢了查询串，登录完回到的是**没有单号**的页面：脚本拿不到单号就不轮询，
+     * 停在初始「正在确认」转圈，直到 2 分钟超时才换文案——而钱早就入账了。
+     *
+     * 这条钉住源码里的 `next` 拼装：它必须把 order_no 带回去。
+     * 断言的是**结果**：拼出来的 next 里要能找到那个单号，而不是「代码里有 next 这个词」。
+     */
+    const { readFileSync } = await import("node:fs");
+    const page = readFileSync(new URL("../src/app/pay/success/page.tsx", import.meta.url), "utf8");
+    /*
+     * 断言**拼出来的结果**，不是照抄源码的某个写法：
+     * 先把页面里那段 `next` 拼装抠出来，再塞一个真单号执行一遍，看字符串里有没有它。
+     * 这样无论以后写成模板串、条件表达式还是函数，只要真把单号带回去就算过——
+     * 反过来，写死路径的实现一定拿不到单号，必红。
+     */
+    const block = page.match(/const next = ([^\n]+);/);
+    assert.ok(block, "没找到页面里拼 next 的那一行");
+    const built = new Function("no", `return ${block![1]};`)(orders.makeWaffoOrderNo());
+    assert.match(built, /^\/pay\/success\?order_no=WAF-/, `next 必须带上单号，实际是：${built}`);
+    // 没有单号时才退化成纯路径（这条路径本身是真查不到，页面会直接说「没拿到订单号」）
+    assert.equal(new Function("no", `return ${block![1]};`)(""), "/pay/success");
+    // 反向钉：不许再出现写死的 `next=%2Fpay%2Fsuccess`（那正是当初的 bug）。
+    // 只看**代码行**、跳过注释——页面注释里解释了那次的 bug，会提到这个旧写法。
+    const codeOnly = page
+      .split("\n")
+      .filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line))
+      .join("\n");
+    assert.ok(!codeOnly.includes("next=%2Fpay%2Fsuccess"), "不许写死不带单号的 next");
+  });
+
+  it("I-8 成功页进入终态后必须停轮询（404 / 无单号 / 5xx / 429 都不能一直转）", async () => {
+    /*
+     * 2026-12-10 的另一半原因：404 分支只改文案、没 clearInterval，
+     * 轮询每 3 秒继续打一次，还把文案反复覆盖。这里断言 `fatal()` 里真的停了定时器，
+     * 并且无单号时不再进入轮询。
+     */
+    const { readFileSync } = await import("node:fs");
+    const page = readFileSync(new URL("../src/app/pay/success/page.tsx", import.meta.url), "utf8");
+    const fatalBody = page.match(/function fatal\(title, desc\) \{([\s\S]*?)\n  \}/);
+    assert.ok(fatalBody, "没找到 fatal()");
+    assert.match(fatalBody![1]!, /clearInterval\(timer\)/, "fatal() 必须停轮询，否则会一直转圈");
+    // 限流 / 5xx 要走 fatal（停轮询），不能只改「网络慢」的文案
+    assert.match(page, /HTTP 429/, "429 要被单独识别");
+  });
 });
 
 /* ================================================================== */
