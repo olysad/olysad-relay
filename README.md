@@ -45,7 +45,7 @@ README 只讲**现在怎么用**（调 API、传图片、部署、配域名）�
 - **Waffo 订单还没有列表、取消、删除入口**：`/orders` 下半部分仍只列爱发电订单，
   Waffo 的充值记录只能在支付结果页按单号看（页面已写明）。
 - 两条线怎么切、共同口径是什么见 [docs/PAY.md](docs/PAY.md)，实现到哪一步见
-  [docs/future/WAFFO.md](docs/future/WAFFO.md)，还欠什么见
+  [docs/WAFFO.md](docs/WAFFO.md)，还欠什么见
   [docs/ledger/TECH-DEBT.md](docs/ledger/TECH-DEBT.md)。
 - **管理页的脚本用「哑标签 + 客户端插入」注入**，不能改成直接写 `<script>` 或 `next/script`。
   见下面「管理页脚本为什么这么注入」。

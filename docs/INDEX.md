@@ -78,6 +78,7 @@
 | 查审计日志 / 加审计动作 | [AUDIT.md](AUDIT.md) |
 | 充值流程 / 订单状态机 / 爱发电这条线 | [AFDIAN.md](AFDIAN.md) |
 | 换收款渠道、渠道开关、两条线的共用口径 | [PAY.md](PAY.md) |
+| Waffo 这条线的做到哪了、实测结论、验签与字段核对 | [WAFFO.md](WAFFO.md) |
 | 改鉴权 / 限流 / 转发 / 取客户端 IP | [SECURITY.md](SECURITY.md) |
 | 搞懂代码结构、模块依赖 | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | 看以后想做成什么样（尚未实施） | [future/](future/)（见下表） |
@@ -93,7 +94,6 @@
 | --- | --- |
 | [future/REDEEM.md](future/REDEEM.md) | 兑换码自助提额：管理员发码，用户自助兑换 |
 | [future/MULTI-UPSTREAM.md](future/MULTI-UPSTREAM.md) | 多上游资源池 + 客单价：多上游 × 多把 key，调度与容灾 |
-| [future/WAFFO.md](future/WAFFO.md) | 换收款渠道：记录商代收支付宝/微信，动态金额走 `priceSnapshot` |
 
 ### 明确否掉的
 
@@ -119,6 +119,7 @@
 | [AUDIT.md](AUDIT.md) | 审计动作白名单、隐私红线、写入时的归一化 | 审计页的界面细节、审计表的列结构 |
 | [AFDIAN.md](AFDIAN.md) | 充值流程、订单状态机、幂等（爱发电这条线） | 服务费算法本身、换渠道的共同口径 |
 | [PAY.md](PAY.md) | 两条充值渠道的共用口径、渠道开关的设计意图、Waffo 这条线 | 爱发电那条线的流程与状态机（那是 AFDIAN 的）、表列与接口定义 |
+| [WAFFO.md](WAFFO.md) | Waffo 这条线的实施现状、从平台文档和实测里核对过的事实（哪些字段可信、金额上限取哪个）、KYB 侧要求 | 两条渠道的共用口径（那是 PAY 的）、表列与接口定义（那是 ref/ 的）、退款处置进度（那是技术债总账的） |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 代码放哪、模块之间怎么依赖、为什么这么切 | 功能规则、技术债状态 |
 | [future/](future/) | 还没做的方案的**正文**（每份一个文件） | 方案清单（清单在上面的表里）、已经实施的东西 |
 | [ledger/TECH-DEBT.md](ledger/TECH-DEBT.md) | 技术债的**编号与状态**（修没修的唯一出处） | 各功能的设计与规则 |

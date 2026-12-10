@@ -187,6 +187,11 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
            padding: 10px 0; margin-bottom: 16px; font-variant-numeric: tabular-nums; }
 .modalkv .kv { font-size: 13px; padding: 3px 0; }
 .modalacts { display: flex; flex-wrap: wrap; gap: 8px; }
+/* 退款弹窗：金额是唯一主角，字号放大、居中 */
+.refundbody { text-align: center; padding: 8px 0 4px; }
+.refundamount { font-size: 34px; font-weight: 700; margin: 6px 0 10px;
+                font-variant-numeric: tabular-nums; letter-spacing: -0.5px; }
+.refundamount.zero { color: #8b949e; }
 .modalacts .primary, .modalacts .ghost { flex: 1; min-width: 0; padding: 11px 8px; font-size: 13.5px; white-space: nowrap; }
 /* 「去这里付款」是主操作：独占一行、字大一点；「我已付款」「取消」并排在第二行 */
 .modalacts #paymodal-open { flex: 1 1 100%; padding: 12px; font-size: 14.5px; }
@@ -499,6 +504,86 @@ function showWaffoModal(o, checkoutUrl) {
   setPayModalButtons(false);
   $('paymask').classList.add('open');
   document.body.classList.add('modalopen');
+}
+
+/* ---------------- 可退款金额弹窗 ---------------- */
+
+/**
+ * 打开「可退款金额」弹窗。
+ *
+ * ## 只显示一个金额
+ *
+ * 用户明确要求「只需要展示一个可退款金额」。不展示本金、服务费、已用量、
+ * 汇率这些中间量——用户要的是「我能退多少钱」，中间过程只会让他怀疑数字。
+ *
+ * ## 汇率从哪来
+ *
+ * 接口要求调用方传「退款时点汇率」。页面手上没有实时汇率的来源，
+ * 所以用**最近一次报价接口拿到的汇率**（lastQuote.rate）——那是服务端
+ * 刚刚算出来的、和下单同一套来源的数，比前端自己拼一个靠谱。
+ * 拿不到就退回用最近一笔订单的汇率快照，再没有就提示稍后重试。
+ *
+ * ## 这个弹窗只算不退
+ *
+ * 按钮是「知道了」不是「确认退款」：退款动作还没上线，
+ * 不能让用户以为点了就退钱。
+ */
+function openRefundModal() {
+  const rate = refundRateUsdCny();
+  if (!rate) {
+    toastErr('暂时拿不到汇率，请稍后再试');
+    return;
+  }
+
+  $('refund-loading').hidden = false;
+  $('refund-loading').textContent = '正在计算…';
+  $('refund-amount').hidden = true;
+  $('refund-tip').textContent = '';
+  $('refundmask').classList.add('open');
+  document.body.classList.add('modalopen');
+
+  api('/api/pay/orders/refund?rate=' + encodeURIComponent(String(rate)))
+    .then(function (r) {
+      const res = r.res, data = r.data;
+      $('refund-loading').hidden = true;
+      if (!res.ok) {
+        $('refund-tip').textContent = '计算失败：' + (data.error || ('HTTP ' + res.status));
+        return;
+      }
+      const cny = Number(data.refundableCny) || 0;
+      const amt = $('refund-amount');
+      amt.hidden = false;
+      amt.className = 'refundamount' + (cny > 0 ? '' : ' zero');
+      amt.textContent = cny > 0 ? cny2(cny) : '暂无可退金额';
+      $('refund-tip').textContent = cny > 0
+        ? '按账号已使用额度比例估算，实际退款金额以到账为准。'
+        : '当前没有可退的金额。';
+    })
+    .catch(function (e) {
+      $('refund-loading').hidden = true;
+      $('refund-tip').textContent = '计算失败：' + String((e && e.message) || e);
+    });
+}
+
+/** 关闭退款弹窗 */
+function closeRefundModal() {
+  $('refundmask').classList.remove('open');
+  document.body.classList.remove('modalopen');
+}
+
+/**
+ * 退款用的汇率（1 USD = rate CNY）。
+ *
+ * 优先用最近一次报价的 rate（服务端刚算的，和下单同一套来源）；
+ * 没有报价就用最近一笔自己订单上的汇率快照。
+ */
+function refundRateUsdCny() {
+  if (lastQuote && Number(lastQuote.rate) > 0) return Number(lastQuote.rate);
+  for (let i = 0; i < orders.length; i++) {
+    const r = Number(orders[i].rateUsdCny);
+    if (Number.isFinite(r) && r > 0) return r;
+  }
+  return null;
 }
 
 function hidePayModal() {
@@ -1230,6 +1315,13 @@ function onListClick(e) {
 document.addEventListener('DOMContentLoaded', () => {
   $('list').addEventListener('click', onListClick);
   $('refresh').addEventListener('click', () => load(page));
+  $('refundbtn').addEventListener('click', openRefundModal);
+  $('refund-ok').addEventListener('click', closeRefundModal);
+  $('refund-close').addEventListener('click', closeRefundModal);
+  // 点遮罩空白处关闭（和付款弹窗一致的手感）
+  $('refundmask').addEventListener('click', (e) => {
+    if (e.target === $('refundmask')) closeRefundModal();
+  });
   $('create').addEventListener('click', create);
   $('amount').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); create(); }
@@ -1297,6 +1389,9 @@ export default async function OrdersPage() {
           </div>
           <div className="acts">
             <button id="refresh" className="ghost">刷新</button>
+            {/* 看可退款金额：全局入口，不挂在某笔订单上——额度是账户级的共享池，
+                按账户比例算，挂在单笔订单上会让用户以为「这笔能退这么多」 */}
+            <button id="refundbtn" className="ghost">查看可退款金额</button>
             <a className="ghost" href="/console">← 返回控制台</a>
           </div>
         </div>
@@ -1389,6 +1484,31 @@ export default async function OrdersPage() {
               <button className="ghost" id="paymodal-cancel" disabled>取消</button>
             </div>
             <p className="modaltip" id="paymodal-tip"></p>
+          </div>
+        </div>
+
+        {/*
+          退款弹窗：**只显示一个金额**（用户 2026-12-10 明确要求「只需展示一个可退款金额」）。
+          不列本金/服务费/已用/汇率这些中间量——用户要的是「我能退多少钱」，
+          中间过程只会让人怀疑数字对不对。
+
+          这个弹窗**只算不退**：退款动作还没上线，接口只返回可退金额。
+          所以按钮是「知道了」，不是「确认退款」——不能让用户以为点了就退钱。
+        */}
+        <div className="modal-mask" id="refundmask">
+          <div className="modal" role="dialog" aria-modal="true" aria-labelledby="refund-title">
+            <div className="modalhead">
+              <h2 id="refund-title">可退款金额</h2>
+              <button className="modal-x" id="refund-close" aria-label="关闭">×</button>
+            </div>
+            <div className="refundbody" id="refund-body">
+              <p className="modallead" id="refund-loading">正在计算…</p>
+              <p className="refundamount" id="refund-amount" hidden>—</p>
+              <p className="modaltip" id="refund-tip"></p>
+            </div>
+            <div className="modalacts">
+              <button className="primary" id="refund-ok">知道了</button>
+            </div>
           </div>
         </div>
       </main>

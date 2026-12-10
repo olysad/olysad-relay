@@ -55,6 +55,24 @@ export const CHANNEL_LABELS: Record<PayChannel, string> = {
   waffo: "在线支付",
 };
 
+/**
+ * 每个渠道的订单表名。**全项目只在这里写一次**。
+ *
+ * 为什么放在这：加一个渠道时要改的地方必须一眼能找全。
+ * 散的后果是真发生过的——同一个表名写在几个文件里，加渠道时漏一处，
+ * 那个渠道的订单在某个页面上永远不出现，而且不报错。
+ *
+ * 用法：跨渠道遍历时 `for (const t of CHANNEL_TABLES) ...`，
+ * **不要**在别处再写 `["relay_afdian_orders", "relay_pay_orders"]`。
+ */
+export const CHANNEL_TABLES: Record<PayChannel, string> = {
+  afdian: "relay_afdian_orders",
+  waffo: "relay_pay_orders",
+};
+
+/** 所有渠道表，按 `CHANNEL_TABLES` 的定义顺序 */
+export const ALL_CHANNEL_TABLES: readonly string[] = Object.values(CHANNEL_TABLES);
+
 /** 订单状态。五态沿用爱发电那套，两条线共用一套心智 */
 export type PayOrderStatus = "pending" | "credited" | "cancelled" | "expired" | "ignored";
 

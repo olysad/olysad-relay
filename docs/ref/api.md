@@ -206,6 +206,7 @@ key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形�
 | `GET` | `/api/pay/orders?page=1` | 30/分 | 统一订单列表 → `{orders, total, page, page_size:20}` |
 | `POST` | `/api/pay/orders/<channel>/<id>/check` | 20/分 | 补查 → `{order, status, credited, message}` |
 | `POST` | `/api/pay/orders/<channel>/<id>/cancel` | 20/分 | 取消 → `{order, result}`，`result` ∈ `cancelled`/`credited`/`not_available` |
+| `GET` | `/api/pay/orders/refund?rate=` | 10/分 | **只算不退**：可退款金额 → `{refundableCny, refundableUsd, grossUsd, refundedUsd}` |
 
 - `<channel>` ∈ `afdian` / `waffo`，其余 → **400**。**必须带渠道**：两表的 id 是各自主键、数字会撞。
 - 订单不存在 / 不属于当前账号 → **404**（两种情况同一个响应，不泄露存在性）。
@@ -221,6 +222,29 @@ paidAmountCny, creditedUsd, createdAt, paidAt, creditedAt, canRecheck, payUrl, r
 - `refund` = `{state, amountCny, at}`，`state` ∈ `none`/`refunded`/`chargeback`/`dispute`。
   **与 `status` 独立**：`status` 管「入没入账」，`refund` 管「钱还在不在」。
   退款 / 拒付 / 争议**现在只显示、不冲减额度**（详见[充值渠道](../PAY.md)）。
+
+### 可退款金额（只算不退）
+
+`GET /api/pay/orders/refund?rate=<退款时点汇率>` → `{refundableCny, refundableUsd, grossUsd, refundedUsd}`
+
+- `rate` 必传且 > 0，否则 **400**。不替调用方猜汇率——猜出来的数和实际退的对不上。
+- 这个接口**不碰订单状态、不调平台、不写库**。退款动作本身还没上线。
+- `refundableUsd` / `refundableCny` 是**还能退**的金额（已扣掉退过的部分）；
+  `grossUsd` 是累计毛额，`refundedUsd` 是已退金额，两者之差即前者。
+
+**算法（纯函数，`lib/refundQuote.ts`，不查库）**：
+
+```
+累计可退(USD) = 总实付 × (1 − 账户已用 / 账户总额度)，下限 0
+还能退(USD)   = 累计可退 − 已退金额，下限 0
+可退人民币    = 还能退(USD) × 退款时点汇率，分位向下取整
+```
+
+- **账户级比例，不按笔**：额度是共享池，分不清哪一笔用了多少。用户已确认这个口径。
+- **服务费是总实付的组成部分**，随实付按未用比例退还，不单独分摊。
+  客单价模型落地时服务费恒为 0，总实付 = 客单价，**公式与代码零改动**。
+- **已退金额从可退额里减，不从总额度里减**。反过来会把已退的钱再算一遍可退（实测会多退近一倍）。
+- 取整用 `Math.floor` **直接砍**（用户选定：简单、符合站点利益）。
 
 ### 补查能查哪些状态（与爱发电口径一致）
 
@@ -375,7 +399,7 @@ paidAmountCny, creditedUsd, createdAt, paidAt, creditedAt, canRecheck, payUrl, r
 
 - 选钥**不看 `X-Environment` 头**：两把都验，验中的那把所属环境必须严格等于 body 的 `mode`。
   环境头的原值只进日志，不参与判断。
-- 验签口径、时间窗、去重键见 [Waffo 方案](../future/WAFFO.md)与 `lib/waffo.ts` 的文件头；
+- 验签口径、时间窗、去重键见 [Waffo 方案](../WAFFO.md)与 `lib/waffo.ts` 的文件头；
   公钥怎么配见 [config.md](config.md)。
 
 **收到之后做什么**，按事件行自己的 `credit_state` 决定（六态的完整语义见 [schema.md](schema.md)）：
