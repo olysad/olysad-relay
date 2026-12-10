@@ -1,9 +1,11 @@
 import type { Metadata, Viewport } from "next";
 import SiteShell from "./_components/SiteShell";
+import PageFooter from "./_components/PageFooter";
 import { ChunkReloadGuard } from "./_components/ChunkReloadGuard";
 
 /*
- * 根布局只做三件事：中文 lang、全局重置、给页面套上站点外壳（左上角菜单 + 侧边栏）。
+ * 根布局只做四件事：中文 lang、全局重置、给页面套上站点外壳（左上角菜单 + 侧边栏）、
+ * 在文档流页面上挂站脚（页脚的「挂不挂」由 PageFooter 一处判定）。
  * 各页面自己的 <style> / body 样式照旧由页面自带，这里不覆盖它们的排版。
  */
 export const metadata: Metadata = {
@@ -52,6 +54,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body>
         <SiteShell>{children}</SiteShell>
+        {/* 全站页脚：条款 / 隐私 / AUP 入口 + 客服邮箱。
+            挂不挂由 PageFooter 一处判定（/chat 不挂，否则会把输入框挤出视口），
+            **页面自己不要写页脚**——见组件文件头。 */}
+        <PageFooter />
         {/* 部署后旧页面自愈：资源加载失败时自动刷新一次，见组件文件头 */}
         <ChunkReloadGuard />
       </body>

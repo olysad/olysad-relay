@@ -238,6 +238,21 @@ export const shellCss = `
   .sh-menubtn .label { display: none; } /* 超窄屏只留图标，给右侧账号让位 */
   .sh-menubtn { padding: 0 12px; }
 }
+
+/* ---- 全站页脚（SiteFooter.tsx 渲染，根布局统一挂） ----
+ * 2026-12-10 加：Waffo KYB 要求条款 / 隐私政策等在**页脚**可达、免登录能开。
+ * 只在这里写一次；页脚里那一排链接的清单在 SiteFooter 的 LINKS 常量里。 */
+.sh-footer {
+  max-width: 760px; margin: 0 auto;
+  padding: 8px clamp(16px, 4vw, 24px) 48px;
+  font-size: 13px; color: #8b949e; line-height: 1.8;
+}
+/* 页脚与上一段之间的间距靠这里的上内边距，别让页面各自再补 margin */
+.sh-footer .links { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 6px; }
+.sh-footer p { margin: 0; }
+.sh-footer a { color: #57606a; text-decoration: none; }
+.sh-footer a:hover { color: #1f2328; text-decoration: underline; }
+.sh-footer a:focus-visible { outline: 2px solid #4a7dff; outline-offset: 2px; border-radius: 3px; }
 `;
 
 /**
