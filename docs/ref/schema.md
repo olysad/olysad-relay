@@ -135,18 +135,28 @@ key/value 表。具体有哪些键见 [config.md](config.md)。
 
 ### `relay_afdian_orders` —— 爱发电充值订单
 
-状态机 `pending` / `credited` / `cancelled` / `expired` / `ignored`：
+状态机四个值 `pending` / `credited` / `cancelled` / `unexpected`
+（`check in ('pending','credited','cancelled','unexpected')`，两张订单表同一条约束。
+迁移 `20261222` 把 `expired` 并入 `cancelled`、`ignored` 改名 `unexpected`，
+旧值已从约束里去掉，写进去会撞约束）：
 
 | 状态 | 含义 | 还能做什么 |
 | --- | --- | --- |
 | `pending` | 已建单，等付款 / 等查单 | 打开付款页、我已支付、取消 |
-| `credited` | 已入账（额度已加） | 无（终态） |
-| `cancelled` | 用户取消（**取消前已查单，确认未支付**） | **我已支付（补查）**、重新下单、**删除订单** |
-| `expired` | 超 24h 未支付，读列表时顺手改（只用于展示） | **我已支付（补查）**、重新下单、**删除订单** |
-| `ignored` | 实付为 0 / 非有效订单，不入账 | 重新下单、**删除订单** |
+| `credited` | 已入账（额度已加） | 无（终态，不可删） |
+| `cancelled` | 订单作废。**查单确认未支付后取消**，或**超 24h 未支付由系统替用户取消**——两者是同一个状态 | **我已支付（补查）**、重新下单；**不能再取消**（取消只对 `pending` 生效）；删除接口允许删，但页面没有删除入口 |
+| `unexpected` | 异常：订单走到了系统没预期的状态（例如查到实付为 0 的单），**需要人工看**，不入账 | **页面上没有任何操作按钮**（补查对异常单没有意义）；**不可补查**；删除接口允许删，页面没有入口 |
 
-入账 RPC 的 CAS 允许从 `pending` / `expired` / `cancelled` 三种状态补入账
-（「查单返回空」到「CAS 改状态」之间用户付款的竞态靠它自愈）。
+`cancelled` 与 `unexpected` 都是「没到账」，但**分界是还有没有救**：
+`cancelled` 能补查入账（取消与付款撞车、超时之后才付款，钱都还能认回来），
+`unexpected` 不能——再跑一遍自动化结论不变，只会刷日志。
+
+**库里分不清「谁取消的」**：自动超时和用户点取消写的是同一个 `cancelled`，没有「取消来源」列。
+后台将来要区分触发者，**另加一列**，**不要加回 `expired`**——`expired` 和 `cancelled`
+的差别本来就只是触发者，而状态要回答的是「这笔单现在算什么」。
+
+入账 RPC 的 CAS 允许从 `pending` / `cancelled` 补入账
+（「查单返回空」到「CAS 改状态」之间用户付款、以及超时自动取消之后才付款的竞态都靠它自愈）。
 
 两个唯一约束是幂等底线：`out_trade_no`（同一笔只能入账一次）、`remark`（归户码）。
 入账走事务函数 `relay_afdian_credit_order`，CAS 与加额度在同一个事务里。
@@ -165,7 +175,7 @@ key/value 表。具体有哪些键见 [config.md](config.md)。
 | `rate_source` / `rate_at` | `text` / `timestamptz` | 那个汇率取自哪、什么时候取的 |
 | `out_trade_no` | `text unique` | 爱发电订单号。付款前未知，查单成功后回填 |
 | `remark` | `text not null unique` | 归户码，同时是预填到订单留言的值 |
-| `status` | `text not null default 'pending'`，`check in (...)` | 五个状态见上 |
+| `status` | `text not null default 'pending'`，`check in (...)` | 四个状态见上 |
 | `raw` | `jsonb` | 最近一次查单的原始返回，排障用 |
 | `created_at` / `paid_at` / `credited_at` | `timestamptz` | 时间线 |
 
@@ -185,7 +195,7 @@ key/value 表。具体有哪些键见 [config.md](config.md)。
 `paid_amount_cny` 只做对账。这条和爱发电相反——Waffo 的金额被 `priceSnapshot` 锁死，
 用户改不了，再折算反而会算错。
 
-状态机沿用爱发电那五态（语义见上一节，**不重复**），区别只有入账由平台推送触发，
+状态机沿用爱发电那四态（语义见上一节，**不重复**），区别只有入账由平台推送触发，
 没有「我已支付」这个按钮。
 
 | 列 | 类型 | 含义 |
@@ -201,7 +211,7 @@ key/value 表。具体有哪些键见 [config.md](config.md)。
 | `session_id` / `checkout_url` / `session_expires_at` | `text` / `text` / `timestamptz` | 建会话的回包：会话号 `cs_…`、收银台地址、过期时间 |
 | `external_id` | `text unique`（可空） | 平台侧单号（`ORD_…` / `PAY_…`），**去重最后一道闸**。付款前必为 null，而唯一约束对 null 不生效——所以多张未付款的 `pending` 单可以同时存在，这正是想要的 |
 | `environment` | `text not null`，`check in ('test','prod')` | 测试单永不入真额度。**这一列缺失等于让测试单污染正式额度**，所以 `not null` + check |
-| `status` | `text not null default 'pending'`，`check in (...)` | 五态见上一节 |
+| `status` | `text not null default 'pending'`，`check in (...)` | 四态见上一节 |
 | `credited_usd` | `numeric(12,4)` | 实际入账额度，**恒等于下单时的 `usd_amount`** |
 | `paid_amount_cny` | `numeric(12,2)` | 平台回报的实付人民币，**只做对账**，不参与折算 |
 | `paid_at` / `credited_at` | `timestamptz` | 时间线 |
@@ -293,7 +303,7 @@ key/value 表。具体有哪些键见 [config.md](config.md)。
 | `already` | 已经 `credited` 且 `external_id` 相同——**就是这一笔**，幂等命中 |
 | `missing` | 订单行不存在 |
 | `env_mismatch` | 订单的环境和传入的环境不一致（例如 test 单收到了 prod 事件） |
-| `wrong_status` | 状态不允许入账（`cancelled` / `ignored`），或已 `credited` 但 `external_id` 是**另一笔**（撞单） |
+| `wrong_status` | 状态不允许入账（`unexpected`），或订单已 `cancelled` 但 `external_id` 已有别的值（CAS 里的 `external_id is null or = p_external_id` 不成立），或已 `credited` 但 `external_id` 是**另一笔**（撞单） |
 
 **三条口径写死在这个函数里，调用方绕不过去**（这也是它不复用爱发电那个入账函数的原因）：
 
@@ -301,7 +311,7 @@ key/value 表。具体有哪些键见 [config.md](config.md)。
    「按平台报的金额折算」的口子——入账额度只能有「下单快照」一个来源。
 2. **只有 `p_environment = 'prod'` 才动 `relay_users.credit_limit_usd`**。test 单只改订单状态，
    永远不占真额度。这是环境隔离的**唯一实现点**。
-3. **幂等靠三层**：状态 CAS（`pending` / `expired` → `credited`）、`external_id` 唯一约束、
+3. **幂等靠三层**：状态 CAS（`pending` / `cancelled` → `credited`）、`external_id` 唯一约束、
    额度在 SQL 里自增（不做读-改-写）。缺一层都会重复加钱。
 
 **金额快照坏了（空或非正数）整段回滚并抛错**，宁可让对端重试、我方回 503，

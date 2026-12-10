@@ -12,7 +12,7 @@
 | `/chat` 网页对话 | 所有登录用户 | 聊天框，支持**多会话 / 删除 / Markdown / 代码高亮 / 联网搜索**（2026-12-06 开放）：左边抽屉是会话列表，选模型、发消息、流式看回答。**不需要、也不会创建任何密钥**；**支持上传图片**（选图后浏览器内自动压缩到 4MB 内；⚠️ **图不落库，重新打开会话就看不到图**）；联网由服务端执行（有每日次数上限） |
 | `/dashboard` 用量信息 | 所有登录用户 | 看**自己的**用量统计、额度；按密钥 / 网页版筛 |
 | `/dashboard/calls` 记录页 | 所有登录用户 | 调用明细，分页 + 筛选 |
-| `/orders` 我的订单 | 所有登录用户 | 爱发电充值：建单、跳付款页、点「我已支付」查单入账、取消 / 删除订单 |
+| `/orders` 我的订单 | 所有登录用户 | 充值：建单、跳付款页、点「我已支付」查单入账、取消订单 |
 | `/admin` 管理面板 | **仅管理员** | 六个 Tab：上游账单 / 模型单价 / 收费管理 / 网站设置 / 用户管理 / 审计 |
 | `/register` | 公开 | 注册已关闭的说明页（自助注册从来不开） |
 | `/pricing` 计费说明 | **公开** | 充值方式、服务费阶梯、代表金额的实付价、限额与退款。**价格实时算**（费率读 `relay_settings`，汇率实时取，金额走 `calcQuote`），汇率取不到时整段降级为「登录后可见」，**不显示过期价格** |
@@ -163,23 +163,25 @@
 - 订单卡片列表（手机单列 / 桌面多列）：订单号、状态徽章、创建时间、
   **目标额度 / 服务费 / 应付人民币**、实付金额、到账美元额度、留言码、爱发电单号。
   每页 20 条，上一页 / 下一页。
-- 状态：`pending`（待支付）/ `credited`（已到账）/ `cancelled`（已取消）/
-  `expired`（超 24h 未支付）/ `ignored`（实付 0，不入账）。
+- 状态：`pending`（待支付）/ `credited`（已到账）/ `cancelled`（已取消，含超 24h 未支付
+  由系统替用户取消）/ `unexpected`（异常：系统没预期的状态，要联系客服人工核对）。
+  四个状态各是什么意思、还能做什么，以 [ref/schema.md](ref/schema.md) 为准，这里不重复。
 - `pending` 卡片上的按钮：
   - **去付款**：重新打开这笔订单的付款链接，同时弹出引导模态（回来点「我已付款」）；
   - **我已支付**：触发查单。查到并入账 → `credited`；查不到 → 提示「可能还没到账，30 秒后可再试」，
     按钮禁用 30 秒防连点（服务端本身也幂等，不会重复加钱）。
-    `cancelled` / `expired` 卡片上这个按钮文案变成「我已支付，补查」。
-  - **取消订单**：二次确认，**取消前会先查单**；已支付的一律不能取消（会先入账）。
-    取消后订单**保留为 `cancelled` 记录**，不删除。
-  - **删除订单**：未付款的单删除 = **先取消、再删除**；删除前服务端会查一次单，
-    防「已付款但还没入账」的单被删掉（查到已付会先入账，这张单就删不了）。
-- `cancelled` / `expired` 卡片：可「重新下单」（把本金回填到顶部输入框），
-  也有 **「我已支付」补查**——到账延迟或取消与付款撞车时，用户付了钱仍能点它补入账
-  （服务端入账事务允许这两种状态补入账，`out_trade_no` 唯一约束保证不会重复加钱）。
-  另有 **「删除订单」**（同样先查单确认未付款）。
-- `ignored`（0 元单）卡片只给「删除订单」；`credited` 卡片**没有任何按钮**——
-  已到账的单不能删，对账要用。
+    `pending` / `cancelled` 卡片上这个按钮文案变成「我已支付，补查」；`credited` / `unexpected`
+    卡片没有这个按钮（后端算好的 `canRecheck` 决定，页面不自己判断）。
+  - **取消订单**：就是付款引导模态右上角的 ×，**点 × 前会先查单**；
+    已支付的一律不能取消（会先入账并提示已到账）。取消后订单**保留为 `cancelled` 记录**，
+    不删除——订单页**没有「删除订单」按钮**，用户只能取消、不能删记录。
+- `cancelled` 卡片：可「重新下单」（把本金回填到顶部输入框），
+  也有 **「我已支付」补查**——到账延迟、取消与付款撞车、或超时被系统自动取消之后才付款，
+  用户付了钱仍能点它补入账（服务端入账事务允许 `cancelled` 补入账，
+  `out_trade_no` 唯一约束保证不会重复加钱）。
+- `unexpected`（异常）卡片**没有任何按钮**：徽章是红色的，补查对异常单没有意义，
+  用户要做的是带上订单号联系客服。
+- `credited` 卡片**没有任何按钮**——对账要用。
 
 > 充值入口是否可用由 **`/admin` →「收费管理」→「爱发电充值」** 的启用开关与凭据决定：
 > 开关关掉、或 `user_id` / Token 没配齐时，**报价接口和建单接口都返回 403**，
@@ -337,9 +339,9 @@
 | `GET/POST` | `/api/admin/settings` | **admin** | 站点设置。`GET` → `{settings, headers}`（密钥只有打码预览）。`POST` 字段：`aihubmix_api_key`（空串 = 清除）、`headers`（**整份覆盖**）、`pricing_source_url`（空串 = 恢复默认，过 SSRF 校验）、`service_fee_tiers`（整份覆盖，`[]`/`null` = 恢复默认）、`afdian_user_id` / `afdian_token` / `afdian_enabled`、`ip_trust_mode`（只收 `cloudflare`/`vercel`/`direct`/`none`，其它值 400）、`origin_verify_key`、`web_models`（网页对话模型白名单，字符串数组，**整份覆盖**；`[]` → 400，最多 50 个）。不传 = 不动。什么都没传 → 400。`GET` 另带 `web_models: {models, configured, defaults}`：`models` 是**当前生效**名单，`configured=false` 表示在吃代码里的试点默认名单（**这时 `models` 非空是正常的**），`defaults` 是那份只读默认名单 |
 | `GET` | `/api/pay/afdian/quote?usd=10` | 登录 | 充值报价：`{usd_amount, fee_usd, fee_percent, total_usd, cny, rate}`（限流 60 次/分钟 → 429）；`usd` ≤ 0 或超上限 → 400；充值未开启 / 没配凭据 → **403**；汇率查询失败 → 500 |
 | `GET/POST` | `/api/pay/afdian/orders` | 登录 | 爱发电充值：`POST {usd_amount}`（**目标本金，美元**，范围 1–1 000 000）建单 → `{order, pay_url}`（限流 10 次/分钟）；充值未启用 → 403；金额越界 → 400。`GET ?page=1`（正整数，否则 400）我的订单 → `{orders, total, page, page_size:20}`，每笔订单都带 `pay_url`（非 pending 或未配置时为 `null`） |
-| `POST` | `/api/pay/afdian/orders/<id>/check` | 登录 | 「我已支付」：查单并尝试入账（`pending` / `expired` / `cancelled` 都可查，入账走单事务 RPC）→ `{order, result}`，`result` ∈ `credited`/`pending`/`cancelled`/`expired`/`ignored`（限流 20 次/分钟 → 429）；订单不存在 / 不是自己的 → 404 |
-| `POST` | `/api/pay/afdian/orders/<id>/cancel` | 登录 | 取消订单：**先查单**，只有未支付能取消 → `{order, result}`，`result` ∈ `cancelled`/`credited`/`not_available`（限流 20 次/分钟 → 429）；订单不存在 / 不是自己的 → 404 |
-| `DELETE` | `/api/pay/afdian/orders/<id>` | 登录 | 删除订单：**先查单**；`pending`/`expired` 删除 = 先取消再删，`credited` 不能删 → `{result, order}`，`result` ∈ `deleted`/`credited`/`not_allowed`（删除成功时 `order` 为 `null`，其余回删除前快照）。限流 20 次/分钟 → 429；订单不存在 / 不是自己的 → 404 |
+| `POST` | `/api/pay/afdian/orders/<id>/check` | 登录 | 「我已支付」：查单并尝试入账（`pending` / `cancelled` 都可查，入账走单事务 RPC）→ `{order, result}`，`result` ∈ `credited`/`pending`/`cancelled`/`unexpected`（限流 20 次/分钟 → 429）；订单不存在 / 不是自己的 → 404。**页面实际调的是统一接口 `POST /api/pay/orders/<id>/check?channel=afdian`** |
+| `POST` | `/api/pay/afdian/orders/<id>/cancel` | 登录 | 取消订单：**先查单**，只有 `pending` 能取消（`cancelled` / `unexpected` 再取消回 `not_available`）→ `{order, result}`，`result` ∈ `cancelled`/`credited`/`not_available`（限流 20 次/分钟 → 429）；订单不存在 / 不是自己的 → 404。**页面实际调的是统一接口 `POST /api/pay/orders/<id>/cancel?channel=afdian`** |
+| `DELETE` | `/api/pay/afdian/orders/<id>` | 登录 | 删除订单（**接口在，页面已无入口**）：**先查单**；`pending` 删除 = 先取消再删，`credited` 不能删 → `{result, order}`，`result` ∈ `deleted`/`credited`/`not_allowed`（删除成功时 `order` 为 `null`，其余回删除前快照）。限流 20 次/分钟 → 429；订单不存在 / 不是自己的 → 404 |
 | `POST` | `/api/admin/afdian/test` | **admin** | 测试爱发电连接 → `{ok, ec?, em?}`；未配置 / 凭据错 / 网络挂都返回 **200**（只是 `ok:false`） |
 | `GET` | `/api/admin/pricing/sync?url=...` | **admin** | 抓单价数据源、跟库里比对，返回差异预览（**只读，不写库**）→ `{ok, url, fetched_ms, bytes, upstream_count, diff}`；可临时覆盖数据源地址（同样过 SSRF 校验）；抓取失败 → **502** |
 | `POST` | `/api/admin/pricing/sync` | **admin** | 应用单价刷新：`{auto:true}` 或 `{models:[...]}`（最多 5000 个；非 auto 且没给数组 / 空数组 → 400），价格由服务端重新抓定 → `{ok, applied, models}`；抓取失败 → **502**；没有可写的变动 → `{ok:true, applied:0, message}` |

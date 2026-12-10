@@ -268,13 +268,15 @@ Webhook → 我们在事务里入账。**用户不再需要手动点「我已支
 | `rate_usd_cny` / `rate_source` / `rate_at` | `numeric(10,6)` / `text` / `timestamptz` | 汇率快照 |
 | `external_id` | `text unique` | 平台侧订单号（`ORD_…` / 支付号 `PAY_…`），去重靠它 |
 | `environment` | `text not null`，`check in ('test','prod')` | **测试和正式必须分得开**，否则测试单会污染正式额度 |
-| `status` | `text not null` | 复用爱发电那五个状态 |
+| `status` | `text not null` | 复用爱发电那四个状态 |
 | `raw` | `jsonb` | 最近一次 Webhook 载荷，排障用 |
 | `created_at` / `paid_at` / `credited_at` | `timestamptz` | 时间线 |
 
-**状态机直接沿用爱发电那套五态**（`pending` / `credited` / `cancelled` / `expired` /
-`ignored`），语义一模一样，页面和用户心智都不用改。区别只有一个：**入账由 Webhook 触发，
-不再有「我已支付」这个按钮。**
+**状态机直接沿用爱发电那套四态**（`pending` / `credited` / `cancelled` / `unexpected`），
+语义一模一样，页面和用户心智都不用改，定义以 [ref/schema.md](ref/schema.md) 为准。
+区别只有一个：**入账由 Webhook 触发**，`/orders` 上没有「我已支付」按钮
+（统一订单列表里另给补查按钮，底层动作是重放入账事件）。
+收银台会话作废 / 超时过期也落 `cancelled`——Waffo 这边从来没有单独的「过期」状态。
 
 ## 入账：按本地快照，绝不按回调金额
 
@@ -351,11 +353,9 @@ Webhook 到 → 用 orderMerchantExternalId 找回本地订单行
 弹出订单模态 → 点里面的直链去 Waffo 收银台 → 付款 → 收银台「完成」跳回
 `/pay/success?order_no=…` → 页面拿单号回库查状态。
 
-**没有做的**（不是遗漏，是还没到那一步）：
+订单列表、取消、补查都已接通统一入口（与爱发电共用一套，只有 `pending` 能取消），
+**删除还没有入口**。**没做的是**（不是遗漏，是还没到那一步）：
 
-- **Waffo 订单列表**：`/orders` 下半部分仍然只列爱发电订单。Waffo 的单只能从支付结果页看，
-  页面已写明。要合并得先有列表接口。
-- **取消 / 删除 Waffo 订单**：没有入口。审计白名单里为此预留的两个动作因此没有调用点。
 - **退款 / 拒付 / 争议的处置**：用户决定暂缓。事件照收、照记，**不动额度**，
   详见[技术债总账](ledger/TECH-DEBT.md)（那条是 🔴，上线给真实用户之前要有结论）。
 - **Test 环境的凭据**：只配了 Prod。要跑不花钱的验证得先把 Test 那套补进后台。
@@ -454,4 +454,4 @@ AI 产品（`/chat`），就要做到：
   投递记录页能不能看到历史投递的原始 body。三样都没有的话，就得接受
   「第一笔真付款即验收」，此时至少要做到：日志能定位问题（已加 `body.mode` /
   验中钥匙的原值日志）、失败不丢事件（401 不落库、Waffo 重试约 33 分钟，可手动重放）。
-  未决部分登记在 [技术债总账](ledger/TECH-DEBT.md) 的 W5。
+  未决部分登记在 [技术债总账](ledger/TECH-DEBT.md)。

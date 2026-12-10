@@ -204,11 +204,12 @@ key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形�
 | 方法 | 路径 | 限流 | 说明 |
 | --- | --- | --- | --- |
 | `GET` | `/api/pay/orders?page=1` | 30/分 | 统一订单列表 → `{orders, total, page, page_size:20}` |
-| `POST` | `/api/pay/orders/<channel>/<id>/check` | 20/分 | 补查 → `{order, status, credited, message}` |
-| `POST` | `/api/pay/orders/<channel>/<id>/cancel` | 20/分 | 取消 → `{order, result}`，`result` ∈ `cancelled`/`credited`/`not_available` |
+| `POST` | `/api/pay/orders/<id>/check?channel=` | 20/分 | 补查 → `{order, status, credited, message}` |
+| `POST` | `/api/pay/orders/<id>/cancel?channel=` | 20/分 | 取消 → `{order, result}`，`result` ∈ `cancelled`/`credited`/`not_available`（只有 `pending` 能取消） |
 | `GET` | `/api/pay/orders/refund?rate=` | 10/分 | **只算不退**：可退款金额 → `{refundableCny, refundableUsd, grossUsd, refundedUsd}` |
 
-- `<channel>` ∈ `afdian` / `waffo`，其余 → **400**。**必须带渠道**：两表的 id 是各自主键、数字会撞。
+- `channel` ∈ `afdian` / `waffo`，其余（含缺失）→ **400**。**必须带渠道**：两表的 id 是各自主键、数字会撞。
+  渠道走**查询串**而不是路径段，原因见取消路由文件头的说明。
 - 订单不存在 / 不属于当前账号 → **404**（两种情况同一个响应，不泄露存在性）。
 - `/api/pay/afdian/orders` 的 `GET` 仍保留给爱发电那条线下单流程用，**不再是列表页的数据源**。
 
@@ -248,12 +249,14 @@ paidAmountCny, creditedUsd, createdAt, paidAt, creditedAt, canRecheck, payUrl, r
 
 ### 补查能查哪些状态（与爱发电口径一致）
 
+判定只有一份：`lib/payOrders.ts` 的 `CAN_RECHECK_STATUSES`，两条渠道共用，前端拿后端算好的 `canRecheck`。
+
 | 状态 | 能补查 | 为什么 |
 | --- | --- | --- |
 | `pending` | ✅ | 常规：付完回来点一下 |
-| `expired` | ✅ | 过期只是展示态，用户可能几天后才回来 |
-| `cancelled` | ✅ | 取消有竞态：查单时还没付，取消后恰好付了 |
-| `credited` / `ignored` | ❌ | 幂等返回当前状态，不重复动钱 |
+| `cancelled` | ✅ | 取消有竞态：查单时还没付、取消后恰好付了；超 24h 系统自动取消的单，用户几天后才付款也要能认回来 |
+| `credited` | ❌ | 幂等返回当前状态，不重复动钱 |
+| `unexpected` | ❌ | 系统没预期的状态，再跑一遍自动化结论不变，只能人工处理 |
 
 **底层动作两条渠道不同**：爱发电是主动去平台查单；Waffo 入账由 Webhook 驱动，
 这里做的是「拿该单对应的事件行重放一次入账事务」，幂等由事务函数的 CAS 保证。
@@ -265,8 +268,8 @@ paidAmountCny, creditedUsd, createdAt, paidAt, creditedAt, canRecheck, payUrl, r
 | `GET` | `/api/pay/afdian/quote?usd=10` | 60/分 | `{usd_amount, fee_usd, fee_percent, total_usd, cny, rate}`。充值未开启 / 凭据没配 → **403**；汇率源失败 → 500 |
 | `POST` | `/api/pay/afdian/orders` | 10/分 | `{usd_amount}`（**目标本金美元**，1–1 000 000）→ `{order, pay_url}` |
 | `GET` | `/api/pay/afdian/orders?page=1` | — | `{orders, total, page, page_size:20}`。非 `pending` 或未配置时 `pay_url` 为 null |
-| `POST` | `/api/pay/afdian/orders/<id>/check` | 20/分 | 「我已支付」→ `{order, result}`，`result` ∈ `credited`/`pending`/`cancelled`/`expired`/`ignored` |
-| `POST` | `/api/pay/afdian/orders/<id>/cancel` | 20/分 | **先查单**，只有未支付能取消 → `result` ∈ `cancelled`/`credited`/`not_available` |
+| `POST` | `/api/pay/afdian/orders/<id>/check` | 20/分 | 「我已支付」（页面已改走统一接口，这条只为兼容旧调用）→ `{order, result}`，`result` ∈ `credited`/`pending`/`cancelled`/`unexpected` |
+| `POST` | `/api/pay/afdian/orders/<id>/cancel` | 20/分 | **先查单**，只有 `pending` 能取消（`cancelled` / `unexpected` 再取消回 `not_available`）→ `result` ∈ `cancelled`/`credited`/`not_available` |
 | `DELETE` | `/api/pay/afdian/orders/<id>` | 20/分 | **先查单**；查到已付款会先入账、不能删 → `result` ∈ `deleted`/`credited`/`not_allowed` |
 | `POST` | `/api/admin/afdian/test` | — | 测试连接。**未配置也回 200**，只给 `ok:false` |
 
@@ -286,13 +289,13 @@ paidAmountCny, creditedUsd, createdAt, paidAt, creditedAt, canRecheck, payUrl, r
 - `usdAmount` / `feeUsd` / `paidAmountCny` / `creditedUsd` / `rateUsdCny` **都可能为 null**，
   原因是两拨老数据：20261211 之前的 V1 人民币口径（`fee_usd = 0`、`usd_amount` 是回填出来的），
   以及从未查过单的订单（上面那几个付款字段全是 null）。
-- `status` 的五个取值见 [schema.md](schema.md)。
+- `status` 的四个取值见 [schema.md](schema.md)。
 
 **三个接口的 `result` 分别是什么**：
 
 | 接口 | `result` 取值 |
 | --- | --- |
-| `check` | `credited` / `pending` / `cancelled` / `expired` / `ignored`（回查单后的订单状态） |
+| `check` | `credited` / `pending` / `cancelled` / `unexpected`（回查单后的订单状态） |
 | `cancel` | `cancelled`（真取消了）/ `credited`（其实已付、先入了账）/ `not_available`（当前状态不允许取消） |
 | `DELETE` | `deleted`（删成了，此时 `order` 为 `null`）/ `credited`（其实已付、先入了账、删不了）/ `not_allowed`（`credited` 单不许删） |
 

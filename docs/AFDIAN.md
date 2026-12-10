@@ -36,7 +36,8 @@ relay 调爱发电 `query-order` 查单，确认这笔付款（`status=2` 且留
 关键差异只有一条：**爱发电的开放 API 能查到「这笔付没付」**，不需要我们猜。
 V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 Webhook 认证。
 代价是用户必须手动回来点「我已支付」，且到账依赖那一次查单（有延迟就多等一会儿）；
-订单过期（`expired`）或已取消（`cancelled`）之后仍可点「我已支付（补查）」补入账。
+订单已取消（`cancelled`，含超 24h 未支付由系统替用户取消）之后仍可点「我已支付（补查）」补入账；
+标成「异常」（`unexpected`）的不行，那要人工看。
 
 ## 前端交互：/orders 的付款引导弹窗（2026-12-03 加）
 
@@ -61,11 +62,11 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
    （同步手势，一定放行）。
 2. **不预开 `about:blank` 占位窗口**：先开空白窗口、再延迟导航，会把焦点切到一个空白页上；
    用户不手动切回原标签页，就既看不到模态、也看不到爱发电页面（实测卡在这里）。
-3. **模态不自动消失**：只有入账成功、取消、删除或用户手动关闭才关。用户从爱发电切回来时
+3. **模态不自动消失**：只有入账成功、取消或用户手动关闭才关。用户从爱发电切回来时
    还能看到它——这正是它存在的意义。
 
-模态里「取消」= 调取消接口把订单置为 `cancelled`（**保留记录，不删库**）并关闭模态；
-要真正删掉记录，用订单卡片上的「删除订单」（删除规则以本文的接口与失败处理说明为准）。
+模态里右上角的 × **就是用户的「取消订单」**：调取消接口把订单置为 `cancelled`
+（**保留记录，不删库**）并关闭模态，只有待支付（`pending`）的单能被这样取消。
 
 点「我已付款」后按钮进入 **30 秒冷却**（`COOLDOWN_MS = 30_000`）：查询中、查询成功、
 **查询失败**都进冷却，列表卡片和弹窗里的两个按钮一起锁成「稍后可再查」。
@@ -103,13 +104,13 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
    │
    └─ 回 /orders 点「我已支付」
         └─ POST /api/pay/afdian/orders/[id]/check
-             ├─ 校验订单归属；已 credited / ignored 直接返回当前状态
-             │  （pending / expired / cancelled 都允许查单，状态机另有规定，从其规定）
+             ├─ 校验订单归属；已 credited / unexpected 直接返回当前状态
+             │  （pending / cancelled 都允许查单，状态机另有规定，从其规定）
              ├─ queryOrders 翻页拉最近订单（最多 5 页 / 250 单，够覆盖下单后的新单）
              ├─ 找 Number(status)===2 且 remark===order.remark 的那笔
              │  （status 先 Number() 归一化再比 2：线上可能返回字符串 "2"）
              │    ├─ 找不到 → result 保持原状态（前端提示「可能延迟」）
-             │    ├─ 找到但实付 ≤ 0 → 标 ignored（回填单号 / 实付 / 时间 / raw），不入账
+             │    ├─ 找到但实付 ≤ 0 → 标 unexpected（异常，回填单号 / 实付 / 时间 / raw），不入账
              │    └─ 找到 → 到账额度 = usd_amount × min(1, 实付 / 应付)（向下取整 4 位）
              │         （旧订单 usd_amount 为空时回退「实付 ÷ 汇率快照」= cnyToUsd）
              │         → 调 RPC relay_afdian_credit_order(订单, 实付, 到账额度, 原始单)
@@ -141,45 +142,48 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
                 │pending │ ───────────────────────────────→ credited
                 └────────┘                                  （已入账，终态）
                   │   │  │
-                  │   │  └─ 查单找到但实付 ≤ 0（兑换码抵扣等）→ ignored
+                  │   │  └─ 查单找到但实付 ≤ 0（兑换码抵扣等）→ unexpected（异常，要人看）
                   │   │
                   │   └── 用户点「取消订单」→ 先查单：
                   │        查到已支付 → 先入账，变 credited（不能取消）
                   │        查不到      → cancelled
                   │
-                  └── 创建后超 24h 仍未支付 → expired（读列表时顺手改，展示用）
+                  └── 创建后超 24h 仍未支付 → cancelled（读列表时顺手改，
+                                              系统替用户取消，只是触发者不同）
 
-  「我已支付」不只看 pending：expired / cancelled 也能补查补入账，
-  这样「到账延迟 / 取消与付款竞态」都有自助修复入口，钱不会永久悬空。
+  「我已支付」不只看 pending：cancelled 也能补查补入账，
+  这样「到账延迟 / 取消与付款竞态 / 超时之后才付款」都有自助修复入口，
+  钱不会永久悬空。unexpected 不开放补查。
 ```
 
-五个状态 `pending` / `credited` / `cancelled` / `expired` / `ignored` 各自什么意思、
+四个状态 `pending` / `credited` / `cancelled` / `unexpected` 各自什么意思、
 每个状态还能做什么，是订单表的正式状态机，定义在 [ref/schema.md](ref/schema.md)。
 上面这张图与下面的规则讲的是**状态怎么流转、为什么这么定**——那部分不搬。
 
 **取消规则：先查单，只有未支付能取消。** 用户点取消时服务端会先拉一次最近订单：
 
 - 查到这笔已支付 → **先按正常路径入账**（返回 `result=credited`），订单不能取消；
-  若查到的是一笔实付 ≤ 0 的单，会被标成 `ignored`，取消接口统一回 `not_available`；
-- 查不到 → CAS 把 `pending` / `expired` 改成 `cancelled`；并发下 CAS 失败就重读返回真实状态
-  （已是 `cancelled` / `ignored` / `expired` 的单，取消一律回 `not_available`）。
+  若查到的是一笔实付 ≤ 0 的单，会被标成 `unexpected`，取消接口统一回 `not_available`；
+- 查不到 → CAS 把 `pending` 改成 `cancelled`；并发下 CAS 失败就重读返回真实状态
+  （**只有 `pending` 能取消**：`cancelled` 再取消回 `not_available`，`unexpected` 同理——
+  这两种状态都不是「待取消」的东西）。
 
 这条规则的意义：防止「用户付完钱立刻点取消，订单被标 cancelled，钱却到了平台」——
 那样用户就白付了。宁可取消失败，也不能退掉一笔已付款的订单。
 
-取消**只改状态、不删记录**：订单保留为 `cancelled`，用户在订单卡片上点「删除订单」
-才真正删掉。删除前服务端会**再查一次单**——`cancelled` / `expired` / `pending` 都可能
-其实已经付过款（晚付款、竞态），直接删会让这笔钱永远无法入账；查到已付款会先入账，
-这张单就删不了了。`credited` 单一律不能删（对账依据）。
+取消**只改状态、不删记录**：订单保留为 `cancelled`。删除接口 `DELETE /api/pay/afdian/orders/[id]`
+仍在（删前**再查一次单**——`cancelled` / `pending` 都可能其实已经付过款，直接删会让这笔钱
+永远无法入账；查到已付款会先入账，这张单就删不了了；`credited` 单一律不能删，对账依据），
+但**订单页已经没有「删除订单」按钮**，用户只能取消、不能删记录。
 
-删除用的是**带状态条件的 DELETE**（`status in ('pending','expired','cancelled','ignored')`）：
+删除用的是**带状态条件的 DELETE**（`status in ('pending','cancelled','unexpected')`）：
 从「取消」到「删除」之间如果被并发入账了，DELETE 命中 0 行，接口改为返回
 `result=credited` +「不能删」——不会出现「额度加了但订单记录没了」的悬空。
 删除接口的 `result` 是 `deleted` / `credited` / `not_allowed`。
 
 **竞态自愈（重要）**：查单和 CAS 之间有窗口——用户在「查单返回空」之后、
 「CAS 改 cancelled」之前完成了付款，这笔钱就会落在平台而订单是 cancelled。
-所以**入账 RPC 的 CAS 允许从 `pending` / `expired` / `cancelled` 三种状态补入账**；
+所以**入账 RPC 的 CAS 允许从 `pending` / `cancelled` 补入账**；
 用户再点一次「我已支付（补查）」就能把钱救回来。重复入账仍由 `out_trade_no` 唯一约束兜底，
 不会加两次钱。
 
@@ -194,9 +198,9 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 | `GET` | `/api/pay/afdian/quote?usd=10` | 登录 | **充值报价**：`{usd_amount, fee_usd, fee_percent, total_usd, cny, rate}`。本金 + 服务费按后台阶梯算，× 实时汇率得应付人民币；`usd` 非正数或 > 1000000 → 400，汇率源失败 → 500；限流 60 次/分钟（页面输入 debounce 调它） |
 | `POST` | `/api/pay/afdian/orders` | 登录 | `{usd_amount:number}`（**目标本金，美元**，只收 `1–1000000`，不收旧的 `amount_cny`）建单 → `{order, pay_url}`。未启用/未配置 403，参数不合法 400，限流 10 次/分钟；成功记审计 `afdian.order_created` |
 | `GET` | `/api/pay/afdian/orders?page=1` | 登录 | 我的订单列表 → `{orders, total, page, page_size:20}`，按创建时间倒序（同一秒按 id 倒序）；`pending` 订单每笔附带 `pay_url`（其它状态为 `null`），「打开付款页」不用重新建单；`page` 非正整数 → 400 |
-| `POST` | `/api/pay/afdian/orders/[id]/check` | 登录 | 「我已支付」（`pending` / `expired` / `cancelled` 都可查，含补查补入账；`credited` / `ignored` 直接回当前状态、不查单）：查单并尝试入账 → `{order, result}`，限流 20 次/分钟；**只有 `result === "credited"` 才记审计** |
+| `POST` | `/api/pay/afdian/orders/[id]/check` | 登录 | 「我已支付」（`pending` / `cancelled` 都可查，含补查补入账；`credited` / `unexpected` 直接回当前状态、不查单）：查单并尝试入账 → `{order, result}`，限流 20 次/分钟；**只有 `result === "credited"` 才记审计**。页面已经改走统一接口（见下一条），这条保留给旧调用 |
 | `POST` | `/api/pay/afdian/orders/[id]/cancel` | 登录 | 「取消订单」：先查单，未支付才取消 → `{order, result}`，限流 20 次/分钟；`cancelled` 记 `afdian.order_cancelled`，`credited` 记 `afdian.order_credited` |
-| `DELETE` | `/api/pay/afdian/orders/[id]` | 登录 | **删除订单**：先查单（查到已付款会先入账，返回 `credited`、不能删）；未付款的 `pending` / `expired` 单先取消再删；`credited` 不能删 → `{result, order}`（删除成功时 `order` 为 `null`），限流 20 次/分钟；记 `afdian.order_deleted`（顺带入账时记 `afdian.order_credited`） |
+| `DELETE` | `/api/pay/afdian/orders/[id]` | 登录 | **删除订单**（接口在，**页面没有入口**）：先查单（查到已付款会先入账，返回 `credited`、不能删）；未付款的 `pending` 单先取消再删；`credited` 不能删 → `{result, order}`（删除成功时 `order` 为 `null`），限流 20 次/分钟；记 `afdian.order_deleted`（顺带入账时记 `afdian.order_credited`）。订单页与取消走的是 `POST /api/pay/orders/<id>/cancel?channel=afdian` |
 | `POST` | `/api/admin/afdian/test` | **admin** | 后台「测试连接」：用库里凭据请求一次开放 API `ping` → `{ok, ec?, em?}`；**未配置也返回 200**，只给 `ok:false` |
 
 **响应形状**（每个字段的含义、三个接口各自 `result` 有哪几种取值，见
@@ -272,14 +276,14 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 > **先跑迁移、再部署，顺序不能反。**
 
 **`relay_afdian_credit_order` 的 CAS 条件**：`id + user_id` 匹配且 `status in
-('pending','expired','cancelled')`。允许 `expired` / `cancelled` 补入账有两个原因：
+('pending','cancelled')`。允许 `cancelled` 补入账的原因：
 
-- `expired` 只是「超 24h 未支付」的展示态，用户晚付款回来点「我已支付」要能到账；
-- `cancelled` 是取消与查单竞态的自愈口——查单返回空之后、CAS 之前用户付了款，
-  订单会被标 cancelled，允许从 cancelled 补入账才能把这笔钱救回来
-  （`out_trade_no` 唯一约束仍保证同一笔只入账一次）。
+- 取消与查单有竞态——查单返回空之后、CAS 之前用户付了款，订单会被标 cancelled；
+- 超 24h 未支付由系统自动取消的单，用户几天后才回来付款，也要能到账。
 
-CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态、绝不加钱**，
+这条是**钱不丢的底线**，收窄它就是吞掉已付的钱（`out_trade_no` 唯一约束仍保证同一笔只入账一次）。
+
+CAS 没抢到（订单已是 credited / unexpected）时函数**只回真实状态、绝不加钱**，
 并发双击、RPC 超时后重试都只会入账一次。
 
 **上线顺序（不能乱）**：
@@ -394,7 +398,7 @@ CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态�
 ## 幂等与并发
 
 - **入账只走一个数据库事务**：`relay_afdian_credit_order` 在同一个事务里先 CAS
-  （`id + user_id + status in ('pending','expired','cancelled')` → credited，回填
+  （`id + user_id + status in ('pending','cancelled')` → credited，回填
   `out_trade_no / paid_amount / credited_usd / paid_at / credited_at / raw`），
   CAS 抢到才在同一事务里加额度；任何一步失败整体回滚。
   **不要**拆回「先 update 订单、再调加额度函数」的两步式——那中间的失败窗口
@@ -421,13 +425,14 @@ CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态�
 | 查单接口报错 / 网络失败 | 接口回 500（`{ error: "查单失败" \| "取消失败" \| "删除失败", detail }`），订单保持原状态，用户可再点；不写脏状态 |
 | 只翻到最近 250 单之外的老付款 | 查单上限是 5 页 × 50 条，更早的单查不到 → 订单保持原状态；V1 没有对账任务兜底，需人工核对 |
 | 实付金额与下单金额不一致 | 以**实付**为准入账（金额以爱发电页面为准，前端已提示） |
-| 实付 ≤ 0（兑换码抵扣等） | 标 `ignored` 并回填 `out_trade_no` / `paid_amount_cny`（取 max(实付,0)）/ `paid_at` / `raw`，**不入账**；`cancelled` 单也被允许这样标（不会再加钱） |
+| 实付 ≤ 0（兑换码抵扣等） | 标 `unexpected`（异常，**要人工看**）并回填 `out_trade_no` / `paid_amount_cny`（取 max(实付,0)）/ `paid_at` / `raw`，**不入账**；`cancelled` 单补查时也被允许这样标（不会再加钱）。标成异常后不能再补查 |
 | 同一订单重复查单 | 已 `credited` → 直接返回，不重复加钱 |
 | 取消已支付订单 | 先查单，查到就先入账（`credited`），取消失败 |
-| 超 24h 未支付 | 读列表时顺手改 `expired`（展示用，记录保留）；之后付款仍可点「我已支付（补查）」入账 |
+| 超 24h 未支付 | 读列表时顺手改 `cancelled`（**系统替用户取消**，记录保留；和用户点取消在库里分不清，这是收口方案的既定代价）；之后付款仍可点「我已支付（补查）」入账 |
 | 取消后才发现其实已付款 | 订单点「我已支付（补查）」：入账 CAS 允许 `cancelled` 补入账，钱能救回来 |
+| 对异常单点「我已支付」 | 按钮不给（`unexpected` 不可补查）；页面文案是「这笔订单状态异常，请带上订单号联系客服」 |
 | 未配置 / 未启用时下单 | 403（前端提示去后台配），不影响其他功能 |
-| 删除已取消 / 过期 / 忽略的单 | 先查单确认未付款 → 删除；查到已付款先入账，返回 `credited`、不能删 |
+| 删除已取消 / 异常的单 | 先查单确认未付款 → 删除；查到已付款先入账，返回 `credited`、不能删（接口在，页面无入口） |
 | 删除未支付的 pending 单 | 等于「先取消、再删除」：CAS 抢到 cancelled 之后才删，没抢到按真实状态返回 |
 | 删除已到账的单 | 拒绝（`credited`），对账要用；删除请求不会改动额度 |
 
@@ -530,7 +535,8 @@ CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态�
   测试和自充都得另找账号；自充直接走 `/admin`。
 - **到账靠用户点按钮**：V1 没有自动回调，用户付完不回来点「我已支付」就不会到账；
   `/orders` 文案要写清楚。补充手段（未来规划）：定时对账 / Webhook。
-- **时间窗口**：创建后 24h 未支付标 `expired`（只是展示，用户仍可回来点「我已支付」查单）。
+- **时间窗口**：创建后 24h 未支付由系统自动标成 `cancelled`（系统替用户取消，
+  用户仍可回来点「我已支付」补查入账）。
 - **平台抽成**：具体费率以爱发电后台为准，定价时必须算进去。
 - **服务费口径**：服务费按「后台服务费阶梯 + 目标本金」算成美元，再乘汇率变应付人民币；
   **改阶梯立刻影响新报价**。用户改了付款金额，到账按「实付/应付」比例缩水（最多到目标本金）。
@@ -575,7 +581,7 @@ CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态�
       唯一约束保证，未做真实重复点击复测）
 - [ ] 端到端：付款时**改小金额**（付一半）→ 到账 = 目标本金 × 实付/应付（向下取整 4 位，不超过本金）
 - [ ] 端到端：取消一笔已支付订单 → 被拒（变 `credited`）
-- [ ] 端到端：付款后**不点**「我已支付」，等订单超 24h 变 `expired` 再点「我已支付（补查）」→ 能补入账
+- [ ] 端到端：付款后**不点**「我已支付」，等订单超 24h 被系统自动取消（变 `cancelled`）再点「我已支付（补查）」→ 能补入账
 - [x] **「测试连接」按钮修好（2026-12-06）**：之前点它报
       `{"ec":400003,"em":"params was not valid json string","data":{"explain":"params must be json string"}}`。
       根因是 `pingAfdian()` 传了**空的 params `{}`**，而 ping 接口要求 params 里必须有 `user_id`。
@@ -596,7 +602,7 @@ CAS 没抢到（订单已是 credited / ignored）时函数**只回真实状态�
 > **`out_trade_no` 唯一约束**是第二道闸；**配置全在 `relay_settings`**（零新增环境变量，后台改完立即生效）。
 >
 > **V1 不做 Webhook**（未认证配不了），用户手动点「我已支付」触发查单；
-> 取消订单必须先查单、只有未支付能取消；`expired` / `cancelled` 仍可补查补入账。
+> 取消订单必须先查单、只有未支付（`pending`）能取消；`cancelled` 仍可补查补入账，`unexpected` 不行。
 >
 > **口径**：用户输入目标美元本金 → 服务费（后台阶梯）→ 应付人民币 =（本金 + 服务费）× 汇率；
 > 到账 = 目标本金，改付款金额则按实付/应付比例折算。
