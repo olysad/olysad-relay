@@ -55,7 +55,7 @@
 | `r2_secret_key` | ✅ | S3 签名私钥。拿到它 + access key id 就能读写整个桶 |
 | `waffo_webhook_public_key_test` / `waffo_webhook_public_key_prod` | — | Waffo webhook 验签公钥（PEM），**按环境各一把**，平台级、所有店铺共用。公开信息，只能验签、伪造不了请求，所以明码存。`prod` 那把**没有回退**，没配就是没配 |
 | `waffo_webhook_public_key` | — | 旧的单键，**只剩兼容作用**：Test 那把没配时拿它当 Test 用（并在日志里警告一次），**永不用于 Prod**。拆键时库里只有它，所以它实测就是 Test 那把；补好 Test 新键后应当清掉 |
-| `waffo_channel_mode` | — | 充值渠道开关（钱走哪条线）：`afdian` / `waffo` / `both`，默认 `afdian`。**故意没有 `off`**——关掉充值入口是另一件事，另有开关管，混进来就又多了一维 |
+| `waffo_channel_mode` | — | 充值渠道开关：用户点「去付款」时走哪条线。`afdian` / `waffo`，默认 `afdian`。**故意没有 `off`**——关掉充值入口是另一件事，另有开关管，混进来就又多了一维。**也没有 `both`**：两条线同时对外开放会让订单分两表、客服认两种单号、退款走两套流程 |
 | `waffo_environment` | — | Waffo 运行环境：`test` / `prod`，默认 `test`。和上面那个**是两个独立开关**：一个说「对外给哪条线」，一个说「这次用哪套密钥」 |
 | `waffo_merchant_id` / `waffo_store_id` | — | 商户号 `MER_…` / 店铺号 `STO_…`。**两环境相同**，不按环境分 |
 | `waffo_product_id_test` / `waffo_product_id_prod` | — | 建会话挂靠的一次性商品 `PROD_…`。**两环境不同，别填反**——填反等于拿测试商品收真钱 |
@@ -73,7 +73,7 @@
 
 | 开关 | 合法值 | 非法 / 未配置 | 为什么是这个方向 |
 | --- | --- | --- | --- |
-| `waffo_channel_mode` | `afdian` / `waffo` / `both` | **`afdian`**（保持现状） | 读不出来就退回「用户本来就能用的那条」，不让一个配置故障把充值入口整条关掉 |
+| `waffo_channel_mode` | `afdian` / `waffo` | **`afdian`**（保持现状） | 读不出来就退回「用户本来就能用的那条」，不让一个配置故障把充值入口整条关掉。库里若留着已下线的旧值 `both`，同样落 `afdian` |
 | `waffo_environment` | `test` / `prod` | **`test`** | **绝不能落 `prod`**。落生产等于一个配置故障就让测试单进真账 |
 
 **这两个键不能合并成一个。** 原来有过一个三态写法（`off` / `test` / `prod`），它把「哪条线对外」
