@@ -212,6 +212,47 @@ Webhook → 我们在事务里入账。**用户不再需要手动点「我已支
 > **没有单独验证「收银台页面本身报价成什么币种」**——那要看付款前页面上显示的数字，
 > Webhook 里拿不到。要彻底闭环得在境外 IP 下**付款前**看一眼收银台。
 
+### 6. 退款接口（2026-12-11 对着官方文档核过，**未实测**）
+
+退款在平台上是**退款工单**（ticket）→ 执行后产生**退款记录**（record）两步。
+商户发起是服务端到服务端，调 API 的那一刻**自动批准**，直接进 `processing`，没有人工审核。
+
+```
+POST /v1/actions/refund-ticket/create-ticket    # 发起
+POST /v1/actions/refund-ticket/resubmit-ticket  # 失败/驳回后改金额重提
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `paymentId` | 是 | 要退的那笔**支付**号 `PAY_…`，不是订单号 |
+| `reason` | 是 | 对客户和后台可见的自由文本 |
+| `requestedAmount.amount` | 是 | 展示格式的字符串（`"10.50"`），**不是最小货币单位** |
+| `requestedAmount.currency` | 是 | ISO 4217，**必须和原支付币种一致** |
+| `refundTicketMerchantExternalId` | 否 | 业务侧退款单号，≤128 字符，**不是幂等键**（平台不查重，唯一性自担） |
+
+回包是 `data.ticket.{id, status, subjectId, refundTicketMerchantExternalId}`。
+`TKT_…` 是工单号，`subjectId` 就是传进去的 `paymentId`。
+
+**签名完全复用建会话那套**（`waffoApi.ts` 的 `signRequest()` / `buildAuthHeaders()`），
+只是换一个 path 常量，**不用另写一套鉴权**。
+
+`paymentId` 我们**本来就有**：入账时 `eventPrimaryId()` 把事件里的 `paymentId` 写进了
+`relay_pay_orders.external_id`，正是 `PAY_…`。不用为了退款再去 GraphQL 查一遍。
+
+**已知的业务限制**（文档里写死，不是我们的取舍）：
+
+| 限制 | 错误码 | 后果 |
+| --- | --- | --- |
+| 原支付必须已被 PSP 完全确认 | `409 not yet fully processed` | 付款 Webhook 刚到就立刻退会失败，**等 5–30 秒重试** |
+| 一笔支付**同时只能有一个**在途退款工单 | `409 A refund ticket already exists` | 得等现有工单结束才能再发 |
+| 一笔支付**只能退款一次** | `409 A refund record already exists` | **部分退款也算用掉这次机会**，剩下的钱再也退不出来 |
+| 退款金额不能超过账户可提款余额 | `409 Insufficient available balance` | 钱还在清算期（约 10 个工作日）时退不了 |
+| 原支付必须处于 `succeeded` | `409 Payment status is X` | 没付成功的单不能退 |
+
+> ⚠️ **最后一条「只能退一次」是 2026-12-11 用户实测确认的**：点「部分退款」后按钮直接变灰，
+> 提示「每笔退款只能退款一次」。**金额小于付款金额也一样算用掉。**
+> 这一条把「按比例精确退款」整条路堵死了——见下面「退款功能的设计结论」。
+
 ## 定下来的方案：CNY 定价
 
 **决定用 CNY 定价，不用 USD。** 理由三条：
@@ -456,3 +497,8 @@ AI 产品（`/chat`），就要做到：
   「第一笔真付款即验收」，此时至少要做到：日志能定位问题（已加 `body.mode` /
   验中钥匙的原值日志）、失败不丢事件（401 不落库、Waffo 重试约 33 分钟，可手动重放）。
   未决部分登记在 [技术债总账](ledger/TECH-DEBT.md)。
+- **退款接口还没实测过（2026-12-11 提出，未决）**。文档核对完了，见上面「退款接口」一节，
+  但没真调过一次。**最该先验的一件事**：`refundTicketMerchantExternalId` 平台**明确说不是幂等键**
+  （不查重，唯一性自担）。这意味着「同一笔退款重复提交」平台不会替我们挡，
+  只能靠自己那张申请单表的唯一约束。真要上线前，得在 Test 环境真实退一笔，
+  确认 `409 A refund record already exists` 和「余额不足」两条错误到底长什么样。
