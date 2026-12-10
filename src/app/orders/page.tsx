@@ -579,12 +579,12 @@ function openRefundModal() {
         $('refund-tip').textContent = '计算失败：' + (data.error || ('HTTP ' + res.status));
         return;
       }
-      const cny = Number(data.refundableCny) || 0;
+      const refundable = Number(data.refundableCny) || 0;
       const amt = $('refund-amount');
       amt.hidden = false;
-      amt.className = 'refundamount' + (cny > 0 ? '' : ' zero');
-      amt.textContent = cny > 0 ? cny2(cny) : '暂无可退金额';
-      $('refund-tip').textContent = cny > 0
+      amt.className = 'refundamount' + (refundable > 0 ? '' : ' zero');
+      amt.textContent = refundable > 0 ? cny(refundable) : '暂无可退金额';
+      $('refund-tip').textContent = refundable > 0
         ? '按账号已使用额度比例估算，实际退款金额以到账为准。'
         : '当前没有可退的金额。';
     })
