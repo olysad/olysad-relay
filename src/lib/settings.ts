@@ -2,6 +2,12 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 import { adminClient } from "./supabase";
 import { SUPABASE_SERVICE_KEY, statsEnabled } from "./config";
 import { parseTiersFromStorage, type ServiceFeeTier } from "./serviceFee";
+/*
+ * 反向依赖：settings → waffoApi（waffoApi 只依赖 node:crypto，不依赖 settings），
+ * 方向是单向的，所以不会成环。用它是因为「测试连接」必须和下单走**同一个**
+ * 私钥解析 / 签名函数——自己另写一套，就会出现「探测通过、下单签名失败」。
+ */
+import { WAFFO_API_BASE, WAFFO_CHECKOUT_PATH, loadPrivateKey, privateKeyPem, signRequest } from "./waffoApi";
 
 /**
  * 站点设置：存在 relay_settings（key/value 两列）。
@@ -63,16 +69,18 @@ export const SETTING_KEYS = {
    * 公开信息：公钥只能**验**签，泄漏它伪造不了任何请求（私钥仍在 Waffo 手里）。
    * 所以不登记进 SECRET_KEYS——登记了反而让管理员读不回来、没法核对页面上的键对不对。
    *
-   * ⚠️ **这是旧键，2026-12-10 拆成下面两个按环境分开的键**（W1）。它现在只剩一个身份：
+   * ⚠️ **这是旧键，2026-12-10 拆成下面两个按环境分开的键**。它现在只剩一个身份：
    * 「Test 那把的历史存放处」。拆键时库里已有的那一把实测就是 Test 的公钥，
    * 所以 `getWaffoWebhookPublicKey("test")` 在新键没配时会回退到它；
-   * **prod 永不回退**（回退就等于把 Test 的钥匙当正式环境用，正是 W1 要修的错）。
+   * **prod 永不回退**（回退就等于把 Test 的钥匙当正式环境用，正是这次拆键要修的错）；
+   * 来龙去脉见 `docs/ledger/HISTORY.md` 里 2026-12-10「Waffo 双公钥」那条。
    * 它**不进** SETTING_KEYS 之外任何地方，也不出现在 API 响应里，只以布尔形式露脸。
    * 保留这个常量只是为了别让老数据变成孤儿，键名不能改——改了就读不到了。
    */
   waffoWebhookPublicKey: "waffo_webhook_public_key",
   /**
-   * Waffo Webhook 验签公钥 · Test 环境（PEM，明码存）。2026-12-10 拆键（W1）。
+   * Waffo Webhook 验签公钥 · Test 环境（PEM，明码存）。2026-12-10 拆键。
+   * 为什么必须拆、为什么 prod 不回退，见 `docs/ledger/HISTORY.md` 里同日那条。
    *
    * **为什么必须拆成两个键**：Waffo 的 Test 与 Production 是**两套平台级密钥**
    * （所有店铺各共用一把，见 docs/future/WAFFO.md「环境是两套平台级公钥」）。
@@ -89,6 +97,48 @@ export const SETTING_KEYS = {
   waffoWebhookPublicKeyTest: "waffo_webhook_public_key_test",
   /** Waffo Webhook 验签公钥 · Production 环境（PEM，明码存）。理由见上面 Test 那个键 */
   waffoWebhookPublicKeyProd: "waffo_webhook_public_key_prod",
+  /*
+   * ── Waffo 收款渠道（2026-12-10，C1）────────────────────────────────
+   *
+   * 键名与 docs/future/W2-CONTRACT.md 第五节**逐字一致**，一个字母都不许改：
+   * 那一段是数据契约，改了之后老库里配好的值就读不到了（而且是静默读不到）。
+   *
+   * ⚠️ 渠道开关和运行环境是**两个正交的键**，不是一个三态：
+   * 原来设计成单个 `off`/`test`/`prod` 是错的——它把「给用户看哪条充值路径」
+   * 和「Waffo 走哪套密钥」压成了一维，切到 `test` 就等于把爱发电一起关掉，
+   * 而爱发电此刻还在收真钱。两条线现在是各自独立的两件事。
+   */
+
+  /**
+   * 充值渠道开关：页面上给用户看哪条充值路径。
+   *
+   * `"afdian"` = 只走爱发电（**默认值**，也就是加这个开关之前的行为）；
+   * `"waffo"` = 只走 Waffo；`"both"` = 两条都给用户选。
+   *
+   * 默认 `afdian` 而不是 `waffo`：开关默认值必须是「什么都不变」，
+   * 这样漏配、库读不到、配置写坏了，都退回现状而不是突然多出一条收款线。
+   */
+  waffoChannelMode: "waffo_channel_mode",
+  /**
+   * Waffo 的运行环境：用哪一套平台密钥、哪个 product_id。
+   *
+   * `"test"` / `"prod"`，**默认 `"test"`**。绝不可以默认成 prod——
+   * 那是真钱：配错一次就是「管理员以为在联调、用户真的被扣款」。
+   * 和上面的渠道开关**正交**：`waffo` + `test` 与 `both` + `prod` 都是合法组合。
+   */
+  waffoEnvironment: "waffo_environment",
+  /** Waffo 商户号（`MER_…`，两环境相同）。明码：不是秘密，后台要回显核对 */
+  waffoMerchantId: "waffo_merchant_id",
+  /** Waffo 店铺号（`STO_…`，两环境相同）。明码 */
+  waffoStoreId: "waffo_store_id",
+  /** 商品 ID · Test 环境（`PROD_…`）。明码；**两环境不同，别混** */
+  waffoProductIdTest: "waffo_product_id_test",
+  /** 商品 ID · Production 环境（`PROD_…`）。明码；填错这一项就是「测试价收真钱」或反过来 */
+  waffoProductIdProd: "waffo_product_id_prod",
+  /** 出站 API 私钥 · Test 环境（PKCS#8 PEM / 裸 base64）。**加密存储**，见 SECRET_KEYS */
+  waffoApiKeyTest: "waffo_api_key_test",
+  /** 出站 API 私钥 · Production 环境。**加密存储**——拿到它能替商户签单 */
+  waffoApiKeyProd: "waffo_api_key_prod",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -124,6 +174,18 @@ const SECRET_KEYS = new Set<string>([
   SETTING_KEYS.originVerifyKey,
   SETTING_KEYS.webSearchKey,
   SETTING_KEYS.r2SecretKey,
+  /*
+   * Waffo 出站 API 的两把私钥（2026-12-10，C1）。
+   *
+   * 必须是密文：拿到它 + merchant_id 就能**以本站商户身份签建会话请求**，
+   * 也就是能替我们开单、能查我们的订单。这跟 webhook 那两把公钥正相反
+   * （公钥只验签、伪造不了，所以故意不登记）。
+   *
+   * 和 r2_secret_key 一样，**漏登记不会报错**，只会在后台保存那一刻
+   * 静悄悄明文落库——备份、误贴日志、Supabase 表格页里全都看得到。
+   */
+  SETTING_KEYS.waffoApiKeyTest,
+  SETTING_KEYS.waffoApiKeyProd,
 ]);
 
 /* ---------------- 加密 ---------------- */
@@ -206,7 +268,7 @@ export function decryptValue(stored: string): string | null {
  * 本实例最多 60 秒内仍读旧值。所以后台保存一律走 setSetting，它会主动失效缓存。
  * 想立刻强刷：调 invalidateSetting / invalidateAllSettings，或者等 TTL。
  */
-const SETTINGS_CACHE_MS = 60_000;
+export const SETTINGS_CACHE_MS = 60_000;
 
 /** 一条缓存：什么时候存的 + 值。原始 value 和「解密后的明文」共用这个结构 */
 type CacheEntry = { at: number; value: string | null };
@@ -791,7 +853,7 @@ export interface SettingsSummary {
    * 一旦这个对象里能拿到明文，前后端的边界就守不住了（总有人会把它直接回显到页面上，
    * 而那页面的 HTML 会被缓存、被截图、被贴进 issue）。
    *
-   * `legacy` 单独列出来是为了让 W1 的收尾可见：Test 环境正靠旧键兜底时，
+   * `legacy` 单独列出来是为了让拆键的收尾可见：Test 环境正靠旧键兜底时，
    * `test: false` 但 `legacy: true`——此时后台该提示「把旧键搬进 Test 键」，而不是
    * 笼统地说「没配公钥」。`prod` 为 false 就意味着**真实付款现在一定验签失败**
    * （prod 不回退），所以界面上它该比 test 更醒目。
@@ -804,6 +866,43 @@ export interface SettingsSummary {
       prod: boolean;
       /** 旧单键 `waffo_webhook_public_key` 还在不在（Test 环境会拿它兜底） */
       legacy: boolean;
+    };
+    /**
+     * 收款渠道（2026-12-10，C1）。跟上面的 `webhook_keys`（收事件）是**两条线**：
+     * 那边管「Waffo 付完款能不能通知到我们」，这边管「用户能不能从 Waffo 下单」。
+     *
+     * 两个开关正交，界面上是两个独立控件，不是一个三选一：
+     *   - `channel_mode` 决定 `/orders` 页面给用户看哪条充值路径；
+     *   - `environment` 决定 Waffo 那条线用哪套密钥 / 哪个 product_id。
+     *
+     * 回显的规则：
+     *   - `channel_mode` / `environment` 回**生效值**（非法 / 没配都是兜底值，
+     *     跟运行时实际行为一致），另外各给一个 `*_configured` 区分「库里显式配过」
+     *     和「没配、用的是默认值」——后台要能提示「你现在用的是默认的 afdian」；
+     *   - 明文几项（merchant / store / 两个产品 ID）**完整回显**：不是秘密，
+     *     而且 product_id test / prod 填反是最容易犯的错，回显才能人眼比对；
+     *   - **两把私钥只有打码预览**（`maskSecret`），任何情况下都不回明文。
+     */
+    channel: {
+      /** 页面上给用户看哪条充值路径（生效值） */
+      channel_mode: WaffoChannelMode;
+      /** 库里显式配过没有；false = 用的是默认值 `afdian` */
+      channel_mode_configured: boolean;
+      /** Waffo 走哪套密钥（生效值） */
+      environment: WaffoEnv;
+      /** 库里显式配过没有；false = 用的是默认值 `test` */
+      environment_configured: boolean;
+      merchant_id: string | null;
+      store_id: string | null;
+      product_id_test: string | null;
+      product_id_prod: string | null;
+      /** 两把私钥的打码状态。**只给 preview，明文永远不出后端** */
+      api_key_test: SecretView;
+      api_key_prod: SecretView;
+      /** 两个环境各自配齐没有（merchant + store + 该环境 product + 该环境私钥） */
+      ready: { test: boolean; prod: boolean };
+      /** **当前生效环境**还缺哪几项（键名）；齐全时为空数组 */
+      missing: string[];
     };
   };
 }
@@ -860,6 +959,15 @@ export async function settingsSummary(): Promise<SettingsSummary> {
   const waffoTest = (await getSetting(SETTING_KEYS.waffoWebhookPublicKeyTest))?.trim() || "";
   const waffoProd = (await getSetting(SETTING_KEYS.waffoWebhookPublicKeyProd))?.trim() || "";
   const waffoLegacy = (await getSetting(SETTING_KEYS.waffoWebhookPublicKey))?.trim() || "";
+  /*
+   * 收款渠道（C1）：**每个开关都单独读一次原始值**，而不是只用 parse 后的生效值。
+   * parse 会把「没配」和「配了非法值」一起压成默认值，后台就没法区分该提示
+   * 「你现在用的是默认的 afdian」还是「你配的东西被当成默认值了、去检查一下」。
+   */
+  const waffoChannelRaw = (await getSetting(SETTING_KEYS.waffoChannelMode))?.trim() || null;
+  const waffoEnvRaw = (await getSetting(SETTING_KEYS.waffoEnvironment))?.trim() || null;
+  // 就绪判定复用 getWaffoReadiness：保证「后台显示配齐了」和「下单能不能过」是同一个口径
+  const waffoReady = await getWaffoReadiness();
   return {
     upstream_key: upstream,
     pricing_source: {
@@ -889,6 +997,22 @@ export async function settingsSummary(): Promise<SettingsSummary> {
         prod: Boolean(waffoProd),
         legacy: Boolean(waffoLegacy),
       },
+      channel: {
+        channel_mode: parseWaffoChannelMode(waffoChannelRaw),
+        channel_mode_configured: waffoChannelRaw != null,
+        environment: parseWaffoEnvironment(waffoEnvRaw),
+        environment_configured: waffoEnvRaw != null,
+        // 明文几项完整回显（不是秘密；product_id 的 test / prod 填反要靠人眼比对）
+        merchant_id: (await getSetting(SETTING_KEYS.waffoMerchantId))?.trim() || null,
+        store_id: (await getSetting(SETTING_KEYS.waffoStoreId))?.trim() || null,
+        product_id_test: (await getSetting(SETTING_KEYS.waffoProductIdTest))?.trim() || null,
+        product_id_prod: (await getSetting(SETTING_KEYS.waffoProductIdProd))?.trim() || null,
+        // 两把私钥走 secretView：只给打码预览 + 更新时间，明文不出后端
+        api_key_test: await secretView(SETTING_KEYS.waffoApiKeyTest),
+        api_key_prod: await secretView(SETTING_KEYS.waffoApiKeyProd),
+        ready: { test: waffoReady.test, prod: waffoReady.prod },
+        missing: waffoReady.missing,
+      },
     },
   };
 }
@@ -917,8 +1041,9 @@ export const WAFFO_ENVS: readonly WaffoEnv[] = ["test", "prod"];
  *
  * **除此之外一律 null，不兜底猜**：空 / 未知值 / `production` 之类的变体 / 前面带空白，
  * 全部返回 null，调用方必须当「拒绝」处理（见 webhook 路由）。这里绝不能默认返回
- * "test" 或 "prod"：给个默认值等于替攻击者选了一把钥匙，而 W1 的教训恰恰是
- * 「默认落到 Test」这件事被当成无害的便利，结果正式付款全部验签失败。
+ * "test" 或 "prod"：给个默认值等于替攻击者选了一把钥匙，而那次拆键的教训恰恰是
+ * 「默认落到 Test」这件事被当成无害的便利，结果正式付款全部验签失败
+ * （见 `docs/ledger/HISTORY.md` 2026-12-10 那条）。
  *
  * 纯函数、无 I/O：解析规则就是安全规则，单测里能直接覆盖。
  */
@@ -993,4 +1118,575 @@ export async function getWaffoWebhookPublicKey(env: WaffoEnv): Promise<string | 
  */
 export async function hasLegacyWaffoWebhookKey(): Promise<boolean> {
   return (await readWaffoKey(SETTING_KEYS.waffoWebhookPublicKey)) != null;
+}
+
+/* ---------------- Waffo 收款渠道开关 + 出站凭据（2026-12-10，C1） ---------------- */
+
+/*
+ * ⚠️ 这一节是**两个开关的唯一事实源**：白名单、解析规则、默认值只在这里一份。
+ *
+ * lib/waffoCredentials.ts 曾经自己写过一份 `parseWaffoChannelMode`（旧三态
+ * `off`/`test`/`prod`），那是必须消灭的东西——两份白名单一起改、改漏一处就分叉，
+ * 正是项目里 `esc()` 被拷了五份的老毛病。**别处不许再定义同名解析器**，
+ * 需要就 `import { parseWaffoChannelMode } from "@/lib/settings"` 或原样 re-export。
+ *
+ * 这一节**只放「配置的定义与读取」**，不放业务组装：
+ * 下单要用的一整套（模式 + 环境 + 凭据 + 缺哪几项）由 lib/waffoCredentials.ts 组装，
+ * 这里再导出一个竞争性的 getWaffoChannelConfig 只会让「到底以哪份为准」说不清。
+ */
+
+/**
+ * 充值渠道开关的三个取值：给用户看哪条充值路径。
+ *
+ * 只有三个，**故意没有 `off`**：关掉整个充值入口是另一件事（爱发电有自己的
+ * `afdian_enabled`），把「全关」混进这个键会让「Waffo 关不关」和「爱发电关不关」
+ * 又变成一维——那正是这次修掉的错。
+ */
+export type WaffoChannelMode = "afdian" | "waffo" | "both";
+
+/** 合法取值，顺序固定（默认值 `afdian` 在前）；后台下拉和错误文案都照这个顺序 */
+export const WAFFO_CHANNEL_MODES: readonly WaffoChannelMode[] = ["afdian", "waffo", "both"];
+
+/** 没配过 / 配坏了时生效的渠道开关：**加这个开关之前的行为**（只走爱发电） */
+export const DEFAULT_WAFFO_CHANNEL_MODE: WaffoChannelMode = "afdian";
+
+/** Waffo 运行环境的合法取值。复用上面 webhook 那一节的 `WaffoEnv`，不另造一个同名概念 */
+export const WAFFO_ENVIRONMENTS: readonly WaffoEnv[] = WAFFO_ENVS;
+
+/** 没配过 / 配坏了时生效的环境：**test**。落 prod 就是真钱，绝不能当默认值 */
+export const DEFAULT_WAFFO_ENVIRONMENT: WaffoEnv = "test";
+
+/**
+ * 解析渠道开关。
+ *
+ * **非法值 / 未配置 / 空白一律 → "afdian"（fail-closed）**：退回「只有爱发电」，
+ * 也就是没接 Waffo 之前的样子。方向是「少开一条线」，不是「多开一条口子」。
+ *
+ * 和 `parseIpTrustMode` 不一样：这里**也接受大小写不敏感**（`AFDIAN` / `Both` 都认）。
+ * 理由是这条校验发生在**保存时由 API 拦截**（见 `setWaffoChannelMode` 里抛错的路径），
+ * 运行时这个函数只是兜底；宽松大小写不会扩大攻击面——取值域是封闭的，
+ * 不认识的仍然是 `afdian`。webhook 验签那边不吃宽松，那是另一回事（看 parseWaffoEnv）。
+ *
+ * 纯函数、无 I/O：解析规则就是安全规则，单测直接覆盖。
+ */
+export function parseWaffoChannelMode(raw: string | null | undefined): WaffoChannelMode {
+  const v = (raw ?? "").trim().toLowerCase();
+  return (WAFFO_CHANNEL_MODES as readonly string[]).includes(v)
+    ? (v as WaffoChannelMode)
+    : DEFAULT_WAFFO_CHANNEL_MODE;
+}
+
+/**
+ * 解析 Waffo 运行环境。
+ *
+ * **非法值 / 未配置 / 空白一律 → "test"（fail-closed）**。
+ *
+ * 这条默认值方向特别要紧，单独说清楚：这里**绝不能**像别处那样「落回生产」。
+ * 配错一个词就切到 `prod` 等于「管理员以为还在联调，用户真的被扣钱」——
+ * 少收一笔测试单没有任何代价，误收一笔真钱是不可撤销的。
+ *
+ * 大小写口径与上面 `parseWaffoChannelMode` 一致（保存时 API 会拦非法值，这里是运行时兜底）。
+ */
+export function parseWaffoEnvironment(raw: string | null | undefined): WaffoEnv {
+  const v = (raw ?? "").trim().toLowerCase();
+  return (WAFFO_ENVIRONMENTS as readonly string[]).includes(v) ? (v as WaffoEnv) : DEFAULT_WAFFO_ENVIRONMENT;
+}
+
+/**
+ * 当前生效的渠道开关。读不到（没配 Supabase / 读库失败 / 表里没有）→ `afdian`，不抛。
+ *
+ * 走 `getSetting`，所以带 60 秒内存缓存：`/orders` 每个请求都要读它，
+ * 不值得每请求查一次库（代价是多实例下最多 60 秒才会全站看到切换，见 SETTINGS_CACHE_MS）。
+ */
+export async function getWaffoChannelMode(): Promise<WaffoChannelMode> {
+  return parseWaffoChannelMode(await getSetting(SETTING_KEYS.waffoChannelMode));
+}
+
+/** 当前生效的 Waffo 环境。读不到 → `test`，不抛（理由见 parseWaffoEnvironment） */
+export async function getWaffoEnvironment(): Promise<WaffoEnv> {
+  return parseWaffoEnvironment(await getSetting(SETTING_KEYS.waffoEnvironment));
+}
+
+/**
+ * 管理员改渠道开关。**非法值抛错**（让调用方有回 400 的机会），而不是悄悄写成 `afdian`：
+ * 后台点了保存、回 200 一片绿，实际配置没写进去——那是更难查的一类故障。
+ *
+ * 传 null / 空串 = 清除这一项（回落到未配置，生效值同样是 `afdian`）。
+ * 写法照抄 `setIpTrustMode`。
+ *
+ * **生效范围（两个开关都适用）**：写成功后 `setSetting` 内部会 `invalidateSetting`，
+ * 所以**本实例立刻生效**（不用等 60 秒 TTL）。多实例部署下别的实例收不到通知，
+ * 最坏 `SETTINGS_CACHE_MS`（60 秒）后才看到新值——「切到 prod 后头一分钟仍可能按
+ * test 建会话」就是这段窗口，后果和提醒见 `waffoEnvironmentSwitchWarning`。
+ */
+export async function setWaffoChannelMode(mode: string | null): Promise<void> {
+  const raw = (mode ?? "").trim();
+  if (!raw) {
+    await setSetting(SETTING_KEYS.waffoChannelMode, null);
+    return;
+  }
+  const v = raw.toLowerCase();
+  if (!(WAFFO_CHANNEL_MODES as readonly string[]).includes(v)) {
+    throw new Error(`waffo_channel_mode 非法：${raw}（可选 ${WAFFO_CHANNEL_MODES.join(" / ")}）`);
+  }
+  await setSetting(SETTING_KEYS.waffoChannelMode, v);
+}
+
+/**
+ * 管理员改 Waffo 环境。**非法值抛错**，语义与理由同 `setWaffoChannelMode`。
+ *
+ * 传 null / 空串 = 清除（回落到未配置，生效值同样是 `test`，也就是**不会**变成 prod）。
+ *
+ * 本实例写成功后立刻生效；**多实例下有最坏 60 秒的窗口**，这段时间里别的实例仍按旧环境
+ * 建会话——从 test 切到 prod 时，后果是「用户付了真钱、订单却标成 test，入账时
+ * environment 对不上被拒」，钱会卡在待处理。所以：
+ *   1. 后台在切换成功的提示里明确写了「等一分钟再开始收款」（见 `waffoEnvironmentSwitchWarning`）；
+ *   2. 入账侧遇到环境不匹配必须记 anomaly 并报警，**不能静默丢掉**（那是 task-2 的写域）。
+ */
+export async function setWaffoEnvironment(env: string | null): Promise<void> {
+  const raw = (env ?? "").trim();
+  if (!raw) {
+    await setSetting(SETTING_KEYS.waffoEnvironment, null);
+    return;
+  }
+  const v = raw.toLowerCase();
+  if (!(WAFFO_ENVIRONMENTS as readonly string[]).includes(v)) {
+    throw new Error(`waffo_environment 非法：${raw}（可选 ${WAFFO_ENVIRONMENTS.join(" / ")}）`);
+  }
+  await setSetting(SETTING_KEYS.waffoEnvironment, v);
+}
+
+/**
+ * 切换 Waffo 环境之后要提醒管理员的那句话，**只在这一个地方定义**。
+ *
+ * 为什么要放到后端：这段文案描述的是服务端的缓存行为（`SETTINGS_CACHE_MS`），
+ * 写死在前端脚本里就等于「后端改 TTL、前端还说着 60 秒」，两边迟早对不上。
+ * 前端只负责把它显示出来，不自己拼这个数字。
+ *
+ * 内容分两种，因为「切到 prod」和「切回 test」的危险方向完全不同：
+ *   - 切到 **prod**：最坏 60 秒窗口内，别的实例仍按 **test** 建会话。
+ *     后果是**用户付了真钱、订单却标成 test**，入账时环境对不上会被拒——钱卡住。
+ *     所以必须等满一个窗口再开始收款。这个方向是「钱真的收进了一个没被认领的地方」。
+ *   - 切回 **test**：窗口内别的实例仍按 **prod** 建会话。后果是用户按 test 的预期
+ *     付了一笔**真钱**（本质是误收），要退款。同样要等窗口过去。
+ *
+ * @param to 切换后的目标环境
+ * @returns 给 `tip()` 用的一句话；调用方负责显示，不要自己改写数字部分
+ */
+export function waffoEnvironmentSwitchWarning(to: WaffoEnv): string {
+  const seconds = Math.round(SETTINGS_CACHE_MS / 1000);
+  if (to === "prod") {
+    return (
+      `已切到 prod。**本机立刻生效，但全站最多要 ${seconds} 秒**（多实例各自缓存）。` +
+      `这段窗口里别的实例仍可能按 test 建会话：用户付了真钱、订单却标成 test，` +
+      `入账时环境对不上会被拒。**建议等满一分钟再对外开始收款。**`
+    );
+  }
+  return (
+    `已切回 test。**本机立刻生效，但全站最多要 ${seconds} 秒**：` +
+    `窗口内别的实例仍可能按 prod 建会话，用户可能付出一笔真钱。建议等满一分钟再公开下单入口。`
+  );
+}
+
+/**
+ * Waffo 出站凭据的明文部分 + 两把私钥的**内容**。
+ *
+ * **这是服务端内部类型**，两把 `apiKey*` 是解密后的私钥明文：
+ * 绝不能回给前端、不能进日志、不能进审计 detail。后台要看「配没配」走 `waffoSettingsView`。
+ *
+ * 两份私钥一起返回（而不是像 waffoCredentials 那样只给当前环境那一把）是**有意为之**：
+ * 这个函数只给「配没配齐」和后台状态用，两把都解出来才能分别回答
+ * 「Test 那把能不能签」「Prod 那把能不能签」。下单链路请用 lib/waffoCredentials.ts
+ * 的 `getWaffoApiKey(env)`，它只碰当前环境那一把。
+ */
+export interface WaffoSettings {
+  channelMode: WaffoChannelMode;
+  environment: WaffoEnv;
+  merchantId: string;
+  storeId: string;
+  productIdTest: string;
+  productIdProd: string;
+  apiKeyTest: string;
+  apiKeyProd: string;
+}
+
+/** 这几个字段是 WaffoSettings 的明文项，和 SETTING_KEYS 一一对应（顺序就是后台卡片的顺序） */
+const WAFFO_PLAIN_FIELDS = {
+  merchantId: SETTING_KEYS.waffoMerchantId,
+  storeId: SETTING_KEYS.waffoStoreId,
+  productIdTest: SETTING_KEYS.waffoProductIdTest,
+  productIdProd: SETTING_KEYS.waffoProductIdProd,
+} as const;
+
+/** 这两个是加密项，读的时候必须走 getSecret（getSetting 拿到的是密文） */
+const WAFFO_SECRET_FIELDS = {
+  apiKeyTest: SETTING_KEYS.waffoApiKeyTest,
+  apiKeyProd: SETTING_KEYS.waffoApiKeyProd,
+} as const;
+
+/** 读一项明文配置：trim 过，空串归一成空串（不是 null——这个类型里空 = 没配） */
+async function readWaffoPlain(key: string): Promise<string> {
+  return (await getSetting(key))?.trim() || "";
+}
+
+/**
+ * 读 Waffo 的全部配置（含两把私钥明文）。
+ *
+ * 渠道开关和环境**也一起读**：后台那一张卡片要同时显示「开关在哪一档、用的哪套密钥」，
+ * 分两次读会让界面出现「开关已经是 prod、密钥还显示 test」这类中间态闪一下。
+ *
+ * 私钥解析失败（换了 SETTINGS_SECRET）返回空串，等价于「没配」——
+ * 不是抛错：一个解不开的私钥应该让渠道整体不可用（fail-closed），而不是把后台设置页打挂。
+ */
+export async function getWaffoSettings(): Promise<WaffoSettings> {
+  const [channelMode, environment, merchantId, storeId, productIdTest, productIdProd, apiKeyTest, apiKeyProd] =
+    await Promise.all([
+      getWaffoChannelMode(),
+      getWaffoEnvironment(),
+      readWaffoPlain(WAFFO_PLAIN_FIELDS.merchantId),
+      readWaffoPlain(WAFFO_PLAIN_FIELDS.storeId),
+      readWaffoPlain(WAFFO_PLAIN_FIELDS.productIdTest),
+      readWaffoPlain(WAFFO_PLAIN_FIELDS.productIdProd),
+      getSecret(WAFFO_SECRET_FIELDS.apiKeyTest),
+      getSecret(WAFFO_SECRET_FIELDS.apiKeyProd),
+    ]);
+  return {
+    channelMode,
+    environment,
+    merchantId,
+    storeId,
+    productIdTest,
+    productIdProd,
+    apiKeyTest: apiKeyTest?.trim() || "",
+    apiKeyProd: apiKeyProd?.trim() || "",
+  };
+}
+
+/**
+ * 管理员改 Waffo 凭据。字段不传 = 不动；传空串 = 清除这一项。
+ *
+ * **只写凭据，不写两个开关**：开关有各自的 setter，混进来会让「保存凭据」
+ * 顺手把运营开关也改了（而且非法值该抛错还是该忽略，两种语义搅在一起）。
+ *
+ * 私钥走 `setSetting` 即可：加密与否由 `SECRET_KEYS` 决定，这里不做加密。
+ */
+export async function setWaffoSettings(input: {
+  merchantId?: string | null;
+  storeId?: string | null;
+  productIdTest?: string | null;
+  productIdProd?: string | null;
+  apiKeyTest?: string | null;
+  apiKeyProd?: string | null;
+}): Promise<void> {
+  if (input.merchantId !== undefined) await setSetting(WAFFO_PLAIN_FIELDS.merchantId, input.merchantId);
+  if (input.storeId !== undefined) await setSetting(WAFFO_PLAIN_FIELDS.storeId, input.storeId);
+  if (input.productIdTest !== undefined) await setSetting(WAFFO_PLAIN_FIELDS.productIdTest, input.productIdTest);
+  if (input.productIdProd !== undefined) await setSetting(WAFFO_PLAIN_FIELDS.productIdProd, input.productIdProd);
+  if (input.apiKeyTest !== undefined) await setSetting(WAFFO_SECRET_FIELDS.apiKeyTest, input.apiKeyTest);
+  if (input.apiKeyProd !== undefined) await setSetting(WAFFO_SECRET_FIELDS.apiKeyProd, input.apiKeyProd);
+}
+
+/**
+ * 某一个环境「配齐了没有」的判定 —— 和运行时下单的判定**必须同一个口径**。
+ *
+ * 一个环境要能建会话，需要这四项齐全：
+ *   merchant_id + store_id（两环境共用）+ 该环境的 product_id + 该环境的私钥。
+ *
+ * 私钥只回布尔：这里只回答「缺不缺」，回答不了「对不对」（对不对要去后台点「测试连接」）。
+ */
+export interface WaffoEnvReadiness {
+  test: boolean;
+  prod: boolean;
+  /** 当前生效环境实际缺哪几项（键名，可直接拼进提示）；齐全时是空数组 */
+  missing: string[];
+  /** 当前生效环境能不能建会话（= missing 为空 && 渠道开关不是 afdian） */
+  usable: boolean;
+}
+
+/**
+ * 「测试连接」的本地探测结果。
+ *
+ * 分两层验：
+ *
+ *   **本地层（永远做）**：四把凭据齐不齐、私钥能不能解析成 RSA PKCS#8、
+ *   用这把私钥算出一份真实的 RSA-SHA256 签名是否成功。这一层不联网、不花钱。
+ *
+ *   **远程只读层（`probeRemote: true` 时做）**：用同一把私钥签名，去打 Waffo 的
+ *   **GraphQL 读接口** `POST /v1/graphql`，发一条纯查询 `query { stores { id name status } }`。
+ *   - 这是**读查询**，不建会话、不建订单、不改任何数据（官方架构说明：REST `/v1/actions/*`
+ *     是写，GraphQL `/v1/graphql` 是读）；
+ *   - 因此它能真正回答「**Waffo 认不认这把钥匙**」——签名不对会 401，
+ *     而本地层永远验不出这一点。
+ *   - **为什么不用 `create-session` 做探针**：那个是写接口，调一次就往商户后台扔一张
+ *     订单，在 prod 环境还可能被真的付掉。在「检查一下配置」这个场景里，那是不可接受的。
+ *
+ * **拿到店铺信息后的处理**：只用于判断「成功 / 失败」，响应体里的 `name` 之类
+ * **不返回给前端、不进日志**（它属于商户的经营信息，和这个探测的目的无关）。
+ * 返回结果里只留「查到了几条」这种计数。
+ *
+ * 界面上必须把这个边界讲明白：远程层通过 = 钥匙被 Waffo 认了，
+ * 但仍**不等于**「一定能收款」（商品配置、环境、风控都还可能在更后面拦）。
+ */
+export interface WaffoCredentialCheck {
+  /** 目标环境（就是当前生效的 `waffo_environment`） */
+  env: WaffoEnv;
+  /**
+   * 远程只读层跑没跑成（`probeRemote: false` 时恒为 false）。
+   *
+   * 单独一个字段是因为它和 `ok` 是两件事：`ok` 说的是「本地能力齐了」，
+   * 这个说的是「Waffo 到底认不认这把钥匙」。界面要能分开显示。
+   */
+  remote: boolean;
+  /** 整体是否可用（缺项为空 && merchant/store 都在 && 私钥能解析能签名） */
+  ok: boolean;
+  /** 缺哪几项（键名）；齐全时为空数组 */
+  missing: string[];
+  /**
+   * 每一项的检查结果，按「缺项 → 格式 → 签名」的顺序，好让人逐条看。
+   *
+   * `level` 而不是单纯的 `ok`：因为「ID 前缀不像 Waffo 的写法」是**提醒**不是失败
+   * （Waffo 换生成规则时不该卡死合法配置）。界面按 level 分色：
+   * `ok` 绿、`warn` 黄（不影响 ok 结论）、`fail` 红（并说明 Ok 为什么是 false）。
+   */
+  steps: { name: string; level: "ok" | "warn" | "fail"; detail: string }[];
+}
+
+/**
+ * 检查当前（或指定）环境的 Waffo 出站凭据是否**在本地**可用。
+ *
+ * 永远不抛：任何异常都折进 `steps` 里那条的 `detail`，因为这是一个「给人看结果」的接口，
+ * 抛出去只会变成 500 把人引去查数据库。
+ *
+ * ⚠️ 返回值里**绝不能带私钥内容或它的片段**：`detail` 只描述「能不能解析」，
+ * 不描述「它长什么样」。
+ */
+export async function checkWaffoCredentials(
+  env: WaffoEnv,
+  opts: { probeRemote?: boolean } = {},
+): Promise<WaffoCredentialCheck> {
+  const s = await getWaffoSettings();
+  const targetEnv = env;
+  const steps: WaffoCredentialCheck["steps"] = [];
+
+  /*
+   * 第 1 步：四个 ID 类凭据齐不齐。
+   * 这里**不判渠道开关**：开关是「给用户看哪条路」，和「凭据配得对不对」是两件事，
+   * 混进来会让「waffo 还没上线，所以测试连接一直红」变成误导。
+   */
+  const missing: string[] = [];
+  if (!s.merchantId) missing.push(SETTING_KEYS.waffoMerchantId);
+  if (!s.storeId) missing.push(SETTING_KEYS.waffoStoreId);
+  const productId = targetEnv === "prod" ? s.productIdProd : s.productIdTest;
+  const apiKey = targetEnv === "prod" ? s.apiKeyProd : s.apiKeyTest;
+  if (!productId) missing.push(targetEnv === "prod" ? SETTING_KEYS.waffoProductIdProd : SETTING_KEYS.waffoProductIdTest);
+  if (!apiKey) missing.push(targetEnv === "prod" ? SETTING_KEYS.waffoApiKeyProd : SETTING_KEYS.waffoApiKeyTest);
+  steps.push({
+    name: "凭据齐全",
+    level: missing.length ? "fail" : "ok",
+    detail: missing.length ? `缺少：${missing.join(" / ")}` : "merchant / store / 商品 ID / 私钥 都在",
+  });
+  if (missing.length) {
+    return { env: targetEnv, ok: false, remote: false, missing, steps };
+  }
+
+  /*
+   * 第 2 步：ID 的形状。
+   *
+   * **只做「前缀 + 长度」这种粗检，不硬验格式**：Waffo 换了 ID 的生成规则时，
+   * 这里卡死就成了「合理的配置存不进去」，比放过去更糟。所以形状不对只算「警告」，
+   * 不参与 ok 判定——但要说出来，因为把 test 的商品 ID 填进 prod 那一格
+   * 是这个面板最常见的错，而它恰好表现为前缀一样、内容不对。
+   */
+  const shapeWarn: string[] = [];
+  if (!/^MER_/.test(s.merchantId)) shapeWarn.push("merchant_id 不以 MER_ 开头");
+  if (!/^STO_/.test(s.storeId)) shapeWarn.push("store_id 不以 STO_ 开头");
+  if (!/^PROD_/.test(productId)) shapeWarn.push(`product_id_${targetEnv} 不以 PROD_ 开头`);
+  steps.push({
+    name: "ID 形状",
+    // 永远不是 fail：前缀不对只是提醒（见上面那段注释），不影响 ok 结论
+    level: shapeWarn.length ? "warn" : "ok",
+    detail: shapeWarn.length ? `注意：${shapeWarn.join("；")}（只是提醒，不阻止使用）` : "前缀符合 Waffo 的写法",
+  });
+
+  /*
+   * 第 3 步：私钥能不能解析成 RSA PKCS#8。
+   *
+   * 用 `waffoApi` 里那份**同一个** `loadPrivateKey`，不在这里另写一套解析——
+   * 「测试连接通过、下单却签名失败」是这里最不能出现的结果，两边用同一个函数才能保证不漂。
+   * 异常文案原样转出去：它已经排除了密钥内容（见 lib/waffoApi.ts 的说明）。
+   */
+  let pemForSign = "";
+  try {
+    const key = loadPrivateKey(apiKey);
+    // 能解析出 key 之后仍然走一遍 privateKeyPem：签名用的就是它，保持同一条路径
+    pemForSign = privateKeyPem(apiKey);
+    steps.push({
+      name: "私钥可解析",
+      level: "ok",
+      detail: `${targetEnv} 环境的私钥是合法的 ${String(key.asymmetricKeyType).toUpperCase()} PKCS#8 私钥`,
+    });
+  } catch (e) {
+    steps.push({ name: "私钥可解析", level: "fail", detail: (e as Error).message });
+    return { env: targetEnv, ok: false, remote: false, missing: [], steps };
+  }
+
+  /*
+   * 第 4 步：真算一次签名。
+   *
+   * 用一个**假的** path 和 body 签，不指向任何真实端点——目的是验证「这段私钥材料
+   * 能完整走完 RSA-SHA256 签名」，而不是发出请求。签名结果本身也不回给前端
+   * （它不是秘密，但也没用处，回了只会让人以为「这是要拿去用的」）。
+   */
+  try {
+    signRequest({
+      method: "POST",
+      path: WAFFO_CHECKOUT_PATH,
+      timestamp: Math.floor(Date.now() / 1000),
+      bodyStr: JSON.stringify({ probe: true }),
+      privateKeyPem: pemForSign,
+    });
+    steps.push({ name: "签名自检", level: "ok", detail: "已用这把私钥成功算出一次 RSA-SHA256 签名" });
+  } catch (e) {
+    steps.push({ name: "签名自检", level: "fail", detail: (e as Error).message });
+    return { env: targetEnv, ok: false, remote: false, missing: [], steps };
+  }
+
+  /* ---- 远程只读层：Waffo 认不认这把钥匙（需要 probeRemote） ---- */
+  if (!opts.probeRemote) {
+    steps.push({
+      name: "Waffo 侧验签",
+      level: "warn",
+      detail: "本次没有联网探测，所以只能确认本地能力；「Waffo 认不认这把钥匙」未验证",
+    });
+    return { env: targetEnv, ok: true, remote: false, missing: [], steps };
+  }
+
+  const remote = await probeWaffoReadOnly(s.merchantId, pemForSign);
+  steps.push({ name: "Waffo 侧验签", level: remote.ok ? "ok" : "fail", detail: remote.detail });
+  return { env: targetEnv, ok: remote.ok, remote: remote.ok, missing: [], steps };
+}
+
+/** 远程只读探针的超时。它是「点一下按钮」的交互，不能把人吊太久 */
+const WAFFO_PROBE_TIMEOUT_MS = 10_000;
+
+/**
+ * 用签名去打 Waffo 的 GraphQL **读**接口，只发一条纯查询。
+ *
+ * 这条 query 是官方文档里的认证示例（`query { stores { id name status } }`）：
+ * **纯读**，不建会话、不建订单、不改数据。用 API Key 签名时不需要 `X-Environment`
+ * （环境由「哪把钥匙签成功」决定，和下单那条线同一个口径）。
+ *
+ * 返回值里**只有结论和计数**：响应体里的店铺名之类一律不往外带——
+ * 那是商户的经营信息，跟「钥匙能不能用」无关，没必要让它进入响应 / 日志 / 截图。
+ *
+ * 分类要能让管理员分清修法：
+ *   - 401 → 签名不被接受（钥匙错了 / 环境不对：test 的钥匙签 prod 的单）；
+ *   - 403 → 钥匙有效但没权限；
+ *   - 网络 / 超时 → 不是配置问题，是该稍后再试；
+ *   - 200 且带 errors → 签名过了，但查询本身有问题（这时 Waffo 已经认了钥匙）。
+ */
+export async function probeWaffoReadOnly(
+  merchantId: string,
+  privateKeyPemStr: string,
+): Promise<{ ok: boolean; detail: string }> {
+  const path = "/v1/graphql";
+  /*
+   * body 只序列化一次，**同一个字符串**既算摘要又当请求体——
+   * 分两次 stringify 会得到内容相同但字节未必一致的串，而签名认的是字节。
+   * 口径与下单那条线（waffoOrders 的 ensureSessionFor）完全一致。
+   */
+  const bodyStr = JSON.stringify({
+    query: "query { stores { id name status } }",
+    variables: {},
+  });
+  let res: Response;
+  try {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = signRequest({ method: "POST", path, timestamp, bodyStr, privateKeyPem: privateKeyPemStr });
+    res = await fetch(`${WAFFO_API_BASE}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Merchant-Id": merchantId,
+        "X-Timestamp": String(timestamp),
+        "X-Signature": signature,
+        "User-Agent": "olysad-relay/1.0",
+      },
+      body: bodyStr,
+      signal: AbortSignal.timeout(WAFFO_PROBE_TIMEOUT_MS),
+      cache: "no-store",
+    });
+  } catch (e) {
+    // 网络层失败（DNS / 超时 / 连接被拒）：**不是配置错**，文案要说清楚，免得人去重配凭据
+    const msg = (e as Error).message ?? String(e);
+    return { ok: false, detail: `请求 Waffo 失败（不是凭据问题，稍后重试）：${msg}` };
+  }
+
+  if (res.status === 401) {
+    return {
+      ok: false,
+      detail:
+        "Waffo 拒绝了签名（401）：这把私钥不被接受。常见原因是把 Test 的钥匙填进了 Prod（或反过来），" +
+        "或者私钥已经在该环境的 Waffo 后台被删除。",
+    };
+  }
+  if (res.status === 403) {
+    return { ok: false, detail: "Waffo 认了签名但拒绝访问（403）：这把钥匙的权限不够，去 Waffo 后台检查 API Key 的角色" };
+  }
+  if (!res.ok) {
+    return { ok: false, detail: `Waffo 返回 ${res.status}，未能确认凭据是否可用` };
+  }
+
+  /*
+   * 200：签名已经通过（网关层过了才会走到查询）。
+   * 下面只是确认查询本身没报错——**这一步失败不影响「钥匙被认了」这个结论**，
+   * 但要说出来，否则一条 GraphQL 报错会被误读成「签名没过」。
+   */
+  let count: number | null = null;
+  let gqlError = "";
+  try {
+    const body = (await res.json()) as { data?: { stores?: unknown }; errors?: { message?: string }[] };
+    if (Array.isArray(body?.data?.stores)) count = body.data.stores.length;
+    if (Array.isArray(body?.errors) && body.errors.length) gqlError = String(body.errors[0]?.message ?? "");
+  } catch {
+    /* 响应不是 JSON：签名已经过了，这里不追究 */
+  }
+  if (gqlError) {
+    return { ok: true, detail: `签名已被 Waffo 接受；查询返回了错误（${gqlError.slice(0, 120)}），不影响凭据可用性` };
+  }
+  return {
+    ok: true,
+    detail:
+      count === null
+        ? "Waffo 已接受这把私钥的签名（只读查询通）"
+        : `Waffo 已接受这把私钥的签名，只读查询返回 ${count} 个店铺`,
+  };
+}
+
+/**
+ * 当前配置的就绪情况。**永远不含私钥明文，也不含打码预览**。
+ *
+ * 注意 `usable` 的口径：「渠道开关是 afdian」时 Waffo 那条线本来就不对外，
+ * 所以 `usable` 为 false —— 但这不代表凭据坏了。界面必须把这两件事分开说，
+ * 否则管理员切到 `waffo` 之前会一直看到「不可用」的红字。
+ */
+export async function getWaffoReadiness(): Promise<WaffoEnvReadiness> {
+  const s = await getWaffoSettings();
+  const missing: string[] = [];
+  if (!s.merchantId) missing.push(SETTING_KEYS.waffoMerchantId);
+  if (!s.storeId) missing.push(SETTING_KEYS.waffoStoreId);
+  if (s.environment === "prod") {
+    if (!s.productIdProd) missing.push(SETTING_KEYS.waffoProductIdProd);
+    if (!s.apiKeyProd) missing.push(SETTING_KEYS.waffoApiKeyProd);
+  } else {
+    if (!s.productIdTest) missing.push(SETTING_KEYS.waffoProductIdTest);
+    if (!s.apiKeyTest) missing.push(SETTING_KEYS.waffoApiKeyTest);
+  }
+  return {
+    // 两个环境各自齐不齐：后台卡片要能同时显示「Test 配好了、Prod 还没」
+    test: Boolean(s.merchantId && s.storeId && s.productIdTest && s.apiKeyTest),
+    prod: Boolean(s.merchantId && s.storeId && s.productIdProd && s.apiKeyProd),
+    missing,
+    usable: s.channelMode !== "afdian" && missing.length === 0,
+  };
 }

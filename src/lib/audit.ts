@@ -40,6 +40,29 @@ export type AuditAction =
   | "afdian.order_credited"
   | "afdian.order_cancelled"
   | "afdian.order_deleted"
+  /*
+   * Waffo 充值订单（2026-12-10，A1）。和爱发电那四条**对称**，不要合并成一个
+   * `pay.order_created` 再往 detail 里塞渠道——渠道是审计里最先要看的一维，
+   * 做成独立动作才能直接按 action 筛，也免得有渠道没写 detail 时就分不清。
+   *
+   * 四个动作的落地状态不一样，写清楚免得后来人以为漏了：
+   *   - `waffo.order_created`：**已有调用**（`/api/pay/waffo/orders` 建单成功后）；
+   *   - 其余三条**只登记类型、暂未调用**：入账由 Webhook 触发，属 task-2（B1）的写域，
+   *     在那里调；**不要**在有 Webhook 之前从别处凑一条出来，那是假账。
+   */
+  | "waffo.order_created"
+  | "waffo.order_credited"
+  | "waffo.order_cancelled"
+  | "waffo.order_deleted"
+  /**
+   * 管理员手点了一次**补账**（2026-12-10，E1）。
+   *
+   * 单独一条而不是复用 `waffo.order_credited`：后者是「订单入账」这个事实，
+   * 这条是「有人点了补账按钮」这个动作。一次补账可能入账 0 条、也可能 20 条，
+   * 混在一起就分不清「钱是 Webhook 自己进来的」还是「人手动捞回来的」。
+   * detail 只记六个计数，**不记任何事件内容 / 订单号 / 凭据**。
+   */
+  | "waffo.orders_reconciled"
   /**
    * 用户删自己的网页对话。**硬删**（2026-12-05 用户拍板），删了没有转储。
    * 记这条是因为「用户索要删除权」时服务端要能自证删过——
@@ -74,6 +97,11 @@ export const AUDIT_ACTIONS: readonly AuditAction[] = [
   "afdian.order_credited",
   "afdian.order_cancelled",
   "afdian.order_deleted",
+  "waffo.order_created",
+  "waffo.order_credited",
+  "waffo.order_cancelled",
+  "waffo.order_deleted",
+  "waffo.orders_reconciled",
   "chat.delete",
 ];
 
