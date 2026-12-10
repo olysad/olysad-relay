@@ -1060,6 +1060,62 @@ function initTabs() {
   });
 }
 
+/* ---- 网站设置的子 Tab（2026-12-10）----
+ *
+ * 那一块原来七组配置一字排开，手机上要划好几屏。按「多久动一次」拆成两组：
+ *   common   —— 配一次就不动的身份与渠道凭据
+ *   advanced —— 平时不看、出问题才来的
+ *
+ * ## 实现方式：只改 data-sgroup-active 属性，不加 class
+ *
+ * CSS 里用 section[data-sgroup]:not([data-sgroup-active]) 隐藏，
+ * 所以切换 = 给当前组的所有 section 打上这个属性、把别的组去掉。
+ * 不动 class 是为了不跟各 section 自己的 class（比如 warn / bad 状态）抢同一个属性。
+ *
+ * ## 为什么不把每组拆成独立 data-panel
+ *
+ * 拆了就得让主 Tab 认识子 Tab，showTab 的「面板 == Tab 名」这个简单对应就破了，
+ * 而 showTab 是有过递归栈溢出事故的地方（见上面那段注释）。**不碰它**。
+ * 子 Tab 只在这一个面板内部切显隐，主 Tab 依旧整块显示/隐藏。
+ */
+const SITE_GROUP_KEY = 'olysad-admin-site-group';
+
+/** 切到某个子分组。和 showTab 一样：**绝不抛错** */
+function showSiteGroup(name) {
+  try {
+    const btns = document.querySelectorAll('#site-subtabs .subtab');
+    if (!btns.length) return;
+    // 名字不认识：退回第一个，**不递归**
+    let target = name;
+    let found = false;
+    btns.forEach(b => { if (b.dataset.sgroup === target) found = true; });
+    if (!found) target = btns[0].dataset.sgroup || 'common';
+    if (!target) return;
+
+    btns.forEach(b => b.classList.toggle('active', b.dataset.sgroup === target));
+    document.querySelectorAll('[data-panel="site"] section[data-sgroup]').forEach(s => {
+      if (s.dataset.sgroup === target) s.setAttribute('data-sgroup-active', '');
+      else s.removeAttribute('data-sgroup-active');
+    });
+    try { localStorage.setItem(SITE_GROUP_KEY, target); } catch (e) { /* 无痕模式，忽略 */ }
+  } catch (e) {
+    console.error('[admin] 切换设置分组失败:', e);
+  }
+}
+
+function initSiteSubtabs() {
+  const nav = $('site-subtabs');
+  if (!nav) return;
+  nav.addEventListener('click', (e) => {
+    const btn = e.target instanceof Element ? e.target.closest('.subtab') : null;
+    if (btn && btn.dataset.sgroup) showSiteGroup(btn.dataset.sgroup);
+  });
+  // 初始分组：记住上次停留的那一组；没存过就落「常用」
+  let initial = 'common';
+  try { initial = localStorage.getItem(SITE_GROUP_KEY) || 'common'; } catch (e) { initial = 'common'; }
+  showSiteGroup(initial);
+}
+
 /* ================= 收费管理：数据源 + 刷新费率 ================= */
 /*
  * 「刷新费率」是**预览**，不是同步：
@@ -3238,6 +3294,119 @@ async function testMail() {
   }
 }
 
+/* ================= 待办：拒付 / 争议（2026-12-10） ================= */
+/*
+ * 数据来自 GET /api/admin/payback。为什么要有这块见 lib/payback.ts 文件头，
+ * 一句话：时限早就存进库了，但以前没有任何入口能让人看见。
+ *
+ * ## 三档紧急度，配色跟着紧急度走
+ *
+ *   已逾期   —— 红底。逾期判输 + 拒付费，这是已经在亏钱的
+ *   24h 内   —— 黄底。还来得及，但别拖
+ *   其他     —— 普通。还有时间
+ *   没时限   —— 灰字说明「事件里没有时限字段」，不是不紧急，是我们不知道多急
+ *
+ * ## 为什么不用 toast 报错
+ *
+ * 这块是**页面的一部分**，加载失败要留在原地说清楚（「加载失败：xxx」），
+ * toast 三秒就消失，管理员回头看不到。
+ */
+
+/** 把小时数说成人话：逾期说「已逾期 3 小时」，未逾期说「还剩 5 小时」 */
+function humanHours(h) {
+  if (h == null) return '事件里没有时限字段';
+  const abs = Math.abs(h);
+  let span;
+  if (abs < 1) span = Math.max(1, Math.round(abs * 60)) + ' 分钟';
+  else if (abs < 48) span = Math.round(abs) + ' 小时';
+  else span = Math.round(abs / 24) + ' 天';
+  return h < 0 ? '已逾期 ' + span : '还剩 ' + span;
+}
+
+/** 渲染一条待办 */
+function paybackRowHtml(t) {
+  const h = t.hoursLeft;
+  // 档位：overdue / soon / normal / unknown（没有时限）
+  let level = 'normal';
+  if (h == null) level = 'unknown';
+  else if (h < 0) level = 'overdue';
+  else if (h <= 24) level = 'soon';
+
+  const kind = t.eventType.indexOf('dispute.') === 0 ? '争议' : '拒付';
+  const badge = level === 'overdue'
+    ? '<span class="pb-badge pb-overdue">已逾期</span>'
+    : level === 'soon'
+      ? '<span class="pb-badge pb-soon">24 小时内</span>'
+      : level === 'unknown'
+        ? '<span class="pb-badge pb-unknown">无时限字段</span>'
+        : '<span class="pb-badge pb-normal">还有时间</span>';
+
+  // test 环境单独标出来：测试事件不该让人当成真钱去申诉
+  const envTag = t.mode === 'prod'
+    ? ''
+    : '<span class="pb-env">' + esc(t.mode || '未知环境') + '</span>';
+
+  const amount = t.amountCny != null ? '¥' + Number(t.amountCny).toFixed(2) : '—';
+
+  return '<div class="pb-row pb-' + level + '">' +
+    '<div class="pb-main">' +
+      '<div class="pb-top">' +
+        '<span class="pb-no">' + esc(t.orderNo || '（无单号）') + '</span>' +
+        '<span class="pb-amt">' + esc(amount) + '</span>' +
+      '</div>' +
+      '<div class="pb-sub">' +
+        esc(kind) + ' · ' + esc(t.eventType) + ' · ' + esc(amount) +
+        (t.mode ? ' · ' + esc(t.mode) : '') + envTag +
+      '</div>' +
+      '<div class="pb-due">' + badge + ' ' + esc(humanHours(h)) +
+        (t.dueAt ? '（截止 ' + esc(t.dueAt) + '）' : '') +
+      '</div>' +
+    '</div>' +
+  '</div>';
+}
+
+/** 渲染整块清单 */
+function renderPayback(data) {
+  const box = $('payback-list');
+  if (!box) return;
+  const tasks = (data && data.tasks) || [];
+  if (!tasks.length) {
+    box.innerHTML = '<p class="empty">目前没有待处理的拒付 / 争议。' +
+      '有的话会出现在这里，也会发一封告警邮件。</p>';
+    return;
+  }
+
+  const overdue = (data && data.overdue) || 0;
+  const soon = (data && data.soon) || 0;
+  let head = '共 <b>' + tasks.length + '</b> 条';
+  if (overdue) head += '，其中 <b class="pb-danger">' + overdue + ' 条已逾期</b>';
+  if (soon) head += '，<b class="pb-warn">' + soon + ' 条 24 小时内到期</b>';
+
+  box.innerHTML = '<p class="pb-sum">' + head + '</p>' + tasks.map(paybackRowHtml).join('');
+}
+
+/** 拉一次清单。失败在原地说明，不弹 toast（见上面注释） */
+async function loadPayback() {
+  const box = $('payback-list');
+  const btn = $('payback-refresh');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/admin/payback');
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { if (box) box.innerHTML = '<p class="empty">没有权限：需要管理员账号。</p>'; return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      if (box) box.innerHTML = '<p class="empty">加载失败：' + esc(e.error || res.status) + '</p>';
+      return;
+    }
+    renderPayback(await res.json().catch(function () { return {}; }));
+  } catch {
+    if (box) box.innerHTML = '<p class="empty">加载失败：网络错误，点「刷新」重试。</p>';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ================= 上游账单 ================= */
 /*
  * 2026-12 从 /dashboard 整体搬过来。接口 /api/billing 现在也只剩管理员能调，
@@ -4133,6 +4302,9 @@ function safeInit(label, fn) {
 
 function init() {
   safeInit('板块 Tab', initTabs);
+  // 子分组必须在主 Tab 之后：它要的 section 都在 data-panel="site" 里，
+  // 主 Tab 先跑完才保证 DOM 已就绪（两者都不抛错，顺序其实不敏感，但读起来更清楚）
+  safeInit('网站设置分组', initSiteSubtabs);
   safeInit('站点设置', loadSettings);
 
   /* ---- 收费管理 ---- */
@@ -4352,6 +4524,13 @@ function init() {
       if (e.key === 'Enter') { e.preventDefault(); saveMail(); }
     });
   });
+
+  /* ---- 待办：拒付 / 争议（2026-12-10 加）----
+   * 进页面就拉一次：待办是「进来就该看见」的东西，不该藏在按钮后面。
+   * 刷新按钮只是给「刚在后台处理完 Waffo、想确认列表变了」用的。 */
+  const pbRefresh = $('payback-refresh');
+  if (pbRefresh) pbRefresh.addEventListener('click', loadPayback);
+  loadPayback();
 
   /* ---- 请求头 ---- */
   $('hdr-add').addEventListener('click', () => {

@@ -887,3 +887,21 @@ TypeScript parameter property is not supported in strip-only mode
 这个项目里同类问题还有个更常见的形态——`pageScript.ts` 是字符串，`tsc` 根本看不了里面的内容，
 所以它靠 `tests/admin-dom-contract.test.ts` 做 id 对齐。**新增前端脚本 / 服务端模块时，
 别只看 typecheck，要把对应测试跑一遍。**
+
+**管理页加表单前先确认 class 在 formCss 里有定义（2026-12-10 真实踩过）**。加告警邮件的
+输入框时，凭直觉写了 `grid2` / `field` / `acts` 三个 class，`tsc` 通过、页面也渲染出来了，
+**但那三个 class 在样式表里根本不存在**——输入框退回浏览器默认样子，按钮没对齐，
+用户一眼看出「这框怎么这么丑」。
+
+项目里有**现成的表单样式族**（`src/app/_components/styles.ts` 的 `formCss`）：
+容器 `.frm`（一行）/ `.frm-actions`（按钮组），输入 `.frm-input`（必加，
+窄的加 `.w-sm`、中宽 `.w-md`、等宽加 `.frm-mono`、占整行加 `.frm-full`）。
+**新加表单照这个写，不要自造 class 名。**
+
+`tsc` 查不出这类问题：class 名是字符串，没有任何类型约束。
+判断办法只有两个——照现成写法抄，或者真在浏览器里看一眼。
+
+**同一轮还踩了一次反引号**：`pageScript.ts` 是 `String.raw` 模板，
+注释里写了一个反引号就会把字符串提前截断（`tsc` 会报一串莫名其妙的
+`',' expected`，真正的错误在上一行的注释里）。技术债 B 类里记过这条，
+**在这个文件里写注释不要用反引号**，要引用代码就写裸文本。

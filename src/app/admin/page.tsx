@@ -646,11 +646,43 @@ function AdminView({ username }: { username: string }) {
 
         {/*
           ===== 网站设置 =====
-          上游密钥 + 请求头。这两块原来直接挂在页面上，Tab 化之后挪进来，
-          内容一个字没改。
+          2026-12-10 分组：这里原本七块配置一字排开（上游密钥 / 图片存储 / 告警邮件 /
+          Waffo 公钥 / 可信 IP / 联网搜索 / 模型白名单 / 请求头），手机上要划好几屏，
+          改一个配置得先找半天。
+
+          现在按「多久动一次」拆成两组子 Tab，而不是按功能类型拆：
+            - 常用：配一次就不动的身份与渠道凭据（密钥 / 存储 / 邮件 / Waffo / 可信 IP）
+            - 高级：平时不看、出问题才来的（联网搜索 / 模型白名单 / 请求头）
+
+          子 Tab 只是**显隐**，不改变任何数据的加载方式——所有 section 仍在同一个
+          data-panel="site" 里，init 时一次加载完，切子 Tab 是纯前端切换。
+          每个 section 用 data-sgroup 标记归属，切换逻辑见 pageScript 的 showSiteGroup()。
         */}
         <div className="panel" data-panel="site">
-        <section>
+        {/* 子 Tab 导航：按钮上的 data-sgroup 与各 section 的 data-sgroup 一一对应 */}
+        <div className="subtabs" id="site-subtabs">
+          <button type="button" className="subtab active" data-sgroup="common">常用配置</button>
+          <button type="button" className="subtab" data-sgroup="advanced">高级 / 排障</button>
+        </div>
+
+        <section data-sgroup="common">
+          <div className="billhead">
+            <h2>待办：拒付 / 争议</h2>
+            <button id="payback-refresh" className="ghost" type="button">刷新</button>
+          </div>
+
+          <p className="note">
+            拒付（chargeback）和争议（dispute）都有<b>响应时限</b>：拒付逾期不响应直接判输，
+            还要额外扣一笔拒付费；争议的时限是监管层面的。
+            <b>收到信之后忘了处理</b>是最常见的翻车方式，所以这里单独列出来——
+            它不依赖邮件通道，信没收到也看得见。
+          </p>
+
+          {/* 清单由脚本渲染（renderPayback）：空 / 加载中 / 出错都在这里面 */}
+          <div id="payback-list"><p className="dim">加载中…</p></div>
+        </section>
+
+        <section data-sgroup="common">
           <div className="billhead">
             <h2>上游密钥</h2>
           </div>
@@ -700,7 +732,7 @@ function AdminView({ username }: { username: string }) {
               - 配齐了才算开启，缺一项就整体关闭（页面上列出缺的项，而不是只说「未配置」）；
               - 「测试连接」走独立端点 POST /api/admin/r2/test（服务端跑 headBucket）：
                 只读、不花钱，所以配完随手点没关系。 */}
-        <section>
+        <section data-sgroup="common">
           <div className="billhead">
             <h2>图片存储（Cloudflare R2）</h2>
           </div>
@@ -814,7 +846,7 @@ function AdminView({ username }: { username: string }) {
             「测试发信」走独立端点 POST /api/admin/mail/test：它**真的发一封**出去，
             这是验证 Vercel 能不能连 SMTP 的唯一手段（本机能发不代表线上能发）。
             渲染与提交见 pageScript.ts 的 renderMail() / 绑定逻辑。 */}
-        <section>
+        <section data-sgroup="common">
           <div className="billhead">
             <h2>告警邮件</h2>
             <span id="mail-state" className="dim"></span>
@@ -827,36 +859,86 @@ function AdminView({ username }: { username: string }) {
             密码填<b>登录密码</b>，阿里企业邮箱没有「授权码」这回事。
           </p>
 
-          <div className="grid2">
-            <div className="field">
-              <label htmlFor="mail-host">SMTP 主机</label>
-              <input id="mail-host" type="text" autoComplete="off" placeholder="smtp.mxhichina.com" />
-            </div>
-            <div className="field">
-              <label htmlFor="mail-port">端口</label>
-              <input id="mail-port" type="text" autoComplete="off" placeholder="465" />
-            </div>
-            <div className="field">
-              <label htmlFor="mail-user">登录名</label>
-              <input id="mail-user" type="text" autoComplete="off" placeholder="note@example.com" />
-            </div>
-            <div className="field">
-              <label htmlFor="mail-pass">密码</label>
-              <input id="mail-pass" type="password" autoComplete="new-password" placeholder="留空表示不修改" />
-            </div>
-            <div className="field">
-              <label htmlFor="mail-from">发件人（可留空，默认用登录名）</label>
-              <input id="mail-from" type="text" autoComplete="off" placeholder="note@example.com" />
-            </div>
-            <div className="field">
-              <label htmlFor="mail-to">收件人（多个用逗号分隔）</label>
-              <input id="mail-to" type="text" autoComplete="off" placeholder="you@example.com" />
-            </div>
+          {/* 配置表单沿用 styles.ts 的 formCss 约定（.frm 一行 / .frm-input / .frm-actions）。
+              这里曾经自造过 .grid2 / .field / .acts 这几个**样式表里根本不存在**的 class，
+              结果输入框是浏览器默认样子、按钮没对齐——加表单前先确认 class 在 formCss 里有定义。 */}
+          <div className="frm">
+            <label htmlFor="mail-host">SMTP 主机</label>
+            <input
+              id="mail-host"
+              className="frm-input frm-mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="smtp.mxhichina.com"
+            />
           </div>
 
-          <div className="acts">
-            <button id="mail-save" className="primary" type="button">保存</button>
-            <button id="mail-test" className="ghost" type="button">发送测试邮件</button>
+          <div className="frm">
+            <label htmlFor="mail-port">端口</label>
+            <input
+              id="mail-port"
+              className="frm-input w-sm"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              placeholder="465"
+            />
+            <span className="dim">只支持 465（SSL）</span>
+          </div>
+
+          <div className="frm">
+            <label htmlFor="mail-user">登录名</label>
+            <input
+              id="mail-user"
+              className="frm-input frm-mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="note@example.com"
+            />
+          </div>
+
+          <div className="frm">
+            <label htmlFor="mail-pass">密码</label>
+            <input
+              id="mail-pass"
+              className="frm-input frm-mono"
+              type="password"
+              autoComplete="new-password"
+              placeholder="留空 = 不修改"
+            />
+          </div>
+
+          <div className="frm">
+            <label htmlFor="mail-from">发件人</label>
+            <input
+              id="mail-from"
+              className="frm-input frm-mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="留空 = 用登录名"
+            />
+          </div>
+
+          <div className="frm">
+            <label htmlFor="mail-to">收件人</label>
+            <input
+              id="mail-to"
+              className="frm-input frm-mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="you@example.com，多个用逗号分隔"
+            />
+          </div>
+
+          <div className="frm">
+            <div className="frm-actions">
+              <button id="mail-save" className="primary" type="button">保存</button>
+              <button id="mail-test" className="ghost" type="button">发送测试邮件</button>
+            </div>
           </div>
 
           <p className="hint" id="mail-test-result"></p>
@@ -881,7 +963,7 @@ function AdminView({ username }: { username: string }) {
             各自一个输入框一个按钮，不合并成一个表单——一次只动一把，
             填错哪把一眼看得出来。旧单键遗留不单独给按钮（见下方说明：这里没有清除入口）。
             渲染见 pageScript.ts 的 renderWaffoKeys()。 */}
-        <section>
+        <section data-sgroup="common">
           <div className="billhead">
             <h2>Waffo 验签公钥</h2>
           </div>
@@ -972,7 +1054,7 @@ function AdminView({ username }: { username: string }) {
           ⚠️ 两项必须一起配：只选 cloudflare 不配密钥 = 无法区分真假 CF 头，
           会按「密钥没配 → 退回 XFF 首段」= CF 节点 IP = 原来的 bug 原样回来（静默）。
         */}
-        <section>
+        <section data-sgroup="common">
           <div className="billhead">
             <h2>可信客户端 IP</h2>
           </div>
@@ -1045,7 +1127,7 @@ function AdminView({ username }: { username: string }) {
           （清空 = 删配置 = 回退默认名单 = 对话重新打开，跟「关掉」正好相反）。
           「恢复默认」也不是删配置，而是把 defaults 填进文本框再保存——语义等价、不用手打接口。
         */}
-        <section>
+        <section data-sgroup="advanced">
           <div className="billhead">
             <h2>联网搜索</h2>
           </div>
@@ -1092,7 +1174,7 @@ function AdminView({ username }: { username: string }) {
           </p>
         </section>
 
-        <section>
+        <section data-sgroup="advanced">
           <div className="billhead">
             <h2>网页对话模型白名单</h2>
           </div>
@@ -1144,7 +1226,7 @@ function AdminView({ username }: { username: string }) {
           <p className="err" id="web-models-err"></p>
         </section>
 
-        <section>
+        <section data-sgroup="advanced">
           <div className="billhead">
             <h2>请求头</h2>
             <span id="hdr-count" className="hdr-count"></span>
@@ -1420,6 +1502,46 @@ const adminCss = `
 .tabs .tab:focus-visible { outline: 2px solid #4a7dff; outline-offset: -2px; }
 /* 面板：未选中的整块藏起来（DOM 仍在，脚本绑定的监听不会丢） */
 .panel { display: none; }
+/* ---- 网站设置的子 Tab（2026-12-10）----
+ * 比主 Tab 低一级：更小的字、更浅的底、不占大块留白。
+ * 刻意**不用下划线**而是用胶囊底 —— 主 Tab 用的是下划线，两级都用下划线会分不清层级。
+ * 分组靠 section 上的 data-sgroup 标记，切换逻辑在 pageScript 的 showSiteGroup()。 */
+.subtabs { display: flex; gap: 6px; margin: 0 0 16px; flex-wrap: wrap; }
+.subtabs .subtab { appearance: none; border: 1px solid #d8dee4; background: #fff;
+                   border-radius: 999px; padding: 5px 14px; font-size: 12.5px;
+                   color: #656d76; cursor: pointer; font-weight: 500; }
+.subtabs .subtab:hover { background: #f6f8fa; color: #1f2328; }
+.subtabs .subtab.active { background: #1f2328; border-color: #1f2328; color: #fff; }
+.subtabs .subtab:focus-visible { outline: 2px solid #4a7dff; outline-offset: 2px; }
+/* 子分组隐藏：用属性选择器，不另加 class，切分组时脚本只改这一个属性值 */
+[data-panel="site"] section[data-sgroup]:not([data-sgroup-active]) { display: none; }
+/* ---- 待办：拒付 / 争议（2026-12-10）----
+ * 一条一行，紧急度用**左侧色条 + 底色**表达：红=已逾期，黄=24h 内，灰=无时限。
+ * 色条比整块红底更克制——整块红会让「有几条逾期」这件事淹没在红色里。 */
+.pb-sum { font-size: 12.5px; color: #57606a; margin: 0 0 10px; }
+.pb-sum b { color: #1f2328; }
+.pb-sum .pb-danger { color: #cf222e; }
+.pb-sum .pb-warn { color: #9a6700; }
+.pb-row { border: 1px solid #e1e4e8; border-left: 3px solid #d8dee4; border-radius: 6px;
+          padding: 10px 12px; margin-bottom: 8px; background: #fff; }
+.pb-row.pb-overdue { border-left-color: #cf222e; background: #fff7f7; }
+.pb-row.pb-soon { border-left-color: #d4a72c; background: #fffdf5; }
+.pb-row.pb-unknown { border-left-color: #afb8c1; }
+.pb-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.pb-no { font-family: ui-monospace, Menlo, monospace; font-size: 13px; font-weight: 600; }
+.pb-amt { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
+.pb-sub { font-size: 11.5px; color: #8b949e; margin-top: 3px; }
+.pb-env { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 3px;
+          background: #f6f8fa; border: 1px solid #e1e4e8; font-size: 10.5px; color: #656d76; }
+.pb-due { margin-top: 6px; font-size: 12px; color: #57606a; display: flex;
+          align-items: center; gap: 6px; flex-wrap: wrap; }
+.pb-badge { font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 8px; flex: none; }
+.pb-overdue { background: #ffe0dd; color: #a40e26; }
+.pb-soon { background: #fff1c9; color: #7a5b00; }
+.pb-normal { background: #eef6ee; color: #1a7f37; }
+.pb-unknown { background: #f0f1f3; color: #656d76; }
+/* 空态 / 加载中 / 出错共用：居中灰字，不占太多高度 */
+.empty { color: #8b949e; text-align: center; padding: 26px 0; font-size: 13px; margin: 0; }
 .panel.active { display: block; }
 /* ---- 收费管理 ---- */
 /* 数据源地址在 JSX 里已经加了 .frm-mono（等宽），这里不再单独写一套字体 */
