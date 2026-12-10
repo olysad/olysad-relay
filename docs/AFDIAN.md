@@ -245,7 +245,7 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
 
 ## 迁移与上线顺序
 
-迁移有**两个**，都要按顺序跑（都可重复执行）：
+迁移有**三个**，都要按顺序跑（都可重复执行）：
 
 **`supabase/migrations/20261210_afdian_orders.sql`**：
 
@@ -267,13 +267,36 @@ V1 用「用户点一下 + 服务端查单」把这件事做出来，不用等 W
    `rate_usd_cny > 0` 的行，**可重复执行**，已回填过的不再动；
 4. `notify pgrst, 'reload schema';`。
 
+**`supabase/migrations/20261222_order_status_collapse.sql`**（订单状态收口成四态）：
+
+1. 存量数据映射：`expired` → `cancelled`、`ignored` → `unexpected`（本库当时零行受影响，但
+   staging / 别的环境可能已有数据，不能靠「本库干净」当依据）；
+2. 两张订单表的 check 约束收紧为 `('pending','credited','cancelled','unexpected')`；
+3. 重建 Waffo 的入账事务函数 `credit_pay_order`，CAS 从 `('pending','expired')` 改成
+   `('pending','cancelled')`——不改这一条，超时自动作废的单之后就再也补不了入账；
+4. `notify pgrst, 'reload schema';`。
+
+配套的 `supabase/migrations/20261222b_afdian_credit_cas_align.sql` 把爱发电的
+`relay_afdian_credit_order` 也重建一次，让生产函数和 `supabase/schema.sql` 的定义一致
+（行为等价，纯粹抹平漂移）。
+
+> ⚠️ **这一轮的顺序和上面「先迁移再部署」相反，是已知的教训**：迁约束收紧之后，旧代码
+> 再写 `expired` 会直接撞约束报错（读列表时把超 24h 的 pending 标过期就会写它）。
+> 两个迁移在 2026-12-10 先于部署执行了，所以那一版代码**必须尽快部署**。
+> 正常流程仍然是先部署代码、再跑迁移；实在要先跑迁移，就把约束数组里保留旧值一轮。
+
 > 没跑 **20261210** 时，订单相关的**全部接口**都会 500（`relay_afdian_orders` 表不存在）。
 > 没跑 **20261211** 时：**建单**必然 500（`insert` 里显式带了 `usd_amount` / `fee_usd`）。
 > 列表和查单（都用 `select("*")`）**接口不会 500**，但会表现为「读不到新列」——
 > `toNumber(undefined)` 返回 `null`，于是新单在页面上显示成「目标本金 / 服务费为空」，
 > 查单入账时 `usd_amount` 为空会走**旧单回退分支**按汇率快照折算。**账口径会悄悄退化。**
 > 只有 `quote` 完全不受影响（它只读 `relay_settings` + 汇率）。
-> **先跑迁移、再部署，顺序不能反。**
+>
+> **顺序看迁移会不会「收紧」：**
+> - **加表 / 加列这类**（20261210、20261211）：可以**先跑迁移再部署**——新列多出来了旧代码不读，
+>   不会出事；反过来「先部署后跑迁移」才会 500。
+> - **收紧约束这类**（20261222 把状态枚举改小）：必须**先部署代码再跑迁移**——约束一收紧，
+>   旧代码写旧值就直接报错。这一条是 2026-12-10 实际踩过的（顺序反了）。
 
 **`relay_afdian_credit_order` 的 CAS 条件**：`id + user_id` 匹配且 `status in
 ('pending','cancelled')`。允许 `cancelled` 补入账的原因：
@@ -291,6 +314,7 @@ CAS 没抢到（订单已是 credited / unexpected）时函数**只回真实状�
 ```
 ① 跑迁移 20261210          —— 订单表 + 事务化入账 RPC
 ② 跑迁移 20261211          —— usd_amount / fee_usd 两列（代码会 select，没列直接 500）
+   跑迁移 20261222(+b)     —— 四态收口（**新库**才需要；已有库在 2026-12-10 已执行）
 ③ 部署代码                 —— /orders、quote + 建单 / 列表 / check / cancel / 删除 这 5 个 route
                                （pay/afdian 下共 5 个 route：quote、orders、orders/[id] 的
                                 DELETE 与 check / cancel 两个子路由），外加后台配置块
