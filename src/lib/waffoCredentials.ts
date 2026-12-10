@@ -124,7 +124,7 @@ const API_KEY: Record<WaffoEnv, string> = {
  */
 export interface WaffoChannelConfig {
   /** 充值渠道开关：给用户看哪条路 */
-  mode: "afdian" | "waffo" | "both";
+  mode: "afdian" | "waffo";
   /** Waffo 运行环境（我这边实际提交的那种）；`off` 这个概念已经不存在了 */
   env: WaffoEnv;
   /** 两环境相同 */

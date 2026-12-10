@@ -110,13 +110,13 @@ export const SETTING_KEYS = {
    */
 
   /**
-   * 充值渠道开关：页面上给用户看哪条充值路径。
+   * 充值渠道开关：用户点「去付款」时走哪一条。
    *
-   * `"afdian"` = 只走爱发电（**默认值**，也就是加这个开关之前的行为）；
-   * `"waffo"` = 只走 Waffo；`"both"` = 两条都给用户选。
+   * `"afdian"` = 走爱发电（**默认值**，也就是加这个开关之前的行为）；
+   * `"waffo"` = 跳 Waffo 收银台。**没有 `both`**，页面上永远只有一个按钮。
    *
    * 默认 `afdian` 而不是 `waffo`：开关默认值必须是「什么都不变」，
-   * 这样漏配、库读不到、配置写坏了，都退回现状而不是突然多出一条收款线。
+   * 这样漏配、库读不到、配置写坏了，都退回现状而不是突然换一条收款线。
    */
   waffoChannelMode: "waffo_channel_mode",
   /**
@@ -1136,16 +1136,34 @@ export async function hasLegacyWaffoWebhookKey(): Promise<boolean> {
  */
 
 /**
- * 充值渠道开关的三个取值：给用户看哪条充值路径。
+ * 充值渠道开关：**用户点「去付款」时走哪一条**。
  *
- * 只有三个，**故意没有 `off`**：关掉整个充值入口是另一件事（爱发电有自己的
- * `afdian_enabled`），把「全关」混进这个键会让「Waffo 关不关」和「爱发电关不关」
- * 又变成一维——那正是这次修掉的错。
+ * 只有两个取值，而且**永远是二选一**：
+ *
+ *   - `afdian`（默认）= 走爱发电（没接 Waffo 之前的样子）
+ *   - `waffo` = 跳 Waffo 收银台
+ *
+ * ## 为什么没有 `both`
+ *
+ * 曾经有过一版 `both`（页面上两个按钮并排、用户自己选），**2026-12-10 被用户否掉**：
+ * 两条充值线同时对外开放，订单要对两张表、客服要认两种单号、退款要问两套流程，
+ * 运营上会出乱子。**页面上永远只有一个按钮，文案固定「去付款」**，
+ * 走哪条由这个开关决定，用户不需要知道。
+ *
+ * ## 为什么也没有 `off`
+ *
+ * 关掉整个充值入口是另一件事（爱发电有自己的 `afdian_enabled`）。把「全关」
+ * 混进这个键会让「Waffo 关不关」和「爱发电关不关」又变成一维——那正是这次修掉的错。
+ *
+ * ## 历史值兼容
+ *
+ * 库里万一还留着旧值 `both`（或任何不认识的值），`parseWaffoChannelMode` 一律落
+ * `afdian` —— **退回用户本来就能用的那条**，不会因为一个脏值把充值入口关掉。
  */
-export type WaffoChannelMode = "afdian" | "waffo" | "both";
+export type WaffoChannelMode = "afdian" | "waffo";
 
 /** 合法取值，顺序固定（默认值 `afdian` 在前）；后台下拉和错误文案都照这个顺序 */
-export const WAFFO_CHANNEL_MODES: readonly WaffoChannelMode[] = ["afdian", "waffo", "both"];
+export const WAFFO_CHANNEL_MODES: readonly WaffoChannelMode[] = ["afdian", "waffo"];
 
 /** 没配过 / 配坏了时生效的渠道开关：**加这个开关之前的行为**（只走爱发电） */
 export const DEFAULT_WAFFO_CHANNEL_MODE: WaffoChannelMode = "afdian";
@@ -1162,7 +1180,7 @@ export const DEFAULT_WAFFO_ENVIRONMENT: WaffoEnv = "test";
  * **非法值 / 未配置 / 空白一律 → "afdian"（fail-closed）**：退回「只有爱发电」，
  * 也就是没接 Waffo 之前的样子。方向是「少开一条线」，不是「多开一条口子」。
  *
- * 和 `parseIpTrustMode` 不一样：这里**也接受大小写不敏感**（`AFDIAN` / `Both` 都认）。
+ * 和 `parseIpTrustMode` 不一样：这里**也接受大小写不敏感**（`AFDIAN` / `WAFFO` 都认）。
  * 理由是这条校验发生在**保存时由 API 拦截**（见 `setWaffoChannelMode` 里抛错的路径），
  * 运行时这个函数只是兜底；宽松大小写不会扩大攻击面——取值域是封闭的，
  * 不认识的仍然是 `afdian`。webhook 验签那边不吃宽松，那是另一回事（看 parseWaffoEnv）。

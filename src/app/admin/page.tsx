@@ -455,9 +455,10 @@ function AdminView({ username }: { username: string }) {
               <h2>Waffo 收款</h2>
             </div>
             <p className="note">
-              用户在 <code>/orders</code> 上能看到哪条充值路径，由下面的<b>渠道开关</b>决定；
+              <code>/orders</code> 页上<b>只有一个「去付款」按钮</b>，用户点它走哪条由<b>渠道开关</b>决定——
+              走爱发电还是跳 Waffo 收银台。用户不需要知道，也不会有两个入口同时出现。
               Waffo 那条线用哪套密钥和商品，由<b>运行环境</b>决定。两个开关互相独立：
-              切环境<b>不会</b>关掉爱发电，切渠道也<b>不会</b>换密钥。
+              切环境<b>不会</b>改渠道，切渠道也<b>不会</b>换密钥。
               凭据全部<b>存数据库</b>，两把私钥<b>加密保存</b>，后台只显示打码。
             </p>
 
@@ -471,9 +472,8 @@ function AdminView({ username }: { username: string }) {
             <div className="frm">
               <label htmlFor="wc-mode">充值渠道</label>
               <select id="wc-mode" className="frm-input">
-                <option value="afdian">只走爱发电（默认，等于没接 Waffo 之前）</option>
-                <option value="waffo">只走 Waffo（爱发电入口对用户隐藏）</option>
-                <option value="both">两条都给用户选</option>
+                <option value="afdian">爱发电（默认）— 用户点「去付款」走爱发电</option>
+                <option value="waffo">Waffo — 用户点「去付款」跳 Waffo 收银台</option>
               </select>
             </div>
 

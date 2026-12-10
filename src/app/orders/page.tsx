@@ -1,11 +1,25 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { requireUser } from "@/lib/session";
+import { getWaffoChannelMode, type WaffoChannelMode } from "@/lib/settings";
 import ToastBridge from "../_components/ToastBridge";
 import { TOAST_HELPER_JS } from "../_components/toastHelper";
 
 /**
- * 我的订单：爱发电充值（下单 + 订单列表 + 查单/取消）。
+ * 我的订单：充值下单（走爱发电还是 Waffo 由服务端开关决定）+ 订单列表 + 查单/取消。
+ *
+ * ## 用户永远只看到一个「去付款」按钮
+ *
+ * 渠道开关 `waffo_channel_mode` 由**管理员**在后台配，用户不需要（也不该）知道这笔钱
+ * 最终进哪家收款渠道——页面只有一个按钮、一个文案。2026-12-10 用户明确否掉过
+ * 「两个按钮并排让用户自己选」（`both`）的方案：那会把「钱付给谁」变成用户的选择题，
+ * 退款和客服都说不清，容易出乱子。所以这个开关**只在服务端影响这一单走哪条**，
+ * 不留任何客户端可见的分流痕迹。
+ *
+ * **服务端读开关、fail-closed**：读不到 / 值非法时 `getWaffoChannelMode()` 内部已落到
+ * `afdian`，这里不另写一份解析器，也不在服务端建单（建单全在浏览器点按钮之后）。
+ * 判定结果以 `CHANNEL` 常量内联进页面脚本——客户端**不再读一次开关**
+ * （多一次请求，而且 settings 只能在服务端读）。
  *
  * 沿用 console / dashboard/calls 的写法：服务端组件只做「壳 + 内联脚本」，
  * 数据全部由浏览器 fetch 自己的接口拿，避免服务端组件再回头调自己的 API
@@ -29,6 +43,26 @@ const AMOUNT_MAX = 1_000_000;
 const CNY_LIMIT = 30000;
 /** 「我已支付」点完后的冷却：给到账延迟留时间，也防连点 */
 const COOLDOWN_MS = 30_000;
+
+/**
+ * 充值按钮的唯一文案。用户不需要知道走哪条渠道，所以无论开关是 `afdian` 还是 `waffo`
+ * 都是这三个字；页脚说明、脚本里恢复按钮文案都用这一份，别写两遍。
+ */
+const PAY_BTN_LABEL = "去付款";
+
+/**
+ * 渠道开关 → 这一单走哪条（**唯一一处**判定）。
+ *
+ * 独立成纯函数是为了能在单测里直接求值（`tests/orders-waffo-entry.test.ts` 会把这段
+ * 抠出来跑）：**只认 `waffo`，其余一律 `afdian`**。少了这一条，库里残留的旧值
+ * （比如已经删掉的 `both`）或者将来新增的取值就会把用户带到一条我们没打算开的路上去；
+ * 反过来落到 `afdian` 只是「退回本来就能用的那条」。
+ *
+ * 返回值就是内联进页面脚本的 `CHANNEL` 常量，客户端据此决定点按钮时调哪个接口。
+ */
+function channelOf(mode: WaffoChannelMode): "afdian" | "waffo" {
+  return mode === "waffo" ? "waffo" : "afdian";
+}
 
 const css = `
 /* ---- 基础（与 console 同款，只取本页用得到的部分） ---- */
@@ -127,6 +161,20 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 .modalacts .primary, .modalacts .ghost { flex: 1; min-width: 0; padding: 11px 8px; font-size: 13.5px; white-space: nowrap; }
 /* 「去这里付款」是主操作：独占一行、字大一点；「我已付款」「取消」并排在第二行 */
 .modalacts #paymodal-open { flex: 1 1 100%; padding: 12px; font-size: 14.5px; }
+/* 订单号很长（WAF- 十六位），手机上单列放不下：单独一行，全宽 */
+.modalkv .kv.wrap { flex-direction: column; gap: 2px; }
+.modalkv .kv.wrap .v { text-align: left; font-size: 13px; }
+/* 兜底的「打开收银台」直链：Safari 弹窗被拦时，用户点这里照样能进（新标签打开）。 */
+.modalacts a.channellink {
+  flex: 1 1 100%; padding: 12px; font-size: 14.5px; text-align: center;
+  text-decoration: none; border-radius: 6px;
+}
+.modalacts a.channellink[hidden] { display: none; }
+/* 主按钮与「兜底直链」不同时出现，同一屏只有一个主操作 */
+.modalacts a.primary.channellink { background: #1f2328; color: #fff; }
+.modalacts a.ghost.channellink { color: #57606a; border: 1px solid #d8dee4; background: #fff; }
+.modalacts a.primary.channellink:hover { background: #30363d; }
+.modalacts a.ghost.channellink:hover { background: #f3f4f6; }
 .modaltip { color: #8b949e; font-size: 12px; line-height: 1.6; margin: 12px 0 0; }
 /* 加载态：转圈 + 一句等待文案，别让用户对着空白卡片等 */
 .modalloading { display: none; flex-direction: column; align-items: center; padding: 34px 0 24px; }
@@ -161,7 +209,17 @@ body.modalopen { overflow: hidden; }
 }
 `;
 
-const script = `
+/**
+ * 页面脚本。**是一个函数**（入参就是这一单走哪条），不是模块级常量：
+ * 渠道开关是每个请求现读的，脚本里那行 `const CHANNEL = ...` 必须跟着请求走；
+ * 写成常量的话，第一次请求的值会被模块缓存下来，切了开关也不生效
+ * （`force-dynamic` 只管不缓存渲染结果，不管模块级常量）。
+ *
+ * 注意整段是**普通模板字符串**：里面出现反引号会把字符串提前截断，
+ * 所以脚本和注释里一律用「」或 < > 讲代码名，不写反引号（这个坑踩过两次）。
+ */
+function pageScript(channel: "afdian" | "waffo") {
+  return `
 ${TOAST_HELPER_JS}
 const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = ${PAGE_SIZE};
@@ -169,6 +227,10 @@ const AMOUNT_MIN = ${AMOUNT_MIN};
 const AMOUNT_MAX = ${AMOUNT_MAX};
 const CNY_LIMIT = ${CNY_LIMIT};
 const COOLDOWN_MS = ${COOLDOWN_MS};
+const PAY_BTN_LABEL = '${PAY_BTN_LABEL}';
+/* 这一单走哪条（服务端 channelOf 的结果）。客户端**不再读一次开关**：
+ * settings 只能服务端读，多读一次既是多余请求，也可能和渲染时的判断不一致。 */
+const CHANNEL = '${channel}';
 /** 点击 → 订单信息模态展示：至少留这么久给用户看「正在创建订单」，再展示订单并跳转 */
 const CREATE_MIN_SHOW_MS = 2500;
 /** 输入变化到报价请求的 debounce：400ms 既够快，又不会每敲一个键就打一次接口 */
@@ -302,12 +364,38 @@ let payModalOrderId = null;
 /** 弹窗对应订单的付款页地址（「去这里付款」按钮用） */
 let payModalPayUrl = null;
 
-/** 弹窗按钮整体可用性（创建中禁用，避免用户点到一个还没建好的单） */
+/**
+ * 弹窗按钮整体可用性（建单期间禁用，避免用户点到一个还没建好的单）。
+ * Waffo 这边「已付款」和「取消」都保留：**取消只关这个弹窗**，订单不会被改；
+ * 「已付款」点了只会得到一句「付款完成会自动到账，不用点这里」（见事件绑定处）——
+ * 那个按钮的 id 是 Waffo 订单的 id，拿去查爱发电路由必然查错，所以根本不能进 check()。
+ * 直链按钮单独算可用性（见 setPayModalLink）：建单期间没有地址，隐藏。
+ */
 function setPayModalButtons(disabled) {
   $('paymodal-open').disabled = disabled;
   $('paymodal-check').disabled = disabled;
   $('paymodal-cancel').disabled = disabled;
   $('paymodal-close').disabled = disabled;
+}
+
+/**
+ * 把「打开收银台」的兜底直链设成 url（传 null = 隐藏）。
+ *
+ * 爱发电这边只有在 window.open 被拦时才亮它（openPay 负责）；
+ * Waffo 这边是**唯一能进收银台的路**（Safari / 手机内核对 window.open 的拦截见 openPay 注释）。
+ * 用 a[href] 的原因：脚本给不了的「用户手势」，只有链接能免费得到。
+ */
+function setPayModalLink(url, primary) {
+  const a = $('paymodal-link');
+  if (!a) return;
+  if (!url) {
+    a.removeAttribute('href');
+    a.hidden = true;
+    return;
+  }
+  a.href = url;
+  a.hidden = false;
+  a.className = (primary ? 'primary' : 'ghost') + ' channellink';
 }
 
 /** 建单请求发出到返回之间：先占住屏幕，告诉用户「正在创建、别关页面」 */
@@ -319,6 +407,7 @@ function showPayModalLoading() {
   $('paymodal-lead').textContent = '';
   $('paymodal-kv').innerHTML = '';
   $('paymodal-tip').style.display = 'none';
+  setPayModalLink(null);
   setPayModalButtons(true);
   $('paymask').classList.add('open');
   document.body.classList.add('modalopen');
@@ -343,6 +432,41 @@ function showPayModal(o, payUrl) {
     + '「取消」会先查单：确认未支付才把订单置为已取消（记录保留，可在下方卡片删除）；'
     + '已经付过款的会先入账、不能取消。';
   $('paymodal-open').style.display = payModalPayUrl ? '' : 'none';
+  setPayModalLink(null);
+  setPayModalButtons(false);
+  $('paymask').classList.add('open');
+  document.body.classList.add('modalopen');
+}
+
+/**
+ * Waffo 的订单信息弹窗。和上面的 showPayModal **刻意不合并**：
+ * 两条路径的按钮语义完全相反（爱发电要用户回来点「我已付款」；Waffo 全靠 Webhook 自动入账、
+ * 付款页会自己跳到 /pay/success），合并成一个带一堆 if 的函数只会让两边的取舍都说不清。
+ *
+ * 界面不写上游服务商的名字：用户只需要知道「Waffo 是本站的收款渠道」。
+ */
+function showWaffoModal(o, checkoutUrl) {
+  if (!o || o.id == null) return;
+  payModalOrderId = o.id;
+  payModalPayUrl = checkoutUrl || o.checkoutUrl || null;
+  $('paymodal').classList.remove('loading');
+  $('paymodal-title').textContent = 'Waffo 订单已创建';
+  $('paymodal-open').style.display = 'none';
+  setPayModalLink(payModalPayUrl, true);
+  $('paymodal-lead').textContent = payModalPayUrl
+    ? '请点下方「去收银台付款」打开付款页，付完会自动跳到「支付结果」页确认到账。'
+    : '订单已创建，但这次没拿到收银台地址。请稍后重新点「去付款」——会沿用这张订单，不会多扣钱。';
+  // 订单号很长，手机上单独占一行，别挤成两截看不清
+  $('paymodal-kv').innerHTML =
+    (o.orderNo ? kvHtml('订单号', o.orderNo, true, true) : '') +
+    (o.usdAmount != null ? kvHtml('目标额度', usd2(o.usdAmount)) : '') +
+    (o.feeUsd != null ? kvHtml('服务费', usd2(o.feeUsd)) : '') +
+    kvHtml('应付', cny(o.amountCny));
+  $('paymodal-tip').style.display = '';
+  $('paymodal-tip').textContent = '付款完成后额度由平台通知自动加上，不用回本页点任何按钮；'
+    + '到账可能有几秒延迟，收银台会把你带到「支付结果」页。'
+    + 'Waffo 的充值记录在支付结果页可查；这里不显示 Waffo 订单。'
+    + '点「取消」只关本窗口，不会取消订单。';
   setPayModalButtons(false);
   $('paymask').classList.add('open');
   document.body.classList.add('modalopen');
@@ -354,6 +478,7 @@ function hidePayModal() {
   $('paymodal').classList.remove('loading');
   $('paymask').classList.remove('open');
   document.body.classList.remove('modalopen');
+  setPayModalLink(null);
   setPayModalButtons(false);
 }
 
@@ -372,8 +497,8 @@ function badgeHtml(o) {
   return '<span class="badge ' + s.cls + '">' + esc(s.label) + '</span>';
 }
 
-function kvHtml(k, v, mono) {
-  return '<div class="kv"><span class="k">' + esc(k) + '</span>' +
+function kvHtml(k, v, mono, wrap) {
+  return '<div class="kv' + (wrap ? ' wrap' : '') + '"><span class="k">' + esc(k) + '</span>' +
     '<span class="v' + (mono ? ' mono' : '') + '">' + esc(v) + '</span></div>';
 }
 
@@ -458,7 +583,7 @@ function render() {
   if (!orders.length) {
     box.innerHTML = page > 1
       ? '<p class="empty">这一页没有订单了，回上一页看看。</p>'
-      : '<p class="empty">还没有充值订单。填好额度，点「去爱发电支付」创建第一笔。</p>';
+      : '<p class="empty">还没有充值订单。填好额度，点「去付款」创建第一笔。</p>';
     $('count').textContent = total > 0 ? '共 ' + total + ' 笔' : '';
   } else {
     box.innerHTML = '<div class="grid">' + orders.map(cardHtml).join('') + '</div>';
@@ -567,7 +692,22 @@ function scheduleQuote() {
 
 /* ---------------- 新建充值 ---------------- */
 
+/**
+ * 「去付款」按钮的唯一入口。用户只看到这一个按钮，走哪条由服务端开关决定
+ * （CHANNEL 常量，见文件头「用户永远只看到一个『去付款』按钮」）。
+ *
+ * 额度校验两条路径共用（范围一致、都读同一个 #amount）；CNY_LIMIT 那条只对爱发电有意义
+ * （Waffo 收银台没有 ¥30000 单笔上限），所以放在分支里面。
+ */
 async function create() {
+  if (CHANNEL === 'waffo') {
+    await createWaffo();
+    return;
+  }
+  await createAfdian();
+}
+
+async function createAfdian() {
   // 输入是「目标美元额度」，不是人民币；人民币金额由服务端按报价算出
   const usdAmount = Number($('amount').value);
   if (!Number.isFinite(usdAmount) || usdAmount < AMOUNT_MIN || usdAmount > AMOUNT_MAX) {
@@ -630,7 +770,100 @@ async function create() {
     if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '创建失败'));
   } finally {
     btn.disabled = false;
-    btn.textContent = '去爱发电支付';
+    btn.textContent = PAY_BTN_LABEL;
+  }
+}
+
+/**
+ * 按状态码给 Waffo 建单失败一句能照着做的事（话术表与建单路由的「状态码」一节一一对应）。
+ *
+ * 后端 error 字段本来就是给用户看的中文话术，能用就用；这里只在**后端没给**或
+ * 给得像技术错误时补一句兜底。特别要说清 403 和 502 的差别——它们看着都像「失败」，
+ * 但 502 时订单已经落库，用户稍后重试不该恐慌、也不该以为要重新下单。
+ *
+ * 404 / 405 / 503 这类不该出现在本页（同一份代码部署），单独说清楚是版本不一致，
+ * 免得用户对着「HTTP 404」发呆。其余未知状态码原样带出状态码，方便报障时截图。
+ *
+ * ⚠️ 用户**看不到**「改用爱发电」这样的建议：页面只有一个「去付款」按钮、用户也不知道
+ * 后台把渠道切到了 Waffo。让用户自己去换渠道只会更乱，遇到 403 的直接指向客服。
+ */
+function waffoErrorText(status, data, fallback) {
+  if (data && data.error) return String(data.error);
+  if (status === 400) return '额度不对，请检查后重试';
+  if (status === 403) return '充值通道暂时没开通，请联系客服';
+  if (status === 429) return '操作太频繁，等一分钟再试';
+  if (status === 502) return '收银台暂时打不开（订单已保存，可稍后重试）';
+  if (status === 500) return '服务器开小差了，请稍后再试';
+  if (status === 404 || status === 405 || status === 503) {
+    return '充值通道暂时不可用（服务可能刚更新过），请刷新页面后再试';
+  }
+  return fallback + '（HTTP ' + status + '）';
+}
+
+/**
+ * Waffo 下单（CHANNEL === 'waffo' 时由 create() 调进来），共用同一个 #amount 输入框。
+ *
+ * ## 跳转时序为什么**不照抄** createAfdian() 的
+ *
+ * createAfdian() 那段注释（2026-12-03 修）的结论是：不在异步栈里自动开窗、也不自动跳走，
+ * 而是等模态出现后由用户点按钮触发。Waffo 这边同理**不自动跳**（建单返回时用户
+ * 正在等「创建中」的转圈，页面突然跳走会让人以为被劫持，订单号也没机会记下），
+ * 但**触发方式不一样**：
+ *
+ *   - 爱发电：新窗口打开，window.open 必须是同步手势 → 只能放 <button> + openPay；
+ *   - Waffo：收银台是**外部域名**，Safari / 手机内核对 window.open 的拦截是实测过的坑
+ *     （见 api/pay/waffo/orders/route.ts 文件头），这条路走不通。
+ *     而建单 API 每调一次就是一张新订单，不记下上一张的地址就等于把订单丢了。
+ *
+ * 所以模态里放的是 <a href=checkout_url>：链接的跳转**不需要脚本参与**，
+ * 天然就是一次用户手势，连「点按钮时再赋值」都不需要。点完收银台付完会自动跳到
+ * /pay/success（后端建会话时就把这个地址写死了），那一页轮询 Webhook 入账结果。
+ *
+ * 建单失败的顺序也和 createAfdian() 一致：先关模态、再 toast——
+ * 模态（z-index 1000）会盖住 toast，反过来的话用户只看见模态消失、什么提示都没读到。
+ */
+async function createWaffo() {
+  const usdAmount = Number($('amount').value);
+  if (!Number.isFinite(usdAmount) || usdAmount < AMOUNT_MIN || usdAmount > AMOUNT_MAX) {
+    toastErr('额度要在 $' + AMOUNT_MIN + '–$' + AMOUNT_MAX + ' 之间');
+    $('amount').focus();
+    return;
+  }
+
+  showPayModalLoading();
+  const startedAt = Date.now();
+
+  const btn = $('create');
+  btn.disabled = true;
+  btn.textContent = '创建中…';
+  try {
+    const { res, data } = await api('/api/pay/waffo/orders', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ usd_amount: usdAmount }),
+    });
+    if (!res.ok) {
+      hidePayModal();
+      // 401 在 api() 里已经跳登录了，不用再弹提示（跳走前弹的 toast 也看不见）
+      if (res.status !== 401) toastErr(waffoErrorText(res.status, data, '创建订单失败'));
+      return;
+    }
+    const url = data.checkout_url || (data.order && data.order.checkoutUrl) || null;
+    if (!url) {
+      hidePayModal();
+      toastErr('订单已创建，但没拿到收银台地址，请稍后再点一次「去付款」');
+      return;
+    }
+    // 和爱发电那边一样：「正在创建订单」至少展示一会儿再换成订单信息，别让模态一闪而过
+    const wait = CREATE_MIN_SHOW_MS - (Date.now() - startedAt);
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    showWaffoModal(data.order, url);
+  } catch (e) {
+    hidePayModal();
+    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '创建订单失败'));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = PAY_BTN_LABEL;
   }
 }
 
@@ -833,7 +1066,7 @@ function reorder(id) {
     fill = Math.round((Number(o.amountCny) / Number(o.rateUsdCny)) * 100) / 100;
   }
   $('amount').value = String(Number.isFinite(fill) && fill > 0 ? Math.max(fill, AMOUNT_MIN) : ${AMOUNT_MIN});
-  toast('已把额度填回上面，点「去爱发电支付」重新下单', 'info');
+  toast('已把额度填回上面，点「去付款」重新下单', 'info');
   const input = $('amount');
   if (input.scrollIntoView) input.scrollIntoView({ block: 'center', behavior: 'smooth' });
   // preventScroll：滚动已经在做，聚焦时别再跳一次，避免手机上页面抖两下
@@ -868,6 +1101,7 @@ function onListClick(e) {
   if (act === 'reorder') { reorder(id); return; }
 }
 
+/* 唯一的初始化入口：新挂的监听（包括 Waffo 那个）一律加在这里，不另开 DOMContentLoaded */
 document.addEventListener('DOMContentLoaded', () => {
   $('list').addEventListener('click', onListClick);
   $('refresh').addEventListener('click', () => load(page));
@@ -895,22 +1129,39 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   $('paymodal-check').addEventListener('click', () => {
     if (payModalOrderId == null) return;
+    /*
+     * Waffo 的弹窗里这个按钮**没有订单可查**（订单在另一张表，列表接口也不存在），
+     * 而那个 id 是 Waffo 订单的 id、拿去查爱发电路由会查到别人家的单或者 404。
+     * 所以这里直接给一句「不用点」，而不是放一个点了报错的按钮。
+     */
+    if (CHANNEL === 'waffo') {
+      toast('付款完成会自动到账，不用点这里；到账结果在「支付结果」页看', 'info');
+      return;
+    }
     check(payModalOrderId, $('paymodal-check'));
   });
   load(1);
   // 首屏就把默认额度（$10）的报价算出来，用户不用先改一次输入
+  // 报价走的是爱发电那条接口：它算的服务费/汇率两条路径共用，Waffo 下也照常显示
   loadQuote();
 });
 `;
+}
 
 export default async function OrdersPage() {
   const me = await requireUser();
   // 未登录直接跳登录页，别先渲染一个空壳再让脚本自己发现 401
   if (!me) redirect("/login?next=%2Forders");
+  /*
+   * 渠道开关只影响「这一单走哪条」，所以放在登录之后读：未登录的请求不该消耗一次设置读取。
+   * fail-closed 由 `getWaffoChannelMode()` + `channelOf()` 两道保证
+   * （读不到 / 值非法 → `afdian`），这里不再兜一层 `try`——前两者本身都不抛。
+   */
+  const channel = channelOf(await getWaffoChannelMode());
   return (
     <>
       <style dangerouslySetInnerHTML={{ __html: css }} />
-      <script dangerouslySetInnerHTML={{ __html: script }} />
+      <script dangerouslySetInnerHTML={{ __html: pageScript(channel) }} />
       {/* 提示统一走顶部 toast（toastify-js），不再往文档流里插提示条 */}
       <ToastBridge />
       <main>
@@ -925,7 +1176,9 @@ export default async function OrdersPage() {
           </div>
         </div>
 
-        {/* 新建充值：输入目标美元额度 → 服务端报价 → 打开爱发电付款页（人民币金额预填、可改） */}
+        {/* 新建充值：输入目标美元额度 → 服务端报价 → 一个「去付款」按钮。
+            走爱发电还是 Waffo 由服务端渠道开关决定，用户界面不体现——两个按钮并排会被
+            用户当成分流选择题，钱付给谁就说不清了（2026-12-10 用户明确否掉过）。 */}
         <section>
           <h2>新建充值</h2>
           <div className="newpay">
@@ -942,16 +1195,26 @@ export default async function OrdersPage() {
                 aria-describedby="amount-hint quote"
               />
             </div>
-            <button id="create" className="primary">去爱发电支付</button>
+            {/* 只有一个按钮。它同时是 `load()` / `loadQuote()` 依赖的既有节点，id 不能改 */}
+            <button id="create" className="primary">{PAY_BTN_LABEL}</button>
           </div>
           {/* 实时报价：服务费 / 合计 / 应付人民币 / 汇率，由 GET /api/pay/afdian/quote 算 */}
           <p className="quote" id="quote" aria-live="polite">计算中…</p>
           <p className="hint" id="amount-hint">
             到账额度 = 你输入的美元本金；若在付款页改了金额，按「实付 / 应付」比例折算。
             多付不退、不多给（到账不超过目标本金），请按报价金额支付。
-            金额以爱发电实际付款为准。付款页的「订单留言」REL-… 是到账凭证，请勿修改。
-            付款完成后回到本页点「我已支付」入账；到账可能有延迟，查不到时等 30 秒再试
-            （已过期 / 已取消的订单也能点「我已支付，补查」补入账）。
+            {/* 下面这段只描述爱发电那条（列表只列爱发电单、入账要用户点「我已支付」）；
+                Waffo 走的是「付完自动跳支付结果页、Webhook 自动入账」，说成一样会误导用户
+                去等一个根本不会出现的按钮。 */}
+            {channel === "afdian" && <>
+              金额以实际付款页为准。付款页的「订单留言」REL-… 是到账凭证，请勿修改。
+              付款完成后回到本页点「我已支付」入账；到账可能有延迟，查不到时等 30 秒再试
+              （已过期 / 已取消的订单也能点「我已支付，补查」补入账）。
+            </>}
+            {channel === "waffo" && <>
+              付款完成后额度由平台通知自动加上，不用回本页点任何按钮；
+              付完会自动跳到「支付结果」页确认到账，那几秒没到账属正常。
+            </>}
           </p>
         </section>
 
@@ -961,6 +1224,14 @@ export default async function OrdersPage() {
             <span id="count" className="dim"></span>
           </div>
           <div id="list"><p className="dim">加载中…</p></div>
+          {/* 订单列表目前只列爱发电订单（Waffo 没有列表接口，也不打算为此新建一条）。
+              这笔账必须主动说清楚，否则走 Waffo 付完的用户会以为「钱付了、订单页什么都没有」。 */}
+          {channel === "waffo" && (
+            <p className="hint" id="waffo-list-note">
+              下面只列爱发电充值订单；Waffo 充值记录在支付结果页可查（付完款自动跳转的那一页，
+              可用浏览器历史找回）。
+            </p>
+          )}
           <div className="pager" id="pager" style={{ display: "none" }}>
             <button id="prev" className="ghost" disabled>‹ 上一页</button>
             <span id="pageinfo" className="dim"></span>
@@ -968,7 +1239,8 @@ export default async function OrdersPage() {
           </div>
         </section>
 
-        {/* 付款引导弹窗：创建订单 / 打开付款页后弹出；用户从爱发电切回来一眼看到「我已付款」 */}
+        {/* 付款引导弹窗：创建订单 / 打开付款页后弹出；用户从爱发电切回来一眼看到「我已付款」。
+            Waffo 复用同一块遮罩，但把「去这里付款」换成收银台直链（见 showWaffoModal）。 */}
         <div className="modal-mask" id="paymask">
           <div className="modal" id="paymodal" role="dialog" aria-modal="true" aria-labelledby="paymodal-title">
             <div className="modalhead">
@@ -984,6 +1256,10 @@ export default async function OrdersPage() {
             <div className="modalkv" id="paymodal-kv"></div>
             <div className="modalacts">
               <button className="primary" id="paymodal-open" disabled>去这里付款</button>
+              {/* 收银台直链：Waffo 的主操作，也是爱发电 openPay 被拦时的兜底。</br>
+                  放 <a> 而不是 <button>：链接的跳转本身就是用户手势，不需要脚本再赋值 */}
+              <a className="ghost channellink" id="paymodal-link" href="#" target="_blank"
+                rel="noopener noreferrer" hidden>去这里付款</a>
               <button className="ghost" id="paymodal-check" disabled>我已付款</button>
               <button className="ghost" id="paymodal-cancel" disabled>取消</button>
             </div>

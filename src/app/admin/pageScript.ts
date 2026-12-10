@@ -1996,7 +1996,7 @@ async function clearWaffoKey(index) {
  *
  * 数据来自 GET /api/admin/settings 的 settings.waffo.channel：
  *   {
- *     channel_mode: "afdian" | "waffo" | "both",  // 生效值
+ *     channel_mode: "afdian" | "waffo",  // 生效值
  *     channel_mode_configured: boolean,           // 库里显式配过没有
  *     environment: "test" | "prod",               // 生效值
  *     environment_configured: boolean,

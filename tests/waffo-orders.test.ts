@@ -828,6 +828,15 @@ describe("C. buildCheckoutBody：金额只来自 calcQuote，只格式化不取�
     assert.match(build(73.345), /^73\.3\d$/);
   });
 
+  it("C-3a 成功页地址必须带上 order_no（漏了买家付完落地是一片空白）", () => {
+    const body = api.buildCheckoutBody({ productId: "PROD_abc", amountCny: 12.5, orderNo: "WAF-AB2CD3EF4GH5JK6M" });
+    assert.equal(body.successUrl, "https://olysad-relay.site/pay/success?order_no=WAF-AB2CD3EF4GH5JK6M");
+    // 注入防护：单号进第三方页面之前要编码
+    assert.equal(api.successUrlFor("A&B"), "https://olysad-relay.site/pay/success?order_no=A%26B");
+    // 空单号退回裸地址，不拼出 `?order_no=`
+    assert.equal(api.successUrlFor(""), "https://olysad-relay.site/pay/success");
+  });
+
   it("C-3 契约逐字：productId / currency / 税务 / 归户 / 支付方式 / 语言", () => {
     const body = api.buildCheckoutBody({
       productId: "PROD_abc",
@@ -840,7 +849,9 @@ describe("C. buildCheckoutBody：金额只来自 calcQuote，只格式化不取�
       priceSnapshot: { amount: "12.50", taxIncluded: false, taxCategory: "saas" },
       orderMerchantExternalId: "WAF-AB2CD3EF4GH5JK6M",
       metadata: { order_no: "WAF-AB2CD3EF4GH5JK6M" },
-      successUrl: "https://olysad-relay.site/pay/success",
+      // 必须**带上单号**：/pay/success 靠 ?order_no= 回库查状态，漏了这个参数
+      // 买家付完落地就是一片「没拿到单号」。见 waffoApi.ts 的 successUrlFor()
+      successUrl: "https://olysad-relay.site/pay/success?order_no=WAF-AB2CD3EF4GH5JK6M",
       expiresInSeconds: 1800,
       includePaymentMethods: ["alipay", "wechat"],
       language: "zh-Hans",
@@ -920,9 +931,10 @@ describe("D. makeWaffoOrderNo / 单号格式", () => {
 /* ================================================================== */
 
 describe("E. waffoCredentials：只读 relay_settings，非法值一律 off", () => {
-  it("E-1 渠道开关：只认 afdian/waffo/both，其余（空 / 大写 / 乱码 / 旧三态）一律 afdian", () => {
+  it("E-1 渠道开关：只认 afdian/waffo，其余（空 / 大写乱码 / 已下线的 both）一律 afdian", () => {
     assert.equal(creds.parseWaffoChannelMode("waffo"), "waffo");
-    assert.equal(creds.parseWaffoChannelMode(" BOTH "), "both");
+    // both 已于 2026-12-10 下线，库里留着的旧值必须落 afdian（退回现状，不是抛错也不是落 waffo）
+    assert.equal(creds.parseWaffoChannelMode(" BOTH "), "afdian");
     assert.equal(creds.parseWaffoChannelMode("afdian"), "afdian");
     for (const bad of [null, undefined, "", "  ", "live", "waffo-only", "1", "Prod"]) {
       assert.equal(creds.parseWaffoChannelMode(bad), "afdian", `非法值必须退回 afdian：${String(bad)}`);
@@ -952,7 +964,7 @@ describe("E. waffoCredentials：只读 relay_settings，非法值一律 off", ()
      * 于是 env 从 mode 推出来（`mode === "prod" ? ...`），新口径下恒为 test。
      * 这里把四种组合都配一遍，断言 env **只**来自 waffo_environment。
      */
-    for (const mode of ["afdian", "waffo", "both"] as const) {
+    for (const mode of ["afdian", "waffo"] as const) {
       for (const env of ["test", "prod"] as const) {
         settingRows.clear();
         settings.invalidateAllSettings();

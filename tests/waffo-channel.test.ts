@@ -27,7 +27,7 @@
  *
  * | 变异 | 会被哪条打红 |
  * | --- | --- |
- * | `parseWaffoChannelMode` 的兜底从 `afdian` 改成 `waffo` / `both` | 「默认是 afdian」那组 |
+ * | `parseWaffoChannelMode` 的兜底从 `afdian` 改成 `waffo` | 「默认是 afdian」那组 |
  * | `parseWaffoEnvironment` 的兜底从 `test` 改成 `prod` | 「坏值必须落 test」那组（最重要） |
  * | 两个白名单常量被「顺手扩充」一项 | 「白名单逐字固定」 |
  * | 环境白名单被另建一份（和 `WAFFO_ENVS` 分叉） | 「同一份白名单」那条 |
@@ -84,7 +84,7 @@ describe("SETTING_KEYS：Waffo 渠道相关的键名逐字固定", () => {
 describe("parseWaffoChannelMode：默认 afdian，非法值一律 afdian", () => {
   it("没配（null / undefined / 空串 / 纯空白）→ afdian", () => {
     // 加这个开关之前的行为就是「只走爱发电」，所以「没配」必须是 afdian。
-    // 变异：兜底改成 waffo 或 both → 这几条会红。
+    // 变异：兜底改成 waffo → 这几条会红。
     for (const raw of [null, undefined, "", "   ", "\n", "\t "]) {
       assert.equal(parseWaffoChannelMode(raw), "afdian", `raw=${JSON.stringify(raw)}`);
     }
@@ -93,16 +93,14 @@ describe("parseWaffoChannelMode：默认 afdian，非法值一律 afdian", () =>
   it("三个合法值原样返回", () => {
     assert.equal(parseWaffoChannelMode("afdian"), "afdian");
     assert.equal(parseWaffoChannelMode("waffo"), "waffo");
-    assert.equal(parseWaffoChannelMode("both"), "both");
   });
 
   it("大小写不敏感 + 前后空白被吃掉（后台输入框常带空格）", () => {
     // 这里和 webhook 验签的 parseWaffoEnv 口径一致：取值域封闭，宽松大小写不扩大攻击面
     assert.equal(parseWaffoChannelMode("AFDIAN"), "afdian");
     assert.equal(parseWaffoChannelMode("Waffo"), "waffo");
-    assert.equal(parseWaffoChannelMode(" Both "), "both");
-    // 变异：去掉 trim → " test " 这类会落到兜底，虽然结果一样但 " Both " 会变 afdian
-    assert.equal(parseWaffoChannelMode("\tboth\n"), "both");
+    assert.equal(parseWaffoChannelMode(" Waffo "), "waffo");
+    assert.equal(parseWaffoChannelMode("\twaffo\n"), "waffo");
   });
 
   it("旧三态设计留下的 off / test / prod 一律落 afdian（**不复用旧值**）", () => {
@@ -140,9 +138,24 @@ describe("parseWaffoChannelMode：默认 afdian，非法值一律 afdian", () =>
     }
   });
 
-  it("白名单逐字固定为 afdian / waffo / both，顺序不变", () => {
+  it("旧值 both 已下线：落回 afdian，不会把用户挡在充值页外", () => {
+    /*
+     * `both`（两条都给用户选）2026-12-10 被用户否掉：两条线同时对外开放会让
+     * 订单分两表、客服认两种单号、退款两套流程。页面上永远只有一个「去付款」按钮。
+     *
+     * 但**库里可能还留着旧值 `both`**。它必须落到 `afdian` 而不是抛错、也不能落 `waffo`：
+     *   - 抛错 → 整个充值页打不开（用户直接失去充值能力）
+     *   - 落 waffo → 悄悄换收款渠道，而用户从没要求过
+     * 落 afdian = 退回加这个开关之前的行为，是最保守的处置。
+     */
+    assert.equal(parseWaffoChannelMode("both"), "afdian");
+    assert.equal(parseWaffoChannelMode(" Both "), "afdian");
+    assert.equal(parseWaffoChannelMode("BOTH"), "afdian");
+  });
+
+  it("白名单逐字固定为 afdian / waffo，顺序不变", () => {
     // 顺序也是契约的一部分：后台下拉和错误文案都照这个顺序列
-    assert.deepEqual([...WAFFO_CHANNEL_MODES], ["afdian", "waffo", "both"]);
+    assert.deepEqual([...WAFFO_CHANNEL_MODES], ["afdian", "waffo"]);
     // 默认值必须就是白名单里第一个
     assert.equal(DEFAULT_WAFFO_CHANNEL_MODE, "afdian");
     assert.equal(WAFFO_CHANNEL_MODES[0], DEFAULT_WAFFO_CHANNEL_MODE);
@@ -193,7 +206,7 @@ describe("parseWaffoEnvironment：默认 test，非法值一律 test（**绝不�
     // 渠道那侧同款
     assert.equal(parseWaffoChannelMode("  waffo  "), "waffo");
     assert.equal(parseWaffoChannelMode("waffo "), "waffo");
-    assert.equal(parseWaffoChannelMode(" BOTH\n"), "both");
+    assert.equal(parseWaffoChannelMode(" BOTH\n"), "afdian");
   });
 
   it("穷举常见错法：全部落 test，一条都不许落 prod", () => {
@@ -299,8 +312,8 @@ describe("两个开关正交：渠道 × 环境的任意组合都能解析成预
       ["afdian", "prod"],
       ["waffo", "test"],
       ["waffo", "prod"],
-      ["both", "test"],
-      ["both", "prod"],
+      ["waffo", "test"],
+      ["waffo", "prod"],
     ];
     for (const [mode, env] of combos) {
       assert.equal(parseWaffoChannelMode(mode), mode, `mode=${mode}`);
@@ -313,7 +326,7 @@ describe("两个开关正交：渠道 × 环境的任意组合都能解析成预
     assert.equal(parseWaffoChannelMode("nonsense"), "afdian");
     assert.equal(parseWaffoEnvironment("prod"), "prod");
     // 反过来也一样
-    assert.equal(parseWaffoChannelMode("both"), "both");
+    assert.equal(parseWaffoChannelMode("both"), "afdian");
     assert.equal(parseWaffoEnvironment("nonsense"), "test");
   });
 });

@@ -60,8 +60,36 @@ export const WAFFO_CHECKOUT_PATH = "/v1/actions/checkout/create-session";
  */
 export const WAFFO_SESSION_TTL_SECONDS = 1800;
 
-/** 成功页。**必须是线上真实地址**：收银台付完会跳这里，本地开发时也是同一个值 */
+/**
+ * 成功页的**基础地址**（不带查询串）。
+ *
+ * 必须是线上真实地址：Waffo 收银台在买家付款后「点完成」时把它当作 `successUrl` 用，
+ * 而它是在**买家的浏览器**里打开的，不是我们的服务器。所以本地开发时它仍然指向线上
+ * ——本地跑 dev 想验跳转，得另外想办法（见 `successUrlFor` 的注释）。
+ */
 export const WAFFO_SUCCESS_URL = "https://olysad-relay.site/pay/success";
+
+/**
+ * 拼出这一单的成功页地址：**带上 `order_no`**。
+ *
+ * ## 为什么必须带单号（2026-12-10 补，原先漏了）
+ *
+ * `/pay/success` 页靠 `?order_no=` 去查订单状态——URL 里没有单号，那个页面只能显示
+ * 「没拿到单号」，买家付完钱落地到一片空白。而成功与否**不由 URL 决定**：
+ * 页面拿着单号回库查 `status`，`credited` 才说「已到账」，`pending` 只说「正在确认」。
+ *
+ * 所以这里只是**传递查询键**，不是传递"成功"这个结论——改 URL 改不出到账。
+ *
+ * ## 为什么不直接返回 `WAFFO_SUCCESS_URL`
+ *
+ * 官方口径：`successUrl` 原样使用、不做占位符替换。所以必须在这里拼好查询串。
+ */
+export function successUrlFor(orderNo: string): string {
+  const no = (orderNo ?? "").trim();
+  // 单号是我们自己生成的（WAF- + 16 位），只有大写字母数字和连字符；
+  // 仍然走一次 encodeURIComponent：这个值会进第三方页面，不让它有拼接余地
+  return no ? `${WAFFO_SUCCESS_URL}?order_no=${encodeURIComponent(no)}` : WAFFO_SUCCESS_URL;
+}
 
 /**
  * CNY 一次性商品支持的支付方式。
@@ -365,7 +393,7 @@ export function buildCheckoutBody(input: CheckoutBodyInput): CheckoutBody {
     },
     orderMerchantExternalId: orderNo,
     metadata: { order_no: orderNo },
-    successUrl: input.successUrl ?? WAFFO_SUCCESS_URL,
+    successUrl: input.successUrl ?? successUrlFor(orderNo),
     expiresInSeconds,
     includePaymentMethods: [...WAFFO_PAYMENT_METHODS],
     language: WAFFO_LANGUAGE,
