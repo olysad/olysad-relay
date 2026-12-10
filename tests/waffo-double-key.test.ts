@@ -282,6 +282,35 @@ export async function saveEvent(event, rawBody) {
   if (S.saveThrows) throw new Error(S.saveThrows);
   return S.saveResult;
 }`,
+
+  /*
+   * `@/lib/waffoCredit`：**入账编排整块打桩**。
+   *
+   * 为什么必须打桩：C 组测的是「验签 → 落库 → 响应码」这条路由骨架，
+   * 真入账要查 `relay_pay_orders`、调事务 RPC，那是 `tests/waffo-credit.test.ts`
+   * 的职责。不打桩的话路由会真的去查这个假库，查不到事件行 → `action: "retry"`
+   * → 一律 503，C-1/C-2 这两个**对照组**当场红掉（2026-12-10 全量跑就踩到了）。
+   *
+   * ⚠️ 打桩**不降低 C-3 的强度**：C-3 断的是 401 且 `saved.length === 0`，
+   * 那两条都在**入账之前**就成立了——验签/绑定拦下的事件根本走不到这个假模块。
+   * 所以这个桩只影响「已经放行的事件拿到什么响应码」，动不了 W1 的安全闸门。
+   *
+   * 默认返回 `credited / ok`，让放行的事件回 200；要测「入账失败 → 503」时
+   * 用 `routeCtl().creditOutcome` 把它编排成 `retry`。
+   */
+  "waffo-dk-fake-waffo-credit": `
+export async function processEventCredit() {
+  const S = globalThis.__waffoDkRoute;
+  S.creditCalls += 1;
+  return S.creditOutcome;
+}
+export async function creditPendingOrders() {
+  // 路由里是 void creditPendingOrders(20).catch(...)，这里给个空实现即可；
+  // 「顺带补账报错不能影响响应」由补账自己的测试覆盖
+  const S = globalThis.__waffoDkRoute;
+  S.pendingCalls += 1;
+  return { scanned: 0, credited: 0, stillAwaiting: 0, needsAttention: 0, retried: 0, skipped: 0 };
+}`,
 };
 
 /** specifier → 假模块 URL */
@@ -295,6 +324,7 @@ const FAKE_URLS: Record<string, string> = {
   "@/lib/settings": "waffo-dk-fake-settings",
   "@/lib/ratelimit": "waffo-dk-fake-ratelimit",
   "@/lib/waffoEventStore": "waffo-dk-fake-event-store",
+  "@/lib/waffoCredit": "waffo-dk-fake-waffo-credit",
 };
 
 /*
@@ -380,6 +410,17 @@ interface RouteCtl {
   saveThrows: string | null;
   saved: { event: { mode?: string; eventId: string }; rawBody: string }[];
   statsEnabled: boolean;
+  /**
+   * 假入账编排的返回值。默认「已入账、回 200」。
+   *
+   * 形状故意和真 `CreditOutcome` 一致（`state` / `action` / `idempotent` / `note`），
+   * 这样路由里读它的那几行是真代码路径。
+   */
+  creditOutcome: { state: string | null; action: "ok" | "retry"; idempotent: boolean; note: string | null };
+  /** 入账桩被调了几次（用来证明「验签拦下的事件根本没走到入账」） */
+  creditCalls: number;
+  /** 顺带补账桩被调了几次 */
+  pendingCalls: number;
   reset(): void;
 }
 
@@ -409,6 +450,9 @@ before(async () => {
     saveThrows: null,
     saved: [],
     statsEnabled: true,
+    creditOutcome: { state: "credited", action: "ok", idempotent: false, note: null },
+    creditCalls: 0,
+    pendingCalls: 0,
     reset() {
       this.keys = { prod: null, test: null };
       this.keyCalls = [];
@@ -417,6 +461,9 @@ before(async () => {
       this.saveThrows = null;
       this.saved = [];
       this.statsEnabled = true;
+      this.creditOutcome = { state: "credited", action: "ok", idempotent: false, note: null };
+      this.creditCalls = 0;
+      this.pendingCalls = 0;
     },
   };
 
@@ -864,5 +911,46 @@ describe("C. webhook 路由：验中的钥匙环境必须等于 body.mode", () =
     onlyTest();
     const r2 = await post(webhookRequest(JSON.stringify(eventBody({ mode: "prod" })), PROD.privateKey));
     assert.equal(r2.status, 401, `只配 test 时 prod 签名必须 401，实际 ${r2.status}`);
+  });
+
+  it("C-11 入账失败 → 503，但**事件已经落库**（「重试只重试入账，不重复落库」的契约）", async () => {
+    /*
+     * 这条钉的是 W2 入账接入之后最容易搞错的一件事：**落库和入账是两件事，失败要分开表达**。
+     *
+     * 为什么必须是 503 而不是 200：入账没成却回 2xx，Waffo 认为送达成功、不再重试，
+     * 而那条事件的 `credit_state` 还停在可重试态——除非有人手动补账，这笔钱永远不会到账。
+     *
+     * 为什么落库必须已经发生：事件先落盘是重试安全的**全部前提**。重试到达时
+     * `saveEvent` 会命中 duplicate，但那时入账会重新尝试（duplicate ≠ 已入账）；
+     * 反过来说，如果 503 时事件没落库，重试就会是一次全新的处理，而对方重试次数
+     * 只有 3 次、33 分钟——中间任何一次失败都是丢事件的概率。
+     *
+     * 防的变异：把入账挪到落库**之前**（落库失败要回 503，挪到前面会让 503 时没有事件行）；
+     * 或者把入账的 retry 吞成 200（下面 `saved.length === 1` 那条照样绿，但 status 会红）。
+     */
+    bothKeys();
+    routeCtl().creditOutcome = { state: null, action: "retry", idempotent: false, note: null };
+
+    const r = await post(webhookRequest(JSON.stringify(eventBody({ mode: "prod" })), PROD.privateKey));
+
+    assert.equal(r.status, 503, `入账未完成必须 503（让对方重试），实际 ${r.status} ${JSON.stringify(r.json)}`);
+    assert.equal(routeCtl().saved.length, 1, "503 时事件**必须已经落库**，否则重试就没有幂等依据");
+    assert.equal(routeCtl().saved[0]?.event.mode, "prod");
+    assert.equal(routeCtl().creditCalls, 1, "入账必须真的被尝试过（不是靠 saveThrows 走的另一条分支）");
+  });
+
+  it("C-12 验证拦下的事件**根本走不到入账**（入账桩零调用）", async () => {
+    /*
+     * 这条是给 C-3 补的一条「侧面证据」：证明 C-11 那个入账桩没有被验签失败的事件碰到。
+     * 一旦有人把入账挪到 `event.mode !== matchedEnv` 那个 401 **之前**，
+     * C-3 用假桩仍然会绿（因为 401 还是 401），但这里会红——顺序被破坏了。
+     *
+     * 换句话说：**C-3 守的是「必须 401」，这条守的是「401 之前不许入账」**。
+     */
+    bothKeys();
+    const r = await post(webhookRequest(JSON.stringify(eventBody({ mode: "prod" })), TEST.privateKey));
+    assert.equal(r.status, 401);
+    assert.equal(routeCtl().creditCalls, 0, "被环境绑定拦下的事件绝不能调入账");
+    assert.equal(routeCtl().saved.length, 0);
   });
 });
