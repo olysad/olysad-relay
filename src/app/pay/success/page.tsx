@@ -80,6 +80,18 @@ dd b { color: #1f2328; }
  * 而且这一页是 `force-dynamic` + 登录才可达，本来就不该缓存。
  */
 const script = `
+/* ⚠️ 必须等 DOM 建好再取元素。
+ *
+ * 这个 <script> 在页面里排在 <main> **之前**，浏览器执行到它时 #icon / #title
+ * 这些节点还不存在，document.getElementById 全返回 null，紧接着
+ * els.icon.className 赋值抛 TypeError，整个轮询没跑起来——
+ * 页面就永远停在服务端渲染的「正在确认」+ 转圈上（2026-12-10 实测，
+ * 这才是「一直转圈」的真正根因；数据库一直是好的，订单几秒就入账了）。
+ *
+ * 同目录的 /orders 页是同一个结构，它没出问题就是因为所有取元素的代码
+ * 都包在 DOMContentLoaded 里。
+ */
+document.addEventListener('DOMContentLoaded', function () {
 (function () {
   var POLL_MS = 3000;          // 轮询间隔：Webhook 一般几秒内到
   var MAX_MS  = 120000;        // 最多等 2 分钟，之后交给「我的订单」页
@@ -210,6 +222,7 @@ const script = `
     if (!document.hidden) poll();
   });
 })();
+});
 `;
 
 export default async function PaySuccessPage({

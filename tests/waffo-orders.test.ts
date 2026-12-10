@@ -1508,6 +1508,39 @@ describe("I. 审计与按单号查单", () => {
     // 限流 / 5xx 要走 fatal（停轮询），不能只改「网络慢」的文案
     assert.match(page, /HTTP 429/, "429 要被单独识别");
   });
+
+  it("I-9 成功页脚本必须等 DOM 建好再取元素（2026-12-10「一直转圈」的真正根因）", async () => {
+    /*
+     * 真实现场：付款入账几秒就完成了、库里 `credited`，页面却一直转圈。
+     * 根因是页面里的 <script> 排在 <main> **之前**：浏览器执行到它时 #icon / #title
+     * 还不存在，`document.getElementById` 全返回 null，紧接着 `els.icon.className = …`
+     * 抛 TypeError，整个脚本挂掉、轮询一次都没跑起来。
+     *
+     * 这条是**结构断言**：整段脚本必须包在 DOMContentLoaded 里。
+     * 用真浏览器之前，先确保这一层不会退回去——把代码改回裸执行，这条会红。
+     */
+    const { readFileSync } = await import("node:fs");
+    const page = readFileSync(new URL("../src/app/pay/success/page.tsx", import.meta.url), "utf8");
+    const m = page.match(/const script = `([\s\S]*?)`;\n\nexport default/);
+    assert.ok(m, "没抠到页面内联脚本");
+    const code = m![1]!;
+
+    // 1) 语法本身得是合法的（这是字符串里的 JS，tsc 查不到）
+    assert.doesNotThrow(() => new Function(code.replace(/\$\{[^}]*\}/g, "")), "内联脚本语法错误");
+
+    // 2) 取元素的语句必须在 DOMContentLoaded 回调里，不能裸跑
+    const boot = code.match(/document\.addEventListener\(\s*['"]DOMContentLoaded['"]/);
+    assert.ok(boot, "脚本必须包在 DOMContentLoaded 里，否则取到的元素全是 null、整个脚本崩掉");
+
+    // 3) 断言「取元素」的位置在这个监听器之后（防止监听器加了但代码仍裸在外面）
+    const elsAt = code.indexOf("var els = {");
+    const bootAt = code.indexOf(boot![0]);
+    assert.ok(elsAt > bootAt, "取元素的代码必须在 DOMContentLoaded 回调内部");
+
+    // 4) 反向钉：首次渲染文案不许是终态口吻（避免把「没跑起来」冒充成「正在确认」之外的东西）
+    assert.ok(page.includes("正在确认支付结果") || page.includes("正在确认"), "初始文案应保持不承诺结果");
+  });
+
 });
 
 /* ================================================================== */
