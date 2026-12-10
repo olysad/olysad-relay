@@ -286,7 +286,7 @@ function r2Missing(r2: R2SettingsView): string[] {
  * 规范化也救不回来，交给后面三道门去拒。
  */
 function normalizePem(pem: string): string {
-  return pem
+  const cleaned = pem
     // CRLF / CR 统一成 LF
     .replace(/\r\n?/g, "\n")
     // 零宽字符、BOM、行/段分隔符：一律删掉（它们对 PEM 没有任何意义）
@@ -298,6 +298,36 @@ function normalizePem(pem: string): string {
     .map((line) => line.trim())
     .filter((line) => line !== "")
     .join("\n");
+
+  /*
+   * 关键补救：**换行被吃掉**的情况（2026-12-10 实测，手机上最容易发生）。
+   *
+   * `<input>` 是单行控件，把多行 PEM 粘进去时，浏览器会把中间的换行**变成空格**，
+   * 于是在服务端收到的是一整行：
+   *     -----BEGIN PUBLIC KEY----- MIIBIjANBgkq...（全部挤在一起）-----END PUBLIC KEY-----
+   * 这串东西**逐字符都合法**，只是没有换行；`openssl` 能读，Node 的
+   * `createPublicKey` 直接 DECODER 失败。管理员在界面上看到的就是「正文解析失败」，
+   * 可他在别处（文件、终端）看这段内容明明是好的——这正是反复重贴也过不去的原因。
+   *
+   * 补救方式：认出「头 + 一堆空白包围的 base64 + 尾」这种结构后，
+   * 把 base64 之间的所有空白**全部删掉再按 64 列重新折行**。PEM 的换行本来
+   * 就只是排版，删掉重排不改变密钥内容（RFC 7468 明确允许）。
+   *
+   * 只在**头尾之间不含换行**时才走这条路：正常的多行 PEM 原样保留，
+   * 免得把本来有额外结构的输入（比如带注释块）也重排掉。
+   */
+  const oneLine = cleaned.match(
+    /^(-----BEGIN (?:RSA )?PUBLIC KEY-----)([^\n]*)(-----END (?:RSA )?PUBLIC KEY-----)$/,
+  );
+  if (oneLine) {
+    const body = oneLine[2].replace(/\s+/g, "");
+    if (body) {
+      const wrapped = body.match(/.{1,64}/g)?.join("\n") ?? body;
+      return `${oneLine[1]}\n${wrapped}\n${oneLine[3]}`;
+    }
+  }
+
+  return cleaned;
 }
 
 /**
