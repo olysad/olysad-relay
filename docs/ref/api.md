@@ -196,6 +196,44 @@ key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形�
 `limit` 默认 50、越界**钳到** 1–200（非整数才 400），`offset` 负数钳成 0。
 `action` 只收白名单里的值，其它 **400 不是静默忽略**——静默会让调用方以为筛上了、实际拿到全量。
 
+## 充值订单（统一接口，**前端只认这一组**）
+
+两条渠道（爱发电 / Waffo）在库里是**两张表**，字段语义冲突，物理上没法合成一张。
+合并发生在**中介层** `lib/payOrders.ts`，前端只面对下面这几个接口，不知道底下有几张表。
+
+| 方法 | 路径 | 限流 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/pay/orders?page=1` | 30/分 | 统一订单列表 → `{orders, total, page, page_size:20}` |
+| `POST` | `/api/pay/orders/<channel>/<id>/check` | 20/分 | 补查 → `{order, status, credited, message}` |
+| `POST` | `/api/pay/orders/<channel>/<id>/cancel` | 20/分 | 取消 → `{order, result}`，`result` ∈ `cancelled`/`credited`/`not_available` |
+
+- `<channel>` ∈ `afdian` / `waffo`，其余 → **400**。**必须带渠道**：两表的 id 是各自主键、数字会撞。
+- 订单不存在 / 不属于当前账号 → **404**（两种情况同一个响应，不泄露存在性）。
+- `/api/pay/afdian/orders` 的 `GET` 仍保留给爱发电那条线下单流程用，**不再是列表页的数据源**。
+
+### `UnifiedOrder` 字段
+
+`{id, orderNo, channel, channelLabel, status, statusLabel, usdAmount, feeUsd, amountCny,
+paidAmountCny, creditedUsd, createdAt, paidAt, creditedAt, canRecheck, payUrl, refund}`
+
+- `channelLabel` / `statusLabel` 是**中文展示名**，页面直接用，不要自己再映射一份。
+- `canRecheck` 由后端算好，页面不要自己判断状态——口径见下。
+- `refund` = `{state, amountCny, at}`，`state` ∈ `none`/`refunded`/`chargeback`/`dispute`。
+  **与 `status` 独立**：`status` 管「入没入账」，`refund` 管「钱还在不在」。
+  退款 / 拒付 / 争议**现在只显示、不冲减额度**（详见[充值渠道](../PAY.md)）。
+
+### 补查能查哪些状态（与爱发电口径一致）
+
+| 状态 | 能补查 | 为什么 |
+| --- | --- | --- |
+| `pending` | ✅ | 常规：付完回来点一下 |
+| `expired` | ✅ | 过期只是展示态，用户可能几天后才回来 |
+| `cancelled` | ✅ | 取消有竞态：查单时还没付，取消后恰好付了 |
+| `credited` / `ignored` | ❌ | 幂等返回当前状态，不重复动钱 |
+
+**底层动作两条渠道不同**：爱发电是主动去平台查单；Waffo 入账由 Webhook 驱动，
+这里做的是「拿该单对应的事件行重放一次入账事务」，幂等由事务函数的 CAS 保证。
+
 ## 爱发电
 
 | 方法 | 路径 | 限流 | 说明 |

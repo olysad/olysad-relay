@@ -933,3 +933,189 @@ async function creditPending(limitIn: number): Promise<CreditPendingReport> {
 
   return report;
 }
+
+/* ================================================================== */
+/* 五、按订单补查（用户侧「补查」按钮的唯一实现）                       */
+/* ================================================================== */
+
+/** 按订单号补查的结果。`notified` = 平台还没推事件（不是错误，只是还没到） */
+export type OrderRecheckResult = "credited" | "already" | "notified" | "unattributable";
+
+/**
+ * 给**用户侧补查按钮**用：拿一笔订单重跑一次入账。
+ *
+ * ## 为什么不是另写一套入账
+ *
+ * Webhook 走的是「事件 → `processEventCredit`」。补查手上只有订单号，
+ * 但它对应的**事件行原文就存在 `relay_pay_webhook_events.raw` 里**
+ * （`saveEvent` 存的就是完整信封）。所以这里的做法是：
+ *
+ *   找订单 → 找出归户到它的 `order.completed` 事件行 → **把信封重放给 `processEventCredit`**
+ *
+ * 入账逻辑仍然只有一份，补查不会变成第二条能加钱的路。幂等由事务函数的 CAS 保证：
+ * 已入账的单再点一次只会拿到 `already`，不会重复加钱。
+ *
+ * ## 什么时候可以补查
+ *
+ * **状态判定不在这里做**——`payOrders.ts` 的 `canRecheck()` 统一决定
+ * （与爱发电口径一致：pending / expired / cancelled 可以）。
+ * 本函数只管「去把这个动作执行了」，不管「这个单该不该被允许查」。
+ * 路由层负责先判 `canRecheck`，再调这里。
+ */
+export async function creditOrderByNo(orderNo: string): Promise<OrderRecheckResult> {
+  const no = (orderNo ?? "").trim();
+  if (!no) throw new Error("订单号不能为空");
+
+  /*
+   * 1) 找出归户到这笔订单的入账类事件。
+   *
+   * **不用 jsonb 路径过滤**（`raw->data->>...`）：项目里没有先例，语法对了也难测。
+   * 改成用 `extractAttribution` **在内存里判定归户**——那是 Webhook 入账时用的
+   * 同一个函数，判定口径天然一致，不会出现「SQL 筛的和入账认的不是同一套」。
+   *
+   * **候选集不能只取「还没入账的」**：那样已入账的单永远查不到自己的事件，
+   * `already` 分支就成了死代码。所以这里取该单号最近的 `order.completed` 事件。
+   * 补查是单用户低频动作，扫描量有硬上限（`MAX_PENDING_SCAN`），不会变成全表扫。
+   */
+  const { data: rows, error } = await adminClient()
+    .from("relay_pay_webhook_events")
+    .select("raw, mode, credit_state")
+    .eq("event_type", "order.completed")
+    .order("received_at", { ascending: false })
+    .limit(MAX_PENDING_SCAN);
+  if (error) throw new Error(`按订单号 ${no} 查事件失败：${error.message}`);
+
+  const candidates = (rows ?? []) as {
+    raw: WaffoEventEnvelope;
+    mode: string | null;
+    credit_state: string | null;
+  }[];
+  // 归户键必须等于单号（与 Webhook 用同一个函数判定，见 extractAttribution）
+  const hit = candidates.find((r) => {
+    const attr = extractAttribution(r.raw?.data);
+    return attr !== null && attr.value === no;
+  });
+
+  // 平台还没推这条事件：这是「还没到」，不是失败。调用方据此提示「过一会儿再试」
+  if (!hit) return "notified";
+
+  // 已经是终态（已入账 / 需人工）就不必再跑一遍，直接如实告诉调用方
+  if (!needsCreditAttempt(hit.credit_state)) {
+    return hit.credit_state === "credited" ? "already" : "unattributable";
+  }
+
+  // 2) 重放：信封原文 → 和 Webhook 完全同一条入账路径
+  const event = hit.raw;
+  const mode = hit.mode;
+  const outcome = await processEventCredit({
+    event,
+    environment: mode === "prod" ? "prod" : "test",
+  });
+
+  if (outcome.state === "credited") return "credited";
+  if (outcome.action === "retry") return "notified"; // 事务没跑成，当「下次再试」
+  return "unattributable";
+}
+
+/* ================================================================== */
+/* 六、退款 / 拒付 / 争议：**只读展示**（订单页角标用）                 */
+/* ================================================================== */
+
+/**
+ * 一笔订单的资金侧状态，给订单页显示角标用。
+ *
+ * **和订单的 `status` 完全独立**：`status` 回答「入没入账」，
+ * 这个回答「这笔钱还在不在」。两件事不能挤进一个字段——
+ * 「付了也入了账，后来退了」和「没付款」必须分得开。
+ *
+ * 现在**只显示、不冲减**（用户 2026-12-10 定的暂缓口径）：
+ * 退款事件照收、照记，额度不动。等以后做冲减时，改的是 `recorded_only` 那个分支，
+ * **订单视图和页面一行都不用动**——字段已经在这里了。
+ */
+export type RefundState =
+  /** 没有退款 / 拒付 / 争议事件 */
+  | "none"
+  /** `refund.succeeded`：平台已退款 */
+  | "refunded"
+  /** `chargeback.*`：拒付 */
+  | "chargeback"
+  /** `dispute.*`：投诉 / 争议（微信投诉有监管响应时限） */
+  | "dispute";
+
+export interface RefundInfo {
+  state: RefundState;
+  /** 已退金额（平台原币种，CNY 实付就是元）；取不到为 null */
+  amountCny: number | null;
+  /** 事件发生时间 */
+  at: string | null;
+}
+
+/** 「没有退款」的常量值，避免各调用点各造一个对象 */
+export const NO_REFUND: RefundInfo = { state: "none", amountCny: null, at: null };
+
+/**
+ * 从一条退款 / 拒付 / 争议事件的原始信封里读出入账展示需要的信息。
+ *
+ * 字段出处（2026-12-10 从生产库真实事件核对，不是照文档猜）：
+ *
+ *   - `refund.succeeded`：金额在 `data.refundedAmount`（**不是** `data.amount`——
+ *     那个是原单金额，部分退款时会读错），时间在 `data.refundCreatedAt`；
+ *   - `chargeback.*`：字段在 `data.chargeback` 块里，没有统一金额字段，金额留 null；
+ *   - `dispute.*`：字段在 `data.dispute` 里，同样不取金额。
+ *
+ * 取不到金额就返回 null，**绝不编一个 0**——「显示 ¥0.00」比不显示更误导。
+ */
+export function extractRefund(event: WaffoEventEnvelope): RefundInfo {
+  const t = event.eventType ?? "";
+  const d = event.data ?? {};
+
+  if (t === "refund.succeeded") {
+    // 部分退款也走这条：金额读实际退的那一个，不读原单金额
+    const raw = d.refundedAmount;
+    const n = typeof raw === "string" ? (raw.trim() === "" ? NaN : Number(raw)) : typeof raw === "number" ? raw : NaN;
+    const at =
+      typeof d.refundCreatedAt === "string" && d.refundCreatedAt.trim()
+        ? d.refundCreatedAt.trim()
+        : (event.timestamp ?? null);
+    return { state: "refunded", amountCny: Number.isFinite(n) && n >= 0 ? n : null, at };
+  }
+
+  if (t.startsWith("chargeback.")) {
+    return { state: "chargeback", amountCny: null, at: event.timestamp ?? null };
+  }
+
+  if (t.startsWith("dispute.")) {
+    return { state: "dispute", amountCny: null, at: event.timestamp ?? null };
+  }
+
+  // `refund.failed` 之类不改变资金状态的：当作没有退款
+  return NO_REFUND;
+}
+
+/**
+ * 同一笔订单有多条资金事件时，**取最严重的那条**。
+ *
+ * 严重度：争议 > 拒付 > 退款。为什么不是「取最新的」：一笔单先退款、
+ * 后来又出现争议时，用户该看到的是「争议」，那是还需要人处理的；
+ * 反过来只看时间的话，最后一条 `dispute.message_received` 恰好也是争议，
+ * 但消息类事件的语义弱于 `dispute.created`，单靠时间排序判断不了轻重。
+ *
+ * 同级之间取**先发生**的那条（首次进入该状态的时间更有意义）。
+ */
+const REFUND_RANK: Record<RefundState, number> = {
+  none: 0,
+  refunded: 1,
+  chargeback: 2,
+  dispute: 3,
+};
+
+export function pickWorstRefund(list: readonly RefundInfo[]): RefundInfo {
+  let best: RefundInfo = NO_REFUND;
+  for (const r of list) {
+    if (r.state === "none") continue;
+    if (REFUND_RANK[r.state] > REFUND_RANK[best.state]) {
+      best = r;
+    }
+  }
+  return best;
+}

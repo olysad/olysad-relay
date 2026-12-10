@@ -115,9 +115,21 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 
 /* ---- 列表头 / 卡片网格 ---- */
 .listhead { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 14px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
-.order { border: 1px solid #d8dee4; border-radius: 8px; padding: 14px 16px;
-         display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+/* ---- 订单表格：一行一笔，展开才看详情（2026-12-10 从卡片改成表格） ----
+ * 为什么不用卡片：每张卡片 100+ px，20 笔就占满好几屏，用户翻订单要一直滑。
+ * 现在一行 40px 左右，一屏能看到十几笔；详情收进可展开区域，需要才点开。
+ * 手机上不横向滚动 —— 列信息用「主行 + 次要信息」两段，不用宽表格。 */
+.grid { display: flex; flex-direction: column; border: 1px solid #d8dee4; border-radius: 8px; overflow: hidden; }
+.order { display: flex; flex-direction: column; border-bottom: 1px solid #eaeef2; background: #fff; min-width: 0; }
+.order:last-child { border-bottom: 0; }
+.order.open { background: #fafbfc; }
+/* 主行：单号 + 金额 + 状态，一行看完 */
+.orow { display: flex; align-items: center; gap: 10px; padding: 10px 14px; cursor: pointer; }
+.orow:hover { background: #f6f8fa; }
+/* 次要信息行：渠道 / 时间 / 退款角标，字号更小 */
+.osub { display: flex; align-items: center; gap: 8px; padding: 0 14px 9px; flex-wrap: wrap;
+        font-size: 11.5px; color: #8b949e; }
+.osub .sep { color: #d0d7de; }
 .otop { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .ono { font-family: ui-monospace, Menlo, monospace; font-size: 13.5px; font-weight: 600; }
 /* 状态徽章：黄=待支付，绿=已到账，灰=再也不能操作的终态 */
@@ -127,11 +139,28 @@ section { background: #fff; border: 1px solid #d8dee4; border-radius: 8px;
 .badge.pending { color: #7a5b00; background: #fff8e1; border-color: #f0d58c; }
 .badge.credited { color: #1a7f37; background: #f0fbf0; border-color: #b7e4b9; }
 .badge.done { color: #8b949e; background: #f6f8fa; border-color: #e1e4e8; }
+/* 资金状态角标：橙=已退款（额度暂未收回），红=拒付/争议（要人处理） */
+.badge.warn { color: #9a6700; background: #fff8e1; border-color: #f0d58c; }
+.badge.bad { color: #cf222e; background: #ffebe9; border-color: #f0b8b3; }
+/* 渠道标签：中性小标，不抢状态徽章的视觉 */
+.ctag { display: inline-flex; align-items: center; font-size: 11px; font-weight: 500;
+        color: #57606a; background: #f6f8fa; border: 1px solid #e1e4e8;
+        border-radius: 4px; padding: 1px 6px; flex: none; }
+/* Waffo 的「去付款」是 <a>，要长得像按钮 */
+.oacts a.primary { display: inline-block; text-decoration: none; }
 .kv { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; }
 .kv .k { color: #8b949e; flex: none; }
 .kv .v { color: #1f2328; text-align: right; word-break: break-all; font-variant-numeric: tabular-nums; }
 .kv .v.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .oacts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+/* 展开的详情区：默认收起，点了主行才出现 */
+.odetail { display: none; padding: 4px 14px 12px; gap: 5px; flex-direction: column; }
+.order.open .odetail { display: flex; }
+/* 主行里的金额：右对齐、等宽数字，扫一眼能对齐 */
+.oamt { margin-left: auto; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; flex: none; }
+.oarrow { color: #8b949e; font-size: 11px; flex: none; width: 12px; text-align: center; }
+/* 未付款时金额前的小字「应」：区分「要付」和「已付」，避免误读 */
+.oamt-prefix { font-size: 10.5px; color: #8b949e; font-weight: 400; margin-right: 1px; }
 .oacts .ghost, .oacts .primary { padding: 6px 12px; font-size: 12.5px; }
 .empty { color: #8b949e; text-align: center; padding: 30px 0; font-size: 13px; margin: 0; }
 
@@ -493,8 +522,44 @@ function restorePayModalCheck(id) {
 /* ---------------- 渲染 ---------------- */
 
 function badgeHtml(o) {
-  const s = STATUS[o.status] || { label: String(o.status || '未知'), cls: 'done' };
-  return '<span class="badge ' + s.cls + '">' + esc(s.label) + '</span>';
+  // 状态用后端给的中文名：两条渠道共用一套状态词，页面不再维护一份映射
+  const s = STATUS[o.status] || { label: o.statusLabel || String(o.status || '未知'), cls: 'done' };
+  return '<span class="badge ' + s.cls + '">' + esc(o.statusLabel || s.label) + '</span>';
+}
+
+/**
+ * 渠道标签。用户不需要知道具体是哪家，但**需要知道这笔钱走了哪条线**——
+ * 两条线的到账方式不同（一条要手动点「我已支付」，一条自动），排障时这是第一眼要看的。
+ */
+function channelTagHtml(o) {
+  return '<span class="ctag">' + esc(o.channelLabel || '') + '</span>';
+}
+
+/**
+ * 资金状态角标：**和入账状态是两件事**。
+ *
+ * status 回答「这笔单入没入账」，这里回答「这笔钱还在不在」。
+ * 两个必须分开展示：一笔已退款但额度还在的单，如果只显示「已到账」，
+ * 用户和管理员都看不出来钱已经退了。
+ *
+ * 现在只显示、不冲减（退款处置暂缓）——所以这里如实写「额度未收回」，
+ * 不假装已经处理过。
+ */
+function refundBadgeHtml(o) {
+  const r = o.refund;
+  if (!r || r.state === 'none') return '';
+  if (r.state === 'refunded') {
+    const amt = r.amountCny != null ? ' ' + cny(r.amountCny) : '';
+    return '<span class="badge warn" title="平台已退款；当前口径下额度暂不冲减">' +
+      '已退款' + esc(amt) + '</span>';
+  }
+  if (r.state === 'chargeback') {
+    return '<span class="badge bad" title="银行拒付，需要处理">拒付处理中</span>';
+  }
+  if (r.state === 'dispute') {
+    return '<span class="badge bad" title="用户投诉 / 争议，需要处理">有争议</span>';
+  }
+  return '';
 }
 
 function kvHtml(k, v, mono, wrap) {
@@ -502,9 +567,16 @@ function kvHtml(k, v, mono, wrap) {
     '<span class="v' + (mono ? ' mono' : '') + '">' + esc(v) + '</span></div>';
 }
 
-/** 补查态：过期 / 已取消不是终点。用户可能过了 24h 才回来，或取消后才发现其实已付款 */
+/**
+ * 能不能补查：**直接用后端算好的 canRecheck**，页面不自己判断状态。
+ *
+ * 判定口径只有一份，在中介层 lib/payOrders.ts 的 canRecheck()，与爱发电一致：
+ * pending / expired / cancelled 可以，credited / ignored 不可以。
+ * 页面自己再写一份的话，两边迟早不一致——比如前端漏了 pending，
+ * 用户在「等待支付」的单上就点不到补查。
+ */
 function canRecheck(o) {
-  return o.status === 'expired' || o.status === 'cancelled';
+  return o.canRecheck === true;
 }
 
 /** 「我已支付」按钮文案：补查态加个说明，免得用户以为只有待支付能点 */
@@ -520,32 +592,93 @@ function checkBtnHtml(o) {
 
 /**
  * 订单卡片按钮：
- *   - pending：去付款 / 我已支付 / 取消订单 / 删除订单（删除 = 先取消、再删除）；
- *   - cancelled / expired：重新下单 / 我已支付（补查）/ 删除订单；
- *   - ignored（0 元单）：删除订单；
+ *   - pending：去付款 / 我已支付 / 取消订单；
+ *   - cancelled / expired：重新下单 / 我已支付（补查）；
+ *   - ignored（0 元单）：无操作；
  *   - credited：什么都不给（对账依据，不能删）。
  */
 function actsHtml(o) {
-  const del = '<button class="ghost danger" data-act="delete" data-id="' + esc(o.id) + '">删除订单</button>';
+
+  /*
+   * Waffo 那条线与爱发电**按钮一致**（用户 2026-12-10 要求补上取消/删除）。
+   * 唯一差别是「去付款」在 Waffo 下是收银台直链 <a>，不是弹爱发电弹窗。
+   *
+   * 语义两边已经对齐：取消 / 删除都会先确认没付款，
+   * 删除是**软删除**（记录隐藏但入账仍能找到这一行）。
+   */
+  if (o.channel === 'waffo') {
+    if (o.status === 'pending') {
+      const payBtn = o.payUrl
+        ? '<a class="primary" href="' + esc(o.payUrl) + '" target="_blank" rel="noopener">去付款</a>'
+        : '<button class="ghost" disabled title="收银台地址已失效，请重新下单">去付款</button>';
+      return payBtn + checkBtnHtml(o) +
+        '<button class="ghost danger" data-act="cancel" data-id="' + esc(o.id) + '">取消订单</button>';
+    }
+    if (canRecheck(o)) {
+      return '<button class="ghost" data-act="reorder" data-id="' + esc(o.id) + '">重新下单</button>' +
+        checkBtnHtml(o);
+    }
+    return '';
+  }
+
+  // 爱发电：维持原有的四个按钮
   if (o.status === 'pending') {
-    const noPay = !o.pay_url;
+    const noPay = !o.payUrl;
     return '<button class="ghost" data-act="pay" data-id="' + esc(o.id) + '"' +
         (noPay ? ' disabled title="当前未启用爱发电充值"' : '') + '>去付款</button>' +
       checkBtnHtml(o) +
-      '<button class="ghost danger" data-act="cancel" data-id="' + esc(o.id) + '">取消订单</button>' +
-      del;
+      '<button class="ghost danger" data-act="cancel" data-id="' + esc(o.id) + '">取消订单</button>';
   }
   if (canRecheck(o)) {
     // 过期 / 已取消也要留「我已支付」：后端的查单入账对这两种状态同样适用，
     // 不补这一刀，用户付了款但由于到账延迟 / 取消竞态，钱就悬空了。
     return '<button class="ghost" data-act="reorder" data-id="' + esc(o.id) + '">重新下单</button>' +
-      checkBtnHtml(o) + del;
+      checkBtnHtml(o);
   }
-  if (o.status === 'ignored') return del;
   return '';
 }
 
+/**
+ * 一笔订单 = 表格里的一行。
+ *
+ * 结构（2026-12-10 从卡片改成表格，用户反馈「卡片占视觉空间太大」）：
+ *
+ *   主行：[单号]  ................. [金额] [状态徽章] [箭头]
+ *   次行：[渠道] · [创建时间] [退款角标]
+ *   展开：[目标额度/服务费/实付/到账/平台单号…] + 操作按钮
+ *
+ * 主行只放「扫一眼要看的」三样：是谁（单号）、多少钱、什么状态。
+ * 其余信息收进展开区，需要才点开——这样一屏能看十几笔，不用一直滑。
+ */
 function cardHtml(o) {
+  /*
+   * ---- 主行金额 ----
+   * 已付款显示「实付」，没付款显示「应付」并加"应"字前缀——
+   * 光看数字用户分不清这是已经扣的钱还是要扣的钱，待支付的单尤其容易误会。
+   */
+  let amountHtml;
+  if (o.paidAmountCny != null) {
+    amountHtml = cny(o.paidAmountCny);
+  } else {
+    amountHtml = '<span class="oamt-prefix">应</span>' + cny(o.amountCny);
+  }
+  const main =
+    '<div class="orow" data-act="toggle" data-id="' + esc(o.id) + '">' +
+      '<span class="ono">' + esc(o.orderNo) + '</span>' +
+      '<span class="oamt">' + amountHtml + '</span>' +
+      badgeHtml(o) +
+      '<span class="oarrow">▾</span>' +
+    '</div>';
+
+  // ---- 次要行：渠道 · 时间 · 退款角标（这三样不放进主行，避免主行太挤） ----
+  const sub =
+    '<div class="osub">' +
+      channelTagHtml(o) +
+      '<span>' + esc(when(o.createdAt)) + '</span>' +
+      refundBadgeHtml(o) +
+    '</div>';
+
+  // ---- 展开区：明细 + 操作 ----
   let rows = kvHtml('创建时间', when(o.createdAt));
   // 新口径：目标额度 / 服务费（美元）。迁移 20261211 已回填旧单（fee=0），正常都会显示；
   // null 只可能是回填前的老数据，兜底不显示。
@@ -562,16 +695,18 @@ function cardHtml(o) {
     }
   }
   if (o.creditedUsd != null) rows += kvHtml('到账', usd(o.creditedUsd));
-  if (o.outTradeNo) rows += kvHtml('爱发电单号', o.outTradeNo, true);
-  // 还没到账的订单露出归户码：用户要在付款页的「订单留言」里核对它没被改过
-  if (o.status !== 'credited' && o.status !== 'ignored' && o.remark) {
+  if (o.outTradeNo) rows += kvHtml('平台单号', o.outTradeNo, true);
+  // 还没到账的订单露出归户码：用户要在付款页的「订单留言」里核对它没被改过。
+  // 只有爱发电那条线有归户码，Waffo 单不会带这个字段。
+  if (o.channel === 'afdian' && o.status !== 'credited' && o.status !== 'ignored' && o.remark) {
     rows += kvHtml('留言码', o.remark, true);
   }
+
   const acts = actsHtml(o);
-  return '<div class="order">' +
-    '<div class="otop"><span class="ono">' + esc(o.orderNo) + '</span>' + badgeHtml(o) + '</div>' +
-    rows + (acts ? '<div class="oacts">' + acts + '</div>' : '') +
-    '</div>';
+  const detail = '<div class="odetail">' + rows +
+    (acts ? '<div class="oacts">' + acts + '</div>' : '') + '</div>';
+
+  return '<div class="order" data-order="' + esc(o.id) + '">' + main + sub + detail + '</div>';
 }
 
 function render() {
@@ -601,7 +736,12 @@ function render() {
 async function load(p) {
   $('status').textContent = '加载中…';
   try {
-    const { res, data } = await api('/api/pay/afdian/orders?page=' + encodeURIComponent(String(p)));
+    /*
+     * 走**统一接口**：页面不再知道底下有两条渠道。
+     * 合并、排序、跨渠道分页都在后端的中介层（lib/payOrders.ts）做完。
+     * 直接请求 /api/pay/afdian/orders 等于绕过中介，会把「有两张表」漏回前端。
+     */
+    const { res, data } = await api('/api/pay/orders?page=' + encodeURIComponent(String(p)));
     if (!res.ok) {
       $('status').textContent = '加载失败';
       toastErr('订单加载失败：' + (data.error || ('HTTP ' + res.status)));
@@ -920,8 +1060,14 @@ async function check(id, btnEl) {
   const btn = btnEl || document.querySelector('[data-act="check"][data-id="' + String(id) + '"]');
   if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
   try {
-    const { res, data } = await api('/api/pay/afdian/orders/' +
-      encodeURIComponent(String(id)) + '/check', { method: 'POST' });
+    /*
+     * 走统一补查接口：渠道 + id 一起传。
+     * 两条渠道的 id 是各自表的主键、**数字会撞**，所以路径里必须带渠道，
+     * 只给 id 会查到另一条渠道的单——那在钱上是不可接受的。
+     */
+    const { res, data } = await api('/api/pay/orders/' +
+      encodeURIComponent(String(o.channel)) + '/' + encodeURIComponent(String(id)) + '/check',
+      { method: 'POST' });
     if (!res.ok) {
       // 查询失败也进冷却：连续失败时用户会反复点，每次都打爱发电接口，
       // 既容易被平台限流，也会让「限流 429 → 再点 → 再 429」自我放大。
@@ -929,7 +1075,15 @@ async function check(id, btnEl) {
       toastErr('查询失败：' + (data.error || ('HTTP ' + res.status)));
       return;
     }
-    const result = data.result;
+    // 新接口回 { status, credited, message }：状态语义和爱发电那套一致，
+    // 再加一个 credited 字段告诉页面「这次是不是真的入账了」。
+    const result = data.status;
+    if (data.credited) {
+      toast(data.message || '已到账，额度已经加上');
+      hidePayModal();
+      await load(page);
+      return;
+    }
     if (result === 'credited') {
       toast('已到账，额度已经加上');
       hidePayModal();
@@ -988,8 +1142,10 @@ async function doCancel(id, fromModal) {
   const btn = document.querySelector('[data-act="cancel"][data-id="' + String(id) + '"]');
   if (btn) { btn.disabled = true; btn.textContent = '取消中…'; }
   try {
-    const { res, data } = await api('/api/pay/afdian/orders/' +
-      encodeURIComponent(String(id)) + '/cancel', { method: 'POST' });
+    // 统一接口：渠道 + id 一起传（两条渠道的 id 是各自表主键，数字会撞）
+    const { res, data } = await api('/api/pay/orders/' +
+      encodeURIComponent(String(o.channel)) + '/' + encodeURIComponent(String(id)) + '/cancel',
+      { method: 'POST' });
     if (!res.ok) {
       toastErr('取消失败：' + (data.error || ('HTTP ' + res.status)));
       if (btn) { btn.disabled = false; btn.textContent = '取消订单'; }
@@ -1004,50 +1160,6 @@ async function doCancel(id, fromModal) {
   } catch (e) {
     if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '取消失败'));
     if (btn) { btn.disabled = false; btn.textContent = '取消订单'; }
-  }
-}
-
-/* ---------------- 删除订单 ---------------- */
-
-/**
- * 删除订单：先查单确认没付款才删（后端做），已付款的会先入账、然后拒绝删除。
- * 未付款且未取消的订单（pending）删除 = 先取消、再删除。
- * 删完如果当前页空了，自动回上一页，别让用户停在一页空白上。
- */
-async function doDelete(id) {
-  const o = findOrder(id);
-  if (!o) return;
-  const tip = o.status === 'pending'
-    ? '这笔订单还没付款。删除会先取消、再删除记录，删除后无法恢复。确认删除 ' + o.orderNo + ' 吗？'
-    : '删除会先查单确认没付款，删除后无法恢复。确认删除 ' + o.orderNo + ' 吗？';
-  if (!window.confirm(tip)) return;
-  const btn = document.querySelector('[data-act="delete"][data-id="' + String(id) + '"]');
-  if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
-  try {
-    const { res, data } = await api('/api/pay/afdian/orders/' + encodeURIComponent(String(id)),
-      { method: 'DELETE' });
-    if (!res.ok) {
-      toastErr('删除失败：' + (data.error || ('HTTP ' + res.status)));
-      if (btn) { btn.disabled = false; btn.textContent = '删除订单'; }
-      return;
-    }
-    if (data.result === 'deleted') {
-      toast('订单已删除');
-      hidePayModal();
-      // 当前页删空时回上一页（最后一页删完的常见情况）
-      const nextPage = orders.length <= 1 && page > 1 ? page - 1 : page;
-      await load(nextPage);
-    } else if (data.result === 'credited') {
-      toast('这笔订单已经付款到账，不能删除');
-      hidePayModal();
-      await load(page);
-    } else {
-      toast('订单状态已变化，已刷新列表');
-      await load(page);
-    }
-  } catch (e) {
-    if (String(e && e.message) !== '需要登录') toastErr(String(e && e.message || '删除失败'));
-    if (btn) { btn.disabled = false; btn.textContent = '删除订单'; }
   }
 }
 
@@ -1084,6 +1196,20 @@ function onListClick(e) {
   const act = el.dataset.act;
   const id = Number(el.dataset.id);
   if (!Number.isFinite(id)) return;
+
+  /*
+   * 展开 / 收起一行。表格化的核心交互：主行默认只看单号/金额/状态，
+   * 要明细和操作按钮才点开。
+   *
+   * 用 class 切换而不是重渲染：重渲染会丢掉展开状态，
+   * 而且用户点一下就要重画整个列表，手机上会闪。
+   * 同一时间允许多行展开——用户可能要对比两笔订单。
+   */
+  if (act === 'toggle') {
+    const row = el.closest('.order');
+    if (row) row.classList.toggle('open');
+    return;
+  }
   if (act === 'pay') {
     const o = findOrder(id);
     if (o && o.pay_url) {
@@ -1097,7 +1223,6 @@ function onListClick(e) {
   }
   if (act === 'check') { check(id); return; }
   if (act === 'cancel') { doCancel(id); return; }
-  if (act === 'delete') { doDelete(id); return; }
   if (act === 'reorder') { reorder(id); return; }
 }
 

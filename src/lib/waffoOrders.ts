@@ -36,6 +36,7 @@ import { fetchUsdCnyRate } from "./afdian";
 import { adminClient } from "./supabase";
 import { calcQuote, MAX_AMOUNT, parseTiersFromStorage } from "./serviceFee";
 import { getServiceFeeTiersRaw } from "./settings";
+import { creditOrderByNo } from "./waffoCredit";
 import {
   WAFFO_API_BASE,
   WAFFO_CHECKOUT_PATH,
@@ -585,4 +586,105 @@ export async function listWaffoOrders(
     .limit(n);
   if (error) throw new Error(`读取订单列表失败：${error.message}`);
   return ((data ?? []) as WaffoOrderRow[]).map(toWaffoOrderView);
+}
+
+/* ================================================================== */
+/* 取消 / 删除（与爱发电那套规则对齐）                                 */
+/* ================================================================== */
+
+/**
+ * ⚠️ **Waffo 的取消和爱发电有一个根本差别，必须先说清。**
+ *
+ * 爱发电取消是「去平台查单 → 确认没付款 → 本地标 cancelled」。
+ * **Waffo 没有查单这个动作**（入账全靠 Webhook 推送），所以这里只能：
+ *
+ *   1. **先看有没有入账事件**（等价于「查单」：有 `order.completed` 事件
+ *      说明用户其实付了款，哪怕本地还是 pending）；
+ *   2. 有 → 先跑补入账，入账成功这张单就**不能**取消；
+ *   3. 没有 → CAS 标 `cancelled`。
+ *
+ * ## 那个消不掉的窗口
+ *
+ * 「第 1 步没查到事件 → 用户恰好在这期间付了款 → 本地标 cancelled」
+ * 这个窗口和爱发电那边一模一样，兜底也一样：**事务函数的 CAS 条件包含 `cancelled`**，
+ * 所以 Webhook 后来到达时仍能把订单从 `cancelled` 改成 `credited`（竞态自愈）。
+ * `payOrders.canRecheck()` 也把 `cancelled` 算作可补查，用户能手动救。
+ *
+ * ## 唯一没做到的事
+ *
+ * **收银台会话不会被关掉**：我们没有 Waffo 的「取消会话」接口（`waffoApi.ts` 里没有，
+ * 官方文档也没记录）。所以用户手里那个收银台链接在过期前**仍然能付款**。
+ * 这是能力边界，不是 bug——真要关，得先确认 Waffo 有没有对应 API。
+ *
+ * 返回语义与爱发电 `cancelOrder` 对齐：`cancelled` / `credited` / `not_available`。
+ */
+export async function cancelWaffoOrder(
+  userId: number,
+  orderNo: string,
+): Promise<{ order: WaffoOrderView | null; result: "cancelled" | "credited" | "not_available" }> {
+  const no = (orderNo ?? "").trim();
+  if (!no) throw new Error("订单号不能为空");
+
+  const row = await fetchOrderRowByNo(userId, no);
+  if (!row) throw new Error("订单不存在");
+
+  /*
+   * 只有 pending / expired 能取消。
+   * credited 回 credited（已经是到账单，不能再取消）；其余回 not_available。
+   */
+  if (row.status !== "pending" && row.status !== "expired") {
+    return {
+      order: toWaffoOrderView(row),
+      result: row.status === "credited" ? "credited" : "not_available",
+    };
+  }
+
+  /*
+   * 「查单」的等价物：看有没有入账事件。
+   * 有就说明钱其实已经付了，先补入账；补成功即不可取消。
+   */
+  const outcome = await creditOrderByNo(no);
+  if (outcome === "credited" || outcome === "already") {
+    const fresh = await fetchOrderRowByNo(userId, no);
+    return {
+      order: fresh ? toWaffoOrderView(fresh) : null,
+      result: "credited",
+    };
+  }
+
+  // 没查到付款事件：CAS 标 cancelled（只从 pending / expired 抢）
+  const { data, error } = await adminClient()
+    .from("relay_pay_orders")
+    .update({ status: "cancelled", updated_at: new Date().toISOString() })
+    .eq("id", row.id)
+    .eq("user_id", userId)
+    .in("status", ["pending", "expired"])
+    .select("*");
+  if (error) throw new Error(`取消订单失败：${error.message}`);
+
+  const updated = (data ?? []) as WaffoOrderRow[];
+  if (updated.length === 1) {
+    return { order: toWaffoOrderView(updated[0]!), result: "cancelled" };
+  }
+
+  // CAS 没抢到：并发操作改了状态，重读给真实结果
+  const fresh = await fetchOrderRowByNo(userId, no);
+  if (!fresh) throw new Error("订单不存在");
+  return {
+    order: toWaffoOrderView(fresh),
+    result: fresh.status === "credited" ? "credited" : "not_available",
+  };
+}
+
+/** 按单号取一行原始订单（归属校验靠 user_id 条件） */
+async function fetchOrderRowByNo(userId: number, orderNo: string): Promise<WaffoOrderRow | null> {
+  const { data, error } = await adminClient()
+    .from("relay_pay_orders")
+    .select("*")
+    .eq("order_no", orderNo)
+    .eq("user_id", userId)
+    .eq("channel", "waffo")
+    .maybeSingle();
+  if (error) throw new Error(`读取订单失败：${error.message}`);
+  return (data as WaffoOrderRow | null) ?? null;
 }
