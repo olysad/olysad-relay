@@ -265,6 +265,42 @@ function r2Missing(r2: R2SettingsView): string[] {
 }
 
 /**
+ * 把粘贴进来的 PEM **规范化**成标准形态，再拿去校验和存库。
+ *
+ * 为什么必须做这一步（2026-12-10 实测踩到的）：管理员从 Waffo 后台复制一把
+ * **完全合法**的 2048 位公钥粘进来，却一直报「解析失败」，反复重贴无效。
+ * 根因是手机上复制 / 粘贴常会带进东西：
+ *   - **行首缩进**：`  -----BEGIN PUBLIC KEY-----`。`openssl` 容忍，Node 的
+ *     `createPublicKey` **不容忍**——实测同样的密钥缩进两格就从 OK 变成
+ *     `DECODER routines::unsupported`；
+ *   - **零宽字符 / BOM**：`\u200b`、`\ufeff`，屏幕上看不见，肉眼查不出来；
+ *   - **全角空格**：中文输入法下复制，空格可能变成 `\u3000`；
+ *   - **CRLF**：从 Windows 侧复制过来是 `\r\n`。
+ *
+ * 这些都不是管理员的错，是「复制粘贴」这件事本身不可靠。所以这里做的是
+ * **尽力修好**而不是**判他不及格**：去掉不可见字符、统一换行、每行去掉首尾空白、
+ * 丢掉空行。修完仍是标准 PEM 形态，存进库里的也是修好的版本——
+ * 否则每次验签都要再修一遍，而且库里存的东西跟界面上看到的不是一回事。
+ *
+ * **修不好的不硬修**：真正丢了换行（整个公钥挤成一行）或者正文被截断，
+ * 规范化也救不回来，交给后面三道门去拒。
+ */
+function normalizePem(pem: string): string {
+  return pem
+    // CRLF / CR 统一成 LF
+    .replace(/\r\n?/g, "\n")
+    // 零宽字符、BOM、行/段分隔符：一律删掉（它们对 PEM 没有任何意义）
+    .replace(/[\u200b-\u200f\u2028\u2029\ufeff]/g, "")
+    // 制表符与全角空格当普通空格处理，后面 trim 时会被去掉
+    .replace(/[\t\u3000]/g, " ")
+    // 每行去掉首尾空白（这一步消掉缩进），并丢掉空行
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join("\n");
+}
+
+/**
  * 这段输入能不能当私钥解析。**只用于「拒绝」，不用于「接受」**：
  * 返回 true 就 400，返回 false 什么也不说明（还得继续往下验公钥）。
  *
@@ -669,7 +705,7 @@ export async function POST(req: NextRequest) {
       const raw = body[field];
       if (raw === undefined) continue;
       if (raw !== null && typeof raw !== "string") return badRequest(`${field} 必须是字符串`);
-      const v = raw === null ? "" : raw.trim();
+      const v = raw === null ? "" : normalizePem(raw.trim());
       if (v) {
         /*
          * 三道门，顺序不能换：**先判私钥，再判头尾，最后才试解析**。
@@ -722,14 +758,29 @@ export async function POST(req: NextRequest) {
               "不要整份 .pem 文件贴进来，证书（CERTIFICATE）也不算。",
           );
         }
-        // 第 3 道：真能解析吗。前面两道只按文本判，这一步才验证密钥材料本身完好
-        // （少一行 END、混进全角空格、base64 被截断，都到这里才现形）。
+        /*
+         * 第 3 道：真能解析吗。前面两道只按文本判，这一步才验证密钥材料本身完好
+         * （混进全角空格、base64 被截断，都到这里才现形）。
+         *
+         * 报错文案要**分得清两种失败**，这是踩过的坑：2026-12-10 管理员从后台粘贴一把
+         * 完全合法的公钥，却看到「内容解析失败，可能是复制不完整」，反复重贴无效——
+         * 真正的原因是复制时**漏掉了最后一行 `-----END PUBLIC KEY-----`**。
+         * 旧文案把「少了 END 行」和「正文被截断」混成一句，人就无从下手了。
+         * 所以先单独判 END 行在不在，再交给 createPublicKey。
+         */
+        if (!/-----END (PUBLIC KEY|RSA PUBLIC KEY)-----/.test(v)) {
+          return badRequest(
+            `${field} 缺少结尾那行 -----END PUBLIC KEY-----，已拒绝保存。` +
+              "公钥必须是完整的一段：从 -----BEGIN PUBLIC KEY----- 开始、" +
+              "到 -----END PUBLIC KEY----- 结束，两行都要复制进来。",
+          );
+        }
         try {
           createPublicKey(v);
         } catch {
           return badRequest(
-            `${field} 不是合法的 PEM 公钥，已拒绝保存（内容解析失败，可能是复制不完整）。` +
-              "请到 Waffo 后台复制完整的 -----BEGIN PUBLIC KEY----- … -----END PUBLIC KEY----- 块。",
+            `${field} 不是合法的 PEM 公钥，已拒绝保存（头尾都在，但正文解析失败）。` +
+              "多半是中间的 base64 被截断或混进了空格 / 换行以外的字符，请重新完整复制一遍。",
           );
         }
       }
