@@ -4,6 +4,7 @@ import { getWaffoWebhookPublicKey, type WaffoEnv } from "@/lib/settings";
 import { hitRateLimit } from "@/lib/ratelimit";
 import { parseEvent, verifyWebhookSignature } from "@/lib/waffo";
 import { saveEvent } from "@/lib/waffoEventStore";
+import { creditPendingOrders, processEventCredit } from "@/lib/waffoCredit";
 
 export const dynamic = "force-dynamic";
 
@@ -11,16 +12,27 @@ export const dynamic = "force-dynamic";
  * Waffo Pancake Webhook 入口（公开路由，**必须存在**）。
  *
  *   POST /api/pay/waffo/webhook
- *   → 200 已收下（`{ ok: true }`，首次与重试都是 200）
+ *   → 200 已收下并**已处理到底**（`{ ok: true }`，首次与重试都是 200）
  *   → 401 验签不通过 / 缺签名头 / 验过了但钥匙环境与 `mode` 不符
  *   → 400 body 不是合法事件
- *   → 503 两把公钥都没配 / 公钥解析不了 / 落库失败（**触发 Waffo 重试**，不是丢事件）
+ *   → 503 两把公钥都没配 / 公钥解析不了 / 落库失败 / **入账失败**（**触发 Waffo 重试**，不是丢事件）
  *   → 429 进程内限流
  *
- * ## 当前阶段（2026-12-10）：只收、验、存，**不入账**
+ * ## 当前阶段（2026-12-10）：收、验、存、**入账**
  *
- * 送达顺序是「验签 → 解析 → 落库去重 → 200」。入账要等测试推送把字段看全了再写，
- * 方案见 `docs/future/WAFFO.md`。所以这里没有任何「加额度」的动作。
+ * 送达顺序是「验签 → 解析 → **落库去重** → **入账** → 200」。入账那一层在
+ * `lib/waffoCredit.ts`：按 `orderMerchantExternalId` 归户，额度只取订单行的
+ * `usd_amount`（回调金额只做对账），事务函数 `credit_pay_order` 里 CAS 订单并
+ * **仅 prod** 加额度。
+ *
+ * **`duplicate` 不等于已入账**——这是这条链路上最容易错的一条。重试到达时
+ * `saveEvent` 返回 duplicate，但**首次投递的入账可能刚失败过**（那时回的是 503）。
+ * 所以入账**无论 saved 还是 duplicate 都要尝试**，判据是事件行自己的
+ * `credit_state`，而不是「这是第几次到达」。详见 `waffoCredit.ts` 文件头。
+ *
+ * 入账抛异常 / 结果需要重试 → **回 503**：事件已经落库，对方重试不会重复落库，
+ * 也不会重复入账（事务函数的 CAS + 事件行终态判断）。吞掉回 200 等于「对方认为送达、
+ * 我方钱没加、下次没人再推」。
  *
  * ## 为什么这个文件必须存在（不是可选的优化）
  *
@@ -90,9 +102,11 @@ export const dynamic = "force-dynamic";
  *
  * ## 唯一约束与「回 200 的时机」
  *
- * 先落库、后回 200（见 waffoEventStore.ts 文件头）。重试到达时 insert 撞唯一约束
- * → 当 duplicate → 照样 200，对方停止重试。落库失败才回 503 让它重试——
+ * 先落库、再入账、最后回 200（见 waffoEventStore.ts 文件头）。重试到达时 insert
+ * 撞唯一约束 → 当 duplicate → **照样尝试入账**。落库失败或入账未完成才回 503 让它重试——
  * 这就是「重复投递最多算重复、不能算丢」的全部依靠。
+ *
+ * 顺序不能反过来：先回 200 再异步入账，入账失败就没人再推第二次，那笔钱会永远悬着。
  */
 
 /**
@@ -273,16 +287,70 @@ export async function POST(req: NextRequest) {
     return reject(503, "统计未启用");
   }
 
+  let saved: "saved" | "duplicate";
   try {
-    const result = await saveEvent(event, rawBody);
-    if (result === "duplicate") {
-      console.log(`[waffo] 重复投递已忽略：${event.eventType} eventId=${event.eventId}`);
+    saved = await saveEvent(event, rawBody);
+    if (saved === "duplicate") {
+      console.log(
+        `[waffo] 重复投递：${event.eventType} eventId=${event.eventId}` +
+          `（落库去重；**入账不因 duplicate 跳过**，继续按事件行的 credit_state 走）`,
+      );
     }
-    // 首次和重试都回 200：让对方停止重试
-    return Response.json({ ok: true, duplicate: result === "duplicate" });
   } catch (e) {
     // 落库失败必须回非 2xx，否则 Waffo 认为送达成功、不再重试，事件就丢了
     console.error("[waffo] 事件落库失败：", (e as Error).message);
     return reject(503, "暂存失败");
   }
+
+  /*
+   * 入账：**saved 和 duplicate 走完全同一条路**。
+   *
+   * 「duplicate 时也尝试入账」是本任务的关键点：duplicate 只说明这条事件存过了，
+   * 说明不了钱加上了——首次投递的入账可能失败过（并回了 503）。真正的判据在
+   * `processEventCredit` 里：读事件行，已经是终态就幂等返回，其余都重新尝试。
+   * 所以这里**不许**写 `if (saved === "saved")` 之类的短路。
+   *
+   * `environment` 直接取 `event.mode`：上面已经强校验过「验中的公钥环境 === body.mode」，
+   * 它是**签名覆盖过的可信值**。不用 `waffo_environment` 那个配置开关——那管出站下单，
+   * 管不着这条入站事件属于哪个环境（用配置判断会让迟到的 test 事件在切 prod 后动真额度）。
+   */
+  const outcome = await processEventCredit({
+    event,
+    environment: event.mode === "prod" ? "prod" : "test",
+  });
+
+  console.log(
+    `[waffo] 入账结果 ${saved} → state=${outcome.state ?? "-"} action=${outcome.action}` +
+      `${outcome.idempotent ? "（幂等命中，未重复入账）" : ""}` +
+      `｜${event.eventType} eventId=${event.eventId} mode=${event.mode}`,
+  );
+
+  /*
+   * 顺手补一次别的待补账事件（**异步、绝不 await**）。
+   *
+   * 为什么需要它：`awaiting_order` 那条路回的是 200，对方不会再推，而补账入口原先
+   * 没有任何人调用——等于「明知没入账却永久 200」。这里让它有个自然触发点：
+   * 只要还在收 Webhook，积压就会被消化。**不是 cron 的替代品**，是「有人来就扫一点」。
+   *
+   * 为什么绝不 await：Waffo 要求 10 秒内回 2xx，而补账是「查库 + 最多 20 次事务 RPC」，
+   * 把它放进响应路径会把一次 200 拖成超时，反而触发对方重试、越补越乱。
+   *
+   * 为什么是 `void ... .catch(...)` 而不是裸 `void creditPendingOrders(...)`：
+   * 不带 catch 的话，补账失败会变成一次**未处理的 promise 拒绝**，在 Node 里可能
+   * 直接终止进程。带上 catch，失败就只剩一行日志，**不影响本条事件的响应**。
+   * 补账自己也是「一遍过、不重试」的：这次没补上的，下一个触发点（下一条 Webhook /
+   * 用户刷订单列表 / 管理员手工补账）会再来。
+   */
+  void creditPendingOrders(20).catch((e) => {
+    console.error(`[waffo] 顺带补账失败（不影响本条的响应）：${(e as Error).message}`);
+  });
+
+  if (outcome.action === "retry") {
+    // 事件已落库：这一趟只是入账没成，让对方重试只会重试入账，不会重复落库
+    console.error(`[waffo] 入账未完成，回 503 等 Waffo 重试：eventId=${event.eventId}`);
+    return reject(503, "入账暂未完成");
+  }
+
+  // 首次和重试都回 200：让对方停止重试
+  return Response.json({ ok: true, duplicate: saved === "duplicate" });
 }

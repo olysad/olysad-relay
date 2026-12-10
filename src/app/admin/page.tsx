@@ -417,6 +417,231 @@ function AdminView({ username }: { username: string }) {
             </p>
             <p className="err" id="af-err"></p>
           </section>
+
+          {/*
+            ===== Waffo 收款（2026-12-10 加界面）=====
+
+            这里放的是「用户能不能从 Waffo 下单」这条线。它和「网站设置 → Waffo 验签公钥」
+            是**两件不同的事**，别混：
+              - 那边管「Waffo 付完款，通知能不能收到」（webhook 验签）；
+              - 这边管「用户能不能在 /orders 上选到 Waffo 并下单」（出站 API 凭据）。
+
+            ## 两个开关，不是一个三选一（这点最容易做错）
+
+            曾经想过做成一个 `off / test / prod` 的三态，那是错的：
+            它把「给用户看哪条充值路径」和「Waffo 用哪套密钥」压成了一维，
+            于是「切到 test 联调」会顺手把**正在收真钱的爱发电一起关掉**。现在是两个：
+              - `waffo_channel_mode`（渠道）：只走爱发电 / 只走 Waffo / 两条都给；
+              - `waffo_environment`（环境）：Waffo 用 test 还是 prod 那套密钥。
+            两者正交：`只走 Waffo + test` 和 `两条都给 + prod` 都是合法组合。
+
+            ## 默认值就是「什么都没变」
+
+            渠道默认 `afdian`、环境默认 `test`。两项的非法值 / 缺失也都落到这两个默认值
+            （fail-closed，见 lib/settings.ts 的 parseWaffoChannelMode / parseWaffoEnvironment）——
+            配置写坏了要退回「只有爱发电 + 测试环境」，绝不能因为坏值就放开收真钱。
+
+            ## 私钥必须是 textarea
+
+            跟上面的验签公钥同一个理由：PEM 天然多行，单行 `<input>` 粘贴时会把换行
+            压成空格（2026-12-10 真踩过，见 docs/ledger/PITFALLS.md）。
+            私钥在这里虽然服务端会用 privateKeyPem 规范化，但**别让用户的内容
+            先被控件改坏、再靠后端猜回来**。
+
+            id 统一用 wc- 前缀（waffo channel），避免和网站设置里 wf-* 那组撞。
+          */}
+          <section>
+            <div className="billhead">
+              <h2>Waffo 收款</h2>
+            </div>
+            <p className="note">
+              用户在 <code>/orders</code> 上能看到哪条充值路径，由下面的<b>渠道开关</b>决定；
+              Waffo 那条线用哪套密钥和商品，由<b>运行环境</b>决定。两个开关互相独立：
+              切环境<b>不会</b>关掉爱发电，切渠道也<b>不会</b>换密钥。
+              凭据全部<b>存数据库</b>，两把私钥<b>加密保存</b>，后台只显示打码。
+            </p>
+
+            {/* 状态行：两个开关的生效值 + 两套凭据各自配齐没有。由脚本渲染 */}
+            <div className="staterow">
+              <span className="slbl">当前状态</span>
+              <span id="wc-state"><span className="dim">加载中…</span></span>
+            </div>
+
+            {/* ---- 开关一：渠道 ---- */}
+            <div className="frm">
+              <label htmlFor="wc-mode">充值渠道</label>
+              <select id="wc-mode" className="frm-input">
+                <option value="afdian">只走爱发电（默认，等于没接 Waffo 之前）</option>
+                <option value="waffo">只走 Waffo（爱发电入口对用户隐藏）</option>
+                <option value="both">两条都给用户选</option>
+              </select>
+            </div>
+
+            {/* ---- 开关二：环境 ---- */}
+            <div className="frm">
+              <label htmlFor="wc-env">Waffo 运行环境</label>
+              <select id="wc-env" className="frm-input">
+                <option value="test">test — 测试环境，不真扣钱（默认）</option>
+                <option value="prod">prod — 生产环境，收真钱</option>
+              </select>
+            </div>
+
+            {/*
+              环境这一栏的醒目提示：红色、单独一行，**不能省**。
+              切到 prod 不是「改个配置」——它是真的开始扣用户的钱，
+              而且这个页面上一眼看不出来（下拉框总共就两格）。
+              切换时脚本还会再弹一次确认（见 pageScript.ts 的 saveWaffoChannel）。
+            */}
+            <p className="note" style={{ color: "#b42318" }}>
+              <b>⚠️ 把环境切到 prod 就是开始收真钱</b>：用户下单会真的被扣款，
+              每一笔都进 Waffo 生产环境。切之前请确认 prod 那套商品 ID 和私钥配好了、
+              并且已经点过下面的「测试连接」。切错了要把环境切回 test，
+              但<b>已经付掉的钱不会自己退</b>——退款在 Waffo 后台操作。
+            </p>
+
+            <div className="frm">
+              <div className="frm-actions">
+                <button id="wc-save-switch" className="primary" type="button">保存开关</button>
+              </div>
+            </div>
+
+            {/* ---- 凭据 ---- */}
+            <div className="frm">
+              <label htmlFor="wc-merchant">商户号 merchant_id</label>
+              <input
+                id="wc-merchant"
+                className="frm-input frm-mono"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="MER_…（两个环境相同）"
+              />
+            </div>
+
+            <div className="frm">
+              <label htmlFor="wc-store">店铺号 store_id</label>
+              <input
+                id="wc-store"
+                className="frm-input frm-mono"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="STO_…（两个环境相同）"
+              />
+            </div>
+
+            <div className="frm">
+              <label htmlFor="wc-product-test">商品 ID · Test 环境</label>
+              <input
+                id="wc-product-test"
+                className="frm-input frm-mono"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="PROD_…（测试环境的那个商品）"
+              />
+            </div>
+
+            <div className="frm">
+              <label htmlFor="wc-product-prod">商品 ID · Production 环境</label>
+              <input
+                id="wc-product-prod"
+                className="frm-input frm-mono"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="PROD_…（生产环境的那个商品，别和 Test 混）"
+              />
+            </div>
+
+            {/*
+              两把私钥：**textarea**，理由见本块开头的说明（单行 input 会压平 PEM）。
+              回车留给换行（多行 PEM 唯一的输入形态），键盘保存走 Ctrl / ⌘ + Enter。
+              内容永远不回显，框里一直是空的：留空 = 不修改。
+            */}
+            <div className="frm">
+              <label htmlFor="wc-key-test">API 私钥 · Test 环境</label>
+              <textarea
+                id="wc-key-test"
+                className="frm-input frm-mono"
+                rows={5}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="粘贴 Test 环境的 API 私钥（-----BEGIN PRIVATE KEY-----…）"
+              />
+            </div>
+
+            <div className="frm">
+              <label htmlFor="wc-key-prod">API 私钥 · Production 环境</label>
+              <textarea
+                id="wc-key-prod"
+                className="frm-input frm-mono"
+                rows={5}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="粘贴 Production 环境的 API 私钥（-----BEGIN PRIVATE KEY-----…）"
+              />
+            </div>
+
+            <div className="frm">
+              <div className="frm-actions">
+                <button id="wc-save-cred" className="primary" type="button">保存凭据</button>
+                <button id="wc-test" className="ghost" type="button">测试连接</button>
+                <button id="wc-clear-key-test" className="ghost danger" type="button">清除 Test 私钥</button>
+                <button id="wc-clear-key-prod" className="ghost danger" type="button">清除 Prod 私钥</button>
+              </div>
+            </div>
+
+            {/*
+              ===== 补录入账（2026-12-10 加，E1）=====
+
+              为什么要有这个按钮：Webhook 收到 order.completed 时，如果本地订单行还没落库，
+              事件会被标成 awaiting_order 并**回 200**（对方认为送达，不会再推）。
+              这类事件只能靠补账重新走一遍入账，否则就是「用户付了钱、额度没加」永久挂着。
+
+              它和上面的「测试连接」完全不是一回事：
+                - 测试连接：只读探测，不碰数据库、不动钱；
+                - 补录：**会真的改订单状态、会真的加额度**（test 订单不加），并且写审计。
+
+              范围固定有上限（后端默认 50、最多 200 条一次），积压多就多点几次，
+              别指望点一下清空全表——那是后台批处理该干的事，不该塞进一个按钮的请求里。
+            */}
+            <p className="note">
+              <b>补录入账</b>：把因为「订单还没落库」而被搁置的 Waffo 付款事件重新入一次账。
+              那些事件当时按设计回了 200（对方不会再重推），<b>只有点这个按钮才会补</b>。
+              它会<b>真的改订单状态并加额度</b>（test 订单只改状态，不加真额度），
+              每次最多扫 50 条，点一次不够就隔一会儿再点第二下。
+            </p>
+
+            <div className="frm">
+              <div className="frm-actions">
+                <button id="wc-reconcile" className="ghost" type="button">补录入账（扫描等待中的事件）</button>
+              </div>
+            </div>
+
+            {/*
+              「测试连接」的边界必须写清楚：它只验本地能力（凭据齐不齐、私钥能不能解析、
+              能不能算出签名），**不发请求、不建会话、不花钱**。不写清楚，管理员会以为
+              通过 = 一定能收款，然后在第一笔真实订单上才发现 Waffo 侧不认这把钥匙。
+            */}
+            <p className="hint" id="wc-note">
+              两个开关要分别保存（切到 prod 会二次确认）。
+              凭据保存后立即生效；<b>两把私钥只显示打码</b>，输入框留空 = 不修改，要清掉点「清除」。
+              <b>「测试连接」分两层验</b>：先验本地（凭据是否齐全、私钥能否解析、能否算出签名），
+              再用这把私钥签名打一次 Waffo 的<b>只读查询</b>，由 Waffo 回答「认不认这把钥匙」。
+              它<b>不建会话、不建订单、不产生任何费用</b>。
+              但通过只代表签名被接受，<b>不等于一定能收款</b>——商品配置、环境、风控都还可能在后面拦。
+              配置没加载成功时按钮不可用——避免把库里已有配置覆盖成空。
+              补录入账不依赖这张表单，但它在同一块里，配置没读到时也一并置灰——
+              免得有人以为「补录按钮点不动是补录坏了」。
+            </p>
+            <p className="hint">
+              <b>切环境不是立刻全站生效</b>：开关走 60 秒内存缓存，保存后<b>本服务立刻生效</b>，
+              但多实例部署下其余实例最坏要等一分钟。这段时间里切到 prod 可能出现
+              「用户付了真钱、订单却按 test 记」的对不上。<b>切完请等满一分钟再开始收款。</b>
+            </p>
+            <p className="err" id="wc-err"></p>
+          </section>
         </div>
 
         {/*

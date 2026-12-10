@@ -6,7 +6,10 @@ import { statsEnabled } from "@/lib/config";
 import {
   IP_TRUST_MODES,
   SETTING_KEYS,
+  WAFFO_CHANNEL_MODES,
+  WAFFO_ENVIRONMENTS,
   getR2Settings,
+  getWaffoSettings,
   setAfdianSettings,
   setIpTrustMode,
   setOriginVerifyKey,
@@ -14,13 +17,18 @@ import {
   setSetting,
   setPricingSourceUrl,
   setServiceFeeTiersRaw,
+  setWaffoChannelMode,
+  setWaffoEnvironment,
+  setWaffoSettings,
   settingsSummary,
+  waffoEnvironmentSwitchWarning,
   type R2SettingsView,
 } from "@/lib/settings";
 import { getCustomHeaders, normalizeHeaders, publicHeaders, setCustomHeaders } from "@/lib/headers";
 import { checkSourceUrl } from "@/lib/priceSync";
 import { webSearchSpendSince } from "@/lib/webSearchLog";
 import { parseTiers, serializeTiers } from "@/lib/serviceFee";
+import { loadPrivateKey, privateKeyPem } from "@/lib/waffoApi";
 import {
   getWebModelWhitelistState,
   setWebModelWhitelist,
@@ -154,7 +162,7 @@ export const dynamic = "force-dynamic";
  * 配一半不会 400（管理员本来就该能一项一项填），但图片存储会整体关闭；
  * 保存回包里带 `r2_missing` 告诉界面还差哪几项。
  *
- * ## Waffo 两把 webhook 公钥（2026-12-10 新增，修 W1）
+ * ## Waffo 两把 webhook 公钥（2026-12-10 新增）
  *
  * Waffo 的 Test 与 Production 是**两套平台级公钥**，原来只存了一把，
  * 表现是真实付款（`prod` 环境推送）验签必然 401。现在拆成两个键：
@@ -187,7 +195,8 @@ export const dynamic = "force-dynamic";
  *       顺序不能换：私钥先被 `createPublicKey` 「解析成功」就会绕过 ①。
  *
  *    注意这三道**只验「是不是一把能用的公钥」，不验「是不是 Waffo 那一把」**——
- *    后者要把两把钥匙拿去跟实际推送比对，属于 W1 的验收步骤，不是保存能判断的。
+ *    后者要把两把钥匙拿去跟实际推送比对，属于上线时的验收步骤，不是保存能判断的
+ *    （拆键的来龙去脉见 docs/ledger/HISTORY.md 里 2026-12-10 那条）。
  */
 
 export async function GET(req: NextRequest) {
@@ -400,6 +409,21 @@ export async function POST(req: NextRequest) {
      */
     waffo_webhook_public_key_test?: unknown;
     waffo_webhook_public_key_prod?: unknown;
+    /**
+     * Waffo 收款渠道的两个开关（2026-12-10，C1）。**正交的两个字段，不是一个三选一**：
+     *   - `waffo_channel_mode`：给用户看哪条充值路径，只收 afdian / waffo / both；
+     *   - `waffo_environment`：Waffo 用哪套密钥，只收 test / prod。
+     * 非法值 → 400，**不悄悄写成默认值**（见下方「Waffo 收款渠道」一段）。
+     */
+    waffo_channel_mode?: unknown;
+    waffo_environment?: unknown;
+    /** Waffo 凭据：**不传 = 不动，空串 / null = 清除**。两把私钥加密落库 */
+    waffo_merchant_id?: unknown;
+    waffo_store_id?: unknown;
+    waffo_product_id_test?: unknown;
+    waffo_product_id_prod?: unknown;
+    waffo_api_key_test?: unknown;
+    waffo_api_key_prod?: unknown;
   };
   try {
     body = await req.json();
@@ -699,7 +723,7 @@ export async function POST(req: NextRequest) {
    */
 
   /*
-   * ── Waffo 两把 webhook 公钥（2026-12-10 拆键，修 W1）─────────────────
+   * ── Waffo 两把 webhook 公钥（2026-12-10 拆键）─────────────────
    *
    * 两个字段一张表，写法照抄 R2 那段（字段名 → SETTING_KEYS 的映射只在这里一份，
    * 校验文案也从表里取字段名）。语义与其它字段一致：
@@ -713,7 +737,8 @@ export async function POST(req: NextRequest) {
    *    webhook 都 401，而 401 跟「签名算法写错」长得一模一样，排查要从签名头一路查到
    *    库里的字符串。这里一次验完，把这类故障挡在保存按钮上。
    *    注意：**只验「是不是一把能用的公钥」，不验「是不是 Waffo 那一把」**——
-   *    后者要把两把钥匙拿去跟实际推送比对，属于 W1 的验收步骤，不是保存能判断的。
+   *    后者要把两把钥匙拿去跟实际推送比对，属于上线时的验收步骤，不是保存能判断的
+   *    （拆键的来龙去脉见 docs/ledger/HISTORY.md 里 2026-12-10 那条）。
    *
    * 2. **不走 setWaffoPublicKey 之类的封装**：公钥是明码存的一项，
    *    没有清洗 / 派生规则，多包一层只会让「写进库里的到底是什么」变得要跳两处才看得清。
@@ -819,6 +844,142 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  /*
+   * ── Waffo 收款渠道：两个开关 + 凭据（2026-12-10，C1）─────────────────
+   *
+   * **第一件事：不要把它写成一个三选一。** 这里有两个**正交**的开关：
+   *
+   *   waffo_channel_mode = afdian | waffo | both   —— 页面上给用户看哪条充值路径
+   *   waffo_environment  = test   | prod           —— Waffo 那条线用哪套密钥和商品
+   *
+   * 为什么必须分开（旧设计错在这里）：把两者压成一个 `off`/`test`/`prod`，
+   * 就变成「切到 test = 把爱发电一起关了」。而爱发电此刻**还在收真钱**，
+   * 运营想开 Waffo 测试，结果把正在赚钱的那条线关掉——这是不可接受的。
+   *
+   * 两条 fail-closed 口径，方向都是「少开一条线 / 少收一笔真钱」：
+   *   - `waffo_channel_mode` 非法 / 缺失 → 生效值 `afdian`（= 加这个开关之前的行为）；
+   *   - `waffo_environment` 非法 / 缺失 → 生效值 `test`（**绝不能是 prod**，那是真钱）。
+   * 读取侧的兜底在 `parseWaffoChannelMode` / `parseWaffoEnvironment`（lib/settings.ts）；
+   * 这里做的是**写库前**的校验，非法值直接 400，不指望上面的 setter 抛错来兜
+   * （那条路会落到统一的 catch 变成 500，管理员填错一个词却看到「保存失败」）。
+   *
+   * 校验用「是否在枚举里」而不是用 parse 函数：parse 对非法值返回默认值，
+   * 拿它当校验就会把 `Afrian` 这种拼错**悄悄写成 afdian**、还回 200 一片绿。
+   */
+  if (body.waffo_channel_mode !== undefined) {
+    const raw = body.waffo_channel_mode;
+    if (raw !== null && typeof raw !== "string") return badRequest("waffo_channel_mode 必须是字符串");
+    const v = raw === null ? "" : raw.trim();
+    if (v && !(WAFFO_CHANNEL_MODES as readonly string[]).includes(v)) {
+      return badRequest(`waffo_channel_mode 不合法：${v}（可选 ${WAFFO_CHANNEL_MODES.join(" / ")}）`);
+    }
+    tasks.push(setWaffoChannelMode(v || null));
+    changedFields.push("waffo_channel_mode");
+  }
+
+  if (body.waffo_environment !== undefined) {
+    const raw = body.waffo_environment;
+    if (raw !== null && typeof raw !== "string") return badRequest("waffo_environment 必须是字符串");
+    const v = raw === null ? "" : raw.trim();
+    if (v && !(WAFFO_ENVIRONMENTS as readonly string[]).includes(v)) {
+      return badRequest(`waffo_environment 不合法：${v}（可选 ${WAFFO_ENVIRONMENTS.join(" / ")}）`);
+    }
+    tasks.push(setWaffoEnvironment(v || null));
+    changedFields.push("waffo_environment");
+  }
+
+  /*
+   * Waffo 凭据六项。字段名 → getWaffoSettings 的键只在这里映射一份
+   * （写法照抄 R2 那段），语义跟别处一致：**不传 = 不动，空串 / null = 清除**。
+   *
+   * 校验口径分两类：
+   *   - **ID 类**（merchant / store / 两个 product）：只做形状粗检，不硬卡格式。
+   *     Waffo 换了 ID 生成规则时，卡死在这里就成了「合理的配置存不进去」，
+   *     比放过去更糟。所以这里只拦「明显贴错」的：带空白、太短。
+   *   - **私钥**：必须能解析成 RSA PKCS#8（和下单签名用同一个 `loadPrivateKey`）。
+   *     这是**保存时**唯一能验的，也是最值得验的——私钥错了的症状是
+   *     「下单那一刻 401」，而那个 401 跟「签名算法写错」长得一模一样。
+   *     私钥正文里必然有换行 / 空格，所以**不能**套 ID 那套「不许含空白」的规则。
+   */
+  if (
+    body.waffo_merchant_id !== undefined ||
+    body.waffo_store_id !== undefined ||
+    body.waffo_product_id_test !== undefined ||
+    body.waffo_product_id_prod !== undefined ||
+    body.waffo_api_key_test !== undefined ||
+    body.waffo_api_key_prod !== undefined
+  ) {
+    const WAFFO_CRED_FIELDS = {
+      waffo_merchant_id: "merchantId",
+      waffo_store_id: "storeId",
+      waffo_product_id_test: "productIdTest",
+      waffo_product_id_prod: "productIdProd",
+      waffo_api_key_test: "apiKeyTest",
+      waffo_api_key_prod: "apiKeyProd",
+    } as const;
+    const patch: {
+      merchantId?: string | null;
+      storeId?: string | null;
+      productIdTest?: string | null;
+      productIdProd?: string | null;
+      apiKeyTest?: string | null;
+      apiKeyProd?: string | null;
+    } = {};
+
+    for (const [field, key] of Object.entries(WAFFO_CRED_FIELDS) as [
+      keyof typeof WAFFO_CRED_FIELDS,
+      keyof typeof patch,
+    ][]) {
+      const raw = body[field];
+      if (raw === undefined) continue;
+      if (raw !== null && typeof raw !== "string") return badRequest(`${field} 必须是字符串`);
+      const v = raw === null ? "" : raw.trim();
+
+      if (field === "waffo_api_key_test" || field === "waffo_api_key_prod") {
+        if (v) {
+          /*
+           * 私钥：先拦「贴成了公钥」这种最常见的错法，再交给真解析。
+           *
+           * 顺序不能反：`loadPrivateKey` 对公钥也会给一句「解析失败」，但那句话
+           * 描述的是「格式不对」，而这里真正的问题是**贴错了一个字段**。
+           * 含糊的「解析失败」会让人去反复重贴同一段公钥。
+           */
+          if (/-----BEGIN (?:RSA )?PUBLIC KEY-----/.test(v)) {
+            return badRequest(
+              `${field} 检测到这是**公钥**，不是私钥。这里要填 Waffo 后台给出的 API 私钥` +
+                "（-----BEGIN PRIVATE KEY----- 或裸 base64），公钥请填到「Waffo 验签公钥」那一块。",
+            );
+          }
+          try {
+            const key = loadPrivateKey(v);
+            if (key.asymmetricKeyType !== "rsa") {
+              // loadPrivateKey 已经判过一次，这里冗余但便宜：防御它以后放宽
+              return badRequest(`${field} 类型不对：需要 RSA 私钥`);
+            }
+          } catch (e) {
+            // 文案原样转出去（它已排除密钥内容，见 lib/waffoApi.ts 的说明）
+            return badRequest(`${field} 无法解析：${(e as Error).message}`);
+          }
+          // 存**规范化之后**的 PEM：库里存的和签名时用的必须是同一份内容，
+          // 否则「后台看着是好的、下单签名却失败」
+          patch[key] = privateKeyPem(v);
+        } else {
+          patch[key] = null;
+        }
+      } else {
+        // ID 类：空串 = 清除；非空只拦明显贴错的（带空白、太短）
+        if (v) {
+          if (/\s/.test(v)) return badRequest(`${field} 不能包含空白字符`);
+          if (v.length < 4) return badRequest(`${field} 看起来太短，请检查是否粘贴完整`);
+        }
+        patch[key] = v || null;
+      }
+      changedFields.push(field);
+    }
+
+    tasks.push(setWaffoSettings(patch));
+  }
+
   // 网页对话的模型白名单：**整份覆盖**。
   // 三条规则：
   //   1. 只收真数组。字符串 / 对象 / null 一律 400 —— null 在别处是「清除」，
@@ -900,6 +1061,20 @@ export async function POST(req: NextRequest) {
       web_models: await webModelsView(),
       // 同 GET：保存 R2 后界面立刻能显示「还差哪几项」，不用再刷新一次
       r2_missing: r2Missing(settings.r2),
+      /*
+       * 切换 Waffo 环境之后的缓存提醒（2026-12-10）。
+       *
+       * **为什么必须回给界面而不是让前端自己拼**：这段文案里的秒数就是
+       * `SETTINGS_CACHE_MS`，写在服务端才有唯一出处（见 settings.ts 的
+       * `waffoEnvironmentSwitchWarning`）。前端把它当字符串显示，不自己算。
+       *
+       * 只在「本次确实提交了 waffo_environment」时给，且用**库里生效后的值**判断方向：
+       * 传了但没通过校验的请求根本走不到这里。
+       */
+      waffo_switch_warning:
+        body.waffo_environment !== undefined
+          ? waffoEnvironmentSwitchWarning(settings.waffo.channel.environment)
+          : undefined,
     });
   } catch (e) {
     /*

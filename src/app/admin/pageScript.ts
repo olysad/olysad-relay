@@ -65,6 +65,11 @@ function renderStatus() {
   // 只拼「已配置 / 未配置」，不回显内容；settings.waffo 缺失时按未配置显示，不抛错。
   renderWaffoKeys();
 
+  // Waffo 收款渠道 + 出站凭据（收费管理 Tab，2026-12-10 加）。
+  // 跟上面那个是两条线：那边管「付完款通知收不收得到」，这边管「用户能不能下单」。
+  // syncInput=true：加载时把生效值填进两个开关；私钥框永远清空（留空 = 不修改）。
+  renderWaffoChannel(true);
+
   // 可信客户端 IP（网站设置 Tab，2026-12-04 加）
   renderIpTrust(s.ip_trust);
 
@@ -1981,6 +1986,663 @@ async function clearWaffoKey(index) {
   }
 }
 
+/* ================= Waffo 收款渠道 + 出站凭据（收费管理 Tab，2026-12-10 加） ================= */
+/*
+ * 这里是「用户能不能从 Waffo 下单」那条线。跟上面「Waffo 验签公钥」是**两件事**：
+ *   - 验签公钥（网站设置 Tab）：Waffo 付完款推通知过来，我们能不能验过；
+ *   - 这里（收费管理 Tab）：我们的后端能不能以商户身份去 Waffo 建会话。
+ *
+ * ## 两个开关，不是一个三选一
+ *
+ * 数据来自 GET /api/admin/settings 的 settings.waffo.channel：
+ *   {
+ *     channel_mode: "afdian" | "waffo" | "both",  // 生效值
+ *     channel_mode_configured: boolean,           // 库里显式配过没有
+ *     environment: "test" | "prod",               // 生效值
+ *     environment_configured: boolean,
+ *     merchant_id / store_id / product_id_test / product_id_prod: string | null,
+ *     api_key_test / api_key_prod: { configured, preview, updated_at },
+ *     ready: { test: boolean, prod: boolean },
+ *     missing: string[]                            // 当前生效环境还缺哪几项
+ *   }
+ *
+ * 分成两个独立控件是**硬要求**：合成一个三选一会让「切到 test 联调」顺手关掉
+ * 正在收真钱的爱发电（这是设计稿改掉的原因，见 page.tsx 那段注释）。
+ *
+ * ## 三条必须守住的语义（照抄上面爱发电 / 公钥那几块）
+ *
+ * 1. **容忍 settings.waffo 整个不存在**（后端版本还旧 / 回包里没有）：一律按默认值
+ *    显示，不许抛错。抛了整个 init 就断在那，下面的按钮全部没反应。
+ * 2. **私钥框永远留空**：放进去的内容等于「不修改」。框里一旦有值就分不清
+ *    「管理员刚粘的」和「页面自己填的」，保存到底提交了什么就说不清。
+ * 3. **配置没加载成功时不许保存**：空表单提交会把库里的渠道写成默认值、
+ *    把已有凭据清掉。用一个 wcLoaded 标记守住（跟 afLoaded / wfLoaded 同款）。
+ */
+
+/** 上一次从服务端成功拿到 settings.waffo.channel 了没有。false 时禁止任何保存 */
+let wcLoaded = false;
+
+/**
+ * 两个开关的合法取值。**和 lib/settings.ts 的 WAFFO_CHANNEL_MODES / WAFFO_ENVIRONMENTS
+ * 必须逐字一致**——这里只是下拉框的兜底校验（万一后端回了个没见过的值），
+ * 真正的白名单在后端，非法值那边会 400。
+ */
+const WC_MODES = ['afdian', 'waffo', 'both'];
+const WC_ENVS = ['test', 'prod'];
+
+/** 上一次拿到的生效值，用来判断「管理员到底改没改」以及切 prod 要不要确认 */
+let wcSnapshot = { mode: 'afdian', env: 'test' };
+
+/**
+ * 上一次补账的结果（E1，2026-12-10 加）。null = 这次打开页面还没点过。
+ *
+ * 它**只由补账按钮写**，服务端不提供、页面加载时也不去查——
+ * 查「现在积压多少条」要扫一遍事件表，为一个状态行多打一次库不划算（任务里明确说不扩大范围）。
+ * 所以状态行写的是「上次补账的结果」，不是「此刻的积压」，文案必须把这一点说清楚，
+ * 否则刷新页面后看到一行旧数字会以为是实时值。
+ */
+let wcReconcile = null;
+
+/**
+ * 补账按钮的进行中标记：防连点。
+ *
+ * 后端有进程内限流（同一个管理员 20 秒 3 次）兜底，但那个是**兜底**：
+ * 让用户点了没反应、等一会儿弹「太频繁」是很差的体验。正常的防抖在按钮自己身上——
+ * disabled 由浏览器保证第二次点击根本不会触发 click。
+ */
+let wcReconciling = false;
+
+/**
+ * 渲染状态行 + 开关 + 凭据状态。
+ *
+ * @param syncInput true = 把生效值填进两个下拉框（只在加载时和保存成功后做）。
+ *                  中途刷新不该覆盖管理员已经拨到一半的开关。
+ */
+function renderWaffoChannel(syncInput) {
+  const el = $('wc-state');
+  // 元素不存在（页面版本对不上）就直接退出：不能因为这一块把 renderStatus 后面全打断
+  if (!el) return;
+
+  // 两级兜底把 undefined 吃成 {}：settings.waffo 缺失时按「全未配置」显示，不抛错
+  const s = (last && last.settings) || {};
+  const wch = (s.waffo && s.waffo.channel) || {};
+
+  // 两个开关：拿不到就是默认值（afdian / test）。**方向和后端一致**，
+  // 界面上显示的和运行时实际用的必须是同一个值，否则管理员会看着 afdian 却在收 Waffo 的钱。
+  const mode = WC_MODES.indexOf(String(wch.channel_mode)) >= 0 ? String(wch.channel_mode) : 'afdian';
+  const env = WC_ENVS.indexOf(String(wch.environment)) >= 0 ? String(wch.environment) : 'test';
+  const modeSet = wch.channel_mode_configured === true;
+  const envSet = wch.environment_configured === true;
+
+  const ready = wch.ready || {};
+  const keyTest = wch.api_key_test || {};
+  const keyProd = wch.api_key_prod || {};
+
+  // 「渠道」徽章：afdian 用灰（现状）、waffo 用绿、both 用绿
+  const modeLabel = mode === 'afdian' ? '只走爱发电' : mode === 'waffo' ? '只走 Waffo' : '两条都给';
+  const modeBadge = mode === 'afdian'
+    ? '<span class="badge off-badge">' + esc(modeLabel) + '</span>'
+    : '<span class="badge ok-badge">' + esc(modeLabel) + '</span>';
+  // 「环境」徽章：prod **必须是警示色**——它是这一整块里唯一「真扣钱」的状态
+  const envBadge = env === 'prod'
+    ? '<span class="badge" style="background:#fee4e2;color:#b42318;border-color:#fda29b">prod · 收真钱</span>'
+    : '<span class="badge off-badge">test · 不扣钱</span>';
+
+  el.innerHTML =
+    '渠道：' + modeBadge + (modeSet ? '' : '<span class="dim">（默认值）</span>') +
+    '　环境：' + envBadge + (envSet ? '' : '<span class="dim">（默认值）</span>') +
+    '<br><span class="dim">Test 凭据：' + (ready.test === true ? '已配齐' : '未配齐') +
+    '　Prod 凭据：' + (ready.prod === true ? '已配齐' : '未配齐') +
+    '　私钥：Test ' + (keyTest.configured ? '已配置（' + esc(keyTest.preview || '••••') + '）' : '未配置') +
+    '，Prod ' + (keyProd.configured ? '已配置（' + esc(keyProd.preview || '••••') + '）' : '未配置') +
+    '</span>' +
+    /*
+     * 补账那一行（E1）。只有点过按钮才出现，且**永远带「上次补账」前缀**——
+     * 这一整行是补账按钮写进去的结果，不是服务端给的实时积压数。
+     * 写成「等待 3 条」而不带前缀的话，刷新页面后那个数字会看起来像实时值。
+     */
+    (wcReconcile ? wcReconcileHtml(wcReconcile) : '');
+
+  // 同步开关（只在加载 / 保存成功后）
+  if (syncInput) {
+    const modeSel = $('wc-mode');
+    if (modeSel) modeSel.value = mode;
+    const envSel = $('wc-env');
+    if (envSel) envSel.value = env;
+    // 明文四项回显（id 类不是秘密，product_id 的 test / prod 填反要靠人眼比对）
+    const m = $('wc-merchant');
+    if (m) m.value = wch.merchant_id || '';
+    const st = $('wc-store');
+    if (st) st.value = wch.store_id || '';
+    const pt = $('wc-product-test');
+    if (pt) pt.value = wch.product_id_test || '';
+    const pp = $('wc-product-prod');
+    if (pp) pp.value = wch.product_id_prod || '';
+    // 私钥框**永远清空**：留空 = 不修改（见本块文件头第 2 条）
+    const kt = $('wc-key-test');
+    if (kt) kt.value = '';
+    const kp = $('wc-key-prod');
+    if (kp) kp.value = '';
+    // 快照：之后判断「改没改」和「是不是要切 prod」都靠它
+    wcSnapshot = { mode: mode, env: env };
+  }
+
+  // 提示行：只讲「现在是什么状态、接下来该做什么」，不复述上面的徽章
+  const note = $('wc-note');
+  if (note) {
+    const parts = [];
+    if (mode === 'afdian') {
+      parts.push('当前<b>只走爱发电</b>：用户看不到 Waffo 入口，等于没接 Waffo 之前。');
+    } else if (mode === 'waffo') {
+      parts.push('当前<b>只走 Waffo</b>：爱发电入口对用户隐藏，请确认 Waffo 那套凭据已经配齐并能用。');
+    } else {
+      parts.push('当前<b>两条路径都给用户</b>：用户在 /orders 上自己选。');
+    }
+    // 渠道切到 Waffo 但凭据没配齐：这是最容易被忽略的前后矛盾，必须单独说
+    if (mode !== 'afdian') {
+      const missing = Array.isArray(wch.missing) ? wch.missing : [];
+      if (missing.length) {
+        parts.push('<b style="color:#b42318">但 ' + esc(env) + ' 环境还缺：' +
+          esc(missing.join(' / ')) + '，现在下单会失败（会提示未配置）。</b>');
+      }
+    }
+    if (env === 'prod') {
+      parts.push('<b style="color:#b42318">环境是 prod：这是真的在收钱。</b>');
+    }
+    if (typeof s.waffo === 'undefined' || typeof wch.channel_mode === 'undefined') {
+      parts.push('这次没读到后端的渠道配置（可能是后端版本还旧），上面按默认值显示，' +
+        '不代表库里真的是默认值——刷新一下再看。');
+    }
+    note.innerHTML = parts.join(' ');
+  }
+
+  wcSetLoaded(true);
+}
+
+/**
+ * 补账结果 → 状态行里那一行 HTML（E1）。
+ *
+ * 只写**能让人做决定**的那几个数：扫描 / 已入账 / 仍等待 / 要人看 / 失败。
+ * 「skipped」（被别人占着）不进状态行——它是正常现象，进 toast 里说一句就够了，
+ * 放进这一行只会让人以为多了个新指标。
+ *
+ * 数字为空（后端版本还旧、字段缺失）时按 0 显示。**不显示 undefined**：
+ * 那会让管理员以为补账真的扫了 0 条，而实际是「这次没读到结果」。
+ */
+function wcReconcileHtml(r) {
+  const n = (v) => { const x = Number(v); return isFinite(x) ? x : 0; };
+  const parts = [
+    '扫描 ' + n(r.scanned) + ' 条',
+    '已入账 ' + n(r.credited) + ' 条',
+    '仍等待 ' + n(r.stillAwaiting) + ' 条',
+  ];
+  // 需要人看的：lib 只给合计（anomaly + unattributable），这里如实叫「要人看」，
+  // 不拆成两个数——拆出来的必然是编的
+  if (n(r.needsAttention) > 0) parts.push('要人看 ' + n(r.needsAttention) + ' 条');
+  // 失败 / 跳过只在非零时出现：每次补账都是 0 的话，这一行会变成噪声
+  if (n(r.errors) > 0) parts.push('没处理完 ' + n(r.errors) + ' 条');
+  if (n(r.skipped) > 0) parts.push('跳过 ' + n(r.skipped) + ' 条');
+  return '<br><span class="dim">上次补账：' + parts.join('　') + '</span>';
+}
+
+/**
+ * 保存 / 测试按钮在「配置没加载」时置灰但**不 disabled**，跟 afSetLoaded / wfSetLoaded 同一理由：
+ * 禁用的按钮点不动，「配置未加载」的提示就永远没机会出现。
+ */
+function wcSetLoaded(ok) {
+  wcLoaded = Boolean(ok);
+  const ids = ['wc-save-switch', 'wc-save-cred', 'wc-test', 'wc-clear-key-test', 'wc-clear-key-prod', 'wc-reconcile'];
+  for (const id of ids) {
+    const btn = $(id);
+    if (!btn) continue;
+    // 正在补账的那个按钮**不许**被这里恢复成可用：它的 disabled 归补账流程自己管
+    if (id === 'wc-reconcile' && wcReconciling) {
+      btn.setAttribute('aria-disabled', 'false');
+      btn.title = '';
+      btn.style.opacity = '';
+      continue;
+    }
+    btn.setAttribute('aria-disabled', wcLoaded ? 'false' : 'true');
+    btn.title = wcLoaded ? '' : '配置未加载，请刷新页面';
+    btn.style.opacity = wcLoaded ? '' : '.5';
+  }
+}
+
+/**
+ * 保存两个开关。**只提交改过的那个**（或两个都改了就都提交）。
+ *
+ * 为什么切 prod 要单独二次确认：它不是「改个配置」——点了之后用户下单就开始真的扣钱。
+ * 下拉框总共两格，手滑拨一下的代价不可撤销（已经付掉的钱不会自己退，退款要去 Waffo 后台）。
+ * 所以只有「从别的值切到 prod」才弹确认；已经是 prod 再保存不弹（否则每存一次烦一次）。
+ */
+async function saveWaffoChannelSwitch() {
+  const errEl = $('wc-err');
+  if (errEl) errEl.textContent = '';
+  if (!wcLoaded) {
+    tip('配置未加载，请刷新页面后重试（避免把已有配置覆盖成默认值）', 'err');
+    return;
+  }
+  const modeSel = $('wc-mode');
+  const envSel = $('wc-env');
+  if (!modeSel || !envSel) return;
+
+  const mode = modeSel.value;
+  const env = envSel.value;
+
+  // 兜底校验：正常情况下下拉框只可能是那几项，但别拿「浏览器给的」当可信输入
+  if (WC_MODES.indexOf(mode) < 0 || WC_ENVS.indexOf(env) < 0) {
+    if (errEl) errEl.textContent = '开关的取值不认识，请刷新页面后重试。';
+    return;
+  }
+
+  const payload = {};
+  if (mode !== wcSnapshot.mode) payload.waffo_channel_mode = mode;
+  if (env !== wcSnapshot.env) payload.waffo_environment = env;
+
+  if (!Object.keys(payload).length) {
+    tip('开关没有变化，不用保存。', 'info');
+    return;
+  }
+
+  /*
+   * 切到 prod：确认框要**把后果说具体**，不能只说「确定吗」。
+   * 只说「确定吗」的话，管理员一天点十几次确认框，根本不会读。
+   */
+  if (payload.waffo_environment === 'prod') {
+    if (!confirm(
+      '把 Waffo 环境切到 prod？\n\n' +
+      '切过去之后，用户从 Waffo 下单会**真的被扣钱**，每一笔都进 Waffo 生产环境。\n' +
+      '请确认：① prod 的商品 ID 和私钥都配好了；② 已经点过「测试连接」。\n\n' +
+      '切错了可以把环境切回 test，但**已经付掉的钱不会自己退**（退款要去 Waffo 后台操作）。'
+    )) {
+      // 取消：把下拉拨回快照值。留着 prod 不提交 = 界面在骗人（显示 prod、实际还是 test）
+      envSel.value = wcSnapshot.env;
+      tip('已取消，环境没有切换。', 'info');
+      return;
+    }
+  }
+
+  /*
+   * 从 prod 切回 test 也确认一下：这不是因为危险，而是因为切回去之后
+   * **正在进行中的 pending 订单会对不上环境**（重试建会话会被拒）。
+   * 一句话提示比让人事后猜好。
+   */
+  if (wcSnapshot.env === 'prod' && payload.waffo_environment === 'test') {
+    if (!confirm('把 Waffo 环境切回 test？\n\n已经在 prod 下单但还没付的订单会对不上环境，' +
+      '用户需要重新下单。已付的订单不受影响（Webhook 那边按环境各验各的）。')) {
+      envSel.value = wcSnapshot.env;
+      tip('已取消，环境没有切换。', 'info');
+      return;
+    }
+  }
+
+  const btn = $('wc-save-switch');
+  if (btn) btn.disabled = true;
+  tip('保存中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderWaffoChannel(true);
+    /*
+     * 切过环境的这次保存，**把缓存窗口那句话一并显示出来**。
+     *
+     * 文案由后端给（回包里的 waffo_switch_warning，秒数就是 SETTINGS_CACHE_MS），
+     * 这里只负责显示、**不自己拼数字**——写死在前端的话，后端哪天改了 TTL，
+     * 这里就变成一句过期的承诺。别把这件事简化成本地拼字符串。
+     *
+     * 同一句话也会进 wc-err：toast 会消失，而这个提醒要能回头再看一眼。
+     */
+    if (last && last.waffo_switch_warning) {
+      tip(last.waffo_switch_warning, 'ok');
+      const errEl = $('wc-err');
+      if (errEl) errEl.textContent = String(last.waffo_switch_warning);
+    } else {
+      tip('开关已保存。', 'ok');
+    }
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/**
+ * 保存凭据六项。**只提交改过的字段**：
+ *   - ID 类（merchant / store / 两个 product）：跟库里的值比较，改过才提交；
+ *   - 私钥：只有框里填了才提交（留空 = 不修改，清除走单独的按钮）。
+ *
+ * 为什么 ID 类要做「改过才提交」：这四项是明码完整回显的，如果每次都全量提交，
+ * 某个人在另一个标签页改了 merchant_id，这边一保存就把它覆盖回旧值——
+ * 而审计只记字段名，事后完全查不出是谁覆盖的。
+ */
+async function saveWaffoChannelCreds() {
+  const errEl = $('wc-err');
+  if (errEl) errEl.textContent = '';
+  if (!wcLoaded) {
+    tip('配置未加载，请刷新页面后重试（避免把已有配置覆盖成空）', 'err');
+    return;
+  }
+  const s = (last && last.settings) || {};
+  const wch = (s.waffo && s.waffo.channel) || {};
+
+  const payload = {};
+  // 字段名 → 输入框 id → 库里当前值。三样放一张表，避免三个地方各写一遍拼错
+  const FIELDS = [
+    { field: 'waffo_merchant_id', id: 'wc-merchant', current: wch.merchant_id || '' },
+    { field: 'waffo_store_id', id: 'wc-store', current: wch.store_id || '' },
+    { field: 'waffo_product_id_test', id: 'wc-product-test', current: wch.product_id_test || '' },
+    { field: 'waffo_product_id_prod', id: 'wc-product-prod', current: wch.product_id_prod || '' },
+  ];
+  for (const f of FIELDS) {
+    const el = $(f.id);
+    if (!el) continue;
+    const v = el.value.trim();
+    if (v !== String(f.current).trim()) payload[f.field] = v;
+  }
+
+  // 私钥：填了才提交。textContent 用 .value，**不 trim 掉中间内容**（多行 PEM 的换行必须保留）；
+  // 只在首尾去掉空白——粘贴时常带一个尾巴换行，服务端也 trim，两边一致。
+  const kt = $('wc-key-test');
+  const keyTest = kt ? kt.value.trim() : '';
+  if (keyTest) payload.waffo_api_key_test = keyTest;
+  const kp = $('wc-key-prod');
+  const keyProd = kp ? kp.value.trim() : '';
+  if (keyProd) payload.waffo_api_key_prod = keyProd;
+
+  if (!Object.keys(payload).length) {
+    tip('没有要保存的改动。', 'info');
+    return;
+  }
+
+  // 前端粗检：只拦「明显不是私钥」的（填了公钥 / 太短）。
+  // 真正的解析校验在后端（loadPrivateKey 那一步），这里绝不重复实现一遍，
+  // 否则两边口径迟早分叉。
+  for (const [field, v] of [['waffo_api_key_test', keyTest], ['waffo_api_key_prod', keyProd]]) {
+    if (!v) continue;
+    if (v.indexOf('BEGIN PUBLIC KEY') >= 0) {
+      if (errEl) errEl.textContent = '「' + field + '」里填的看起来是**公钥**。这里要填 API 私钥，' +
+        '公钥请填到「网站设置 → Waffo 验签公钥」那一块。';
+      return;
+    }
+    if (v.length < 100) {
+      if (errEl) errEl.textContent = '「' + field + '」看起来太短，检查一下是否粘贴完整（私钥一般有一千多字符）。';
+      return;
+    }
+  }
+
+  const btn = $('wc-save-cred');
+  if (btn) btn.disabled = true;
+  tip('保存中…', 'info');
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      // 后端的 400 文案是给人看的（尤其「这是公钥不是私钥」那句），原样转出去，不要改写
+      const e = await res.json().catch(function () { return {}; });
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderWaffoChannel(true);
+    tip('Waffo 凭据已保存。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/**
+ * 清除一把私钥。**必须二次确认**：清掉之后那个环境立刻不可用
+ * （下单会提示「缺少 waffo_api_key_xxx」），正在用 prod 收钱时清掉就等于停收。
+ */
+async function clearWaffoApiKey(env) {
+  const errEl = $('wc-err');
+  if (errEl) errEl.textContent = '';
+  if (!wcLoaded) {
+    tip('配置未加载，请刷新页面后重试', 'err');
+    return;
+  }
+  const isProd = env === 'prod';
+  const field = 'waffo_api_key_' + env;
+  const warn = isProd
+    ? '\n\n注意：如果现在环境是 prod，清掉之后**真实收款立刻停掉**（下单会提示未配置），' +
+      '要等重新配上才行。'
+    : '\n\n清掉之后 Test 环境没法下单联调。';
+  if (!confirm('清除 ' + env + ' 环境的 API 私钥？' + warn)) return;
+
+  const btn = $(isProd ? 'wc-clear-key-prod' : 'wc-clear-key-test');
+  if (btn) btn.disabled = true;
+  tip('清除中…', 'info');
+  try {
+    const body = {};
+    // 空串 = 清除这一项（setSetting 的语义：空值删行）
+    body[field] = '';
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      tip('清除失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderWaffoChannel(true);
+    tip(env + ' 环境的私钥已清除。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/**
+ * 「测试连接」：调 POST /api/admin/waffo/test，测**当前生效环境**。
+ *
+ * 结果按 steps 逐条拼出来，而不是只说「成功 / 失败」——
+ * 因为「凭据缺失」「私钥解析失败」「签名失败」三种情况的修法完全不同，
+ * 糊成一句「失败」等于让人去猜。
+ *
+ * 界面上那句边界提示（page.tsx 的 wc-note）和这里的成功文案必须一致：
+ * 这个按钮**不发请求、不建单、不花钱**，通过只代表本地能力齐了。
+ */
+async function testWaffo() {
+  const errEl = $('wc-err');
+  if (errEl) errEl.textContent = '';
+  if (!wcLoaded) {
+    tip('配置未加载，请刷新页面后重试', 'err');
+    return;
+  }
+  tip('正在检查 Waffo 凭据…', 'info');
+  const btn = $('wc-test');
+  if (btn) btn.disabled = true;
+  try {
+    // 不传 env = 用后端当前生效的环境，跟用户此刻看到的开关一致
+    const res = await fetch('/api/admin/waffo/test', { method: 'POST' });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    const d = await res.json().catch(function () { return {}; });
+    const steps = Array.isArray(d.steps) ? d.steps : [];
+    // 把每一步拼成「✔ / ⚠ / ✘ + 名称 + 说明」。
+    // **warn 不能画成 ✘**：ID 前缀不像 Waffo 的写法只是提醒（见后端注释），
+    // 画成失败会让人去改一个本来没错的配置。
+    const lines = steps.map(function (st) {
+      const mark = st && st.level === 'warn' ? '⚠ ' : (st && st.level === 'fail' ? '✘ ' : '✔ ');
+      return mark + String((st && st.name) || '') +
+        (st && st.detail ? '：' + String(st.detail) : '');
+    });
+    /*
+     * 成功文案要区分「远程层跑过没有」：
+     *   - remote=true → Waffo 真的认了这把签名，可以放心；
+     *   - remote=false → 只验了本地，**不能说「通过」**（那会让人以为 Waffo 侧也验了）。
+     * 这个区别是这块提示的全部意义所在，别图省事合成一句。
+     */
+    const head = d.ok
+      ? (d.remote === true
+        ? 'Waffo 凭据检查通过（' + String(d.env || '') + ' 环境）：本地能力齐了，且 Waffo 已接受这把私钥的签名。它不建单、不扣钱；但签名通过不等于一定能收款（商品 / 环境 / 风控仍可能拦）。'
+        : '本地检查通过（' + String(d.env || '') + ' 环境），但**没有做远程验签**：「Waffo 认不认这把钥匙」这次没验。')
+      : 'Waffo 凭据检查未通过（' + String(d.env || '') + ' 环境）。';
+    if (lines.length) {
+      // 用 err 通道显示细节：它就在按钮下方，比 toast 能停留，也不会一闪而过
+      if (errEl) errEl.textContent = head + '\n' + lines.join('\n');
+      tip(d.ok ? '凭据检查通过。' : '凭据检查未通过，详情见按钮下方。', d.ok ? 'ok' : 'err');
+    } else {
+      // 后端没给 steps（版本还旧 / 异常）：至少把 ok 讲清楚，别静默
+      tip(d.ok ? 'Waffo 凭据检查通过。' : ('Waffo 凭据检查失败：' + (d.em || '未知原因')), d.ok ? 'ok' : 'err');
+    }
+  } catch {
+    tip('请求失败：网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/**
+ * 「补录入账」：调 POST /api/admin/waffo/reconcile（E1，2026-12-10 加）。
+ *
+ * ## 它和「测试连接」的区别（必须讲清楚，否则用法全错）
+ *
+ * 测试连接只读探测：不碰库、不动钱。补账**会真的改订单状态、会真的加额度**
+ * （test 订单只改状态），也是这一块里唯一会动钱的动作。所以：
+ *   - 成功时按「补了几条」分档文案：补到钱了说补到了，一条没补不能说「成功」；
+ *   - 有「needsAttention」时**必须**提示「要人去事件行上看」——那几条不会自己好；
+ *   - 有「stillAwaiting」时提示「订单可能还没落库，过一会儿再点一次」。
+ *
+ * ## 防抖
+ *
+ * 两层，顺序不重要但两层都要有：
+ *   1. 按钮「disabled」（同步设的，第二次点击根本不会触发 click；「wcReconciling」
+ *      另外挡住「键盘回车 / 脚本重复调用」这条路）；
+ *   2. 后端进程内限流（同一个管理员 20 秒 3 次）。
+ * 第 1 层是给人看的，第 2 层是兜底——**不能只靠第 2 层**：让人点了没反应、
+ * 过一会儿才弹「太频繁」是很差的体验。
+ *
+ * ## 结果去哪
+ *
+ * 一个地方只显示一次不够：toast 会消失，而「仍等待 3 条」这种数字需要能回头看。
+ * 所以 toast 说一句话（带结论），「wc-state」状态行里留一行明细（带数字），
+ * 两处口径一致，都由 「wcReconcileHtml」/ 这里的「head」 从同一份回包里拼。
+ */
+async function reconcileWaffoOrders() {
+  const errEl = $('wc-err');
+  if (errEl) errEl.textContent = '';
+  if (wcReconciling) return;
+  const btn = $('wc-reconcile');
+  if (!wcLoaded) {
+    tip('配置未加载，请刷新页面后重试', 'err');
+    return;
+  }
+
+  wcReconciling = true;
+  if (btn) {
+    btn.disabled = true;
+    // 按钮文字临时改成进度：这一块最长会跑好几个事务，只转个圈不知道它在干嘛
+    btn.setAttribute('data-label', btn.textContent || '');
+    btn.textContent = '补录中…';
+  }
+  tip('正在补录入账…', 'info');
+  try {
+    // 不带 limit = 用后端默认值（50）。**不在前端写死数字**：
+    // 上限是后端的事，写死在前端的话哪天改了规则这里就成了一句假承诺。
+    const res = await fetch('/api/admin/waffo/reconcile', { method: 'POST' });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    const d = await res.json().catch(function () { return {}; });
+    if (!res.ok) {
+      // 后端原则上不会走到这里（业务结果一律 200）；真走到了说明是网关 / 版本问题，
+      // 原样把状态码报出来，别编一个「补账完成」
+      tip('补账请求失败：HTTP ' + res.status, 'err');
+      return;
+    }
+
+    /*
+     * 五个数都按「拿不到就是 0」处理：后端版本还旧、回包缺字段时，
+     * 宁可显示 0 也不能显示 undefined / NaN。但**结论文案只依赖这几个 0/非 0**，
+     * 所以缺字段时最坏的结果是「看起来一条没补」，不会假装补到了。
+     */
+    const n = (v) => { const x = Number(v); return isFinite(x) ? x : 0; };
+    const scanned = n(d.scanned);
+    const credited = n(d.credited);
+    const awaiting = n(d.stillAwaiting);
+    const attention = n(d.needsAttention);
+    const errors = n(d.errors);
+    const skipped = n(d.skipped);
+
+    // 状态行：先把结果存下来再重渲染，重渲染会把整行按最新数据重拼
+    wcReconcile = { scanned: scanned, credited: credited, stillAwaiting: awaiting,
+      needsAttention: attention, skipped: skipped, errors: errors };
+    renderWaffoChannel(false);
+
+    /*
+     * 结论文案分档。顺序是**从严重到轻微**：有错误先说错误，
+     * 因为那一条盖过其余所有数字（这次补账根本没跑完，其余数字不可信）。
+     */
+    let head;
+    if (d.em) {
+      // 后端给的 em 已经是一句人话（太频繁 / 读库失败），原样转出，不改写
+      head = '补账没跑成：' + String(d.em);
+    } else if (errors > 0) {
+      head = '补账跑完了，但有 ' + errors + ' 条没处理完，过一会儿再点一次。';
+    } else if (credited > 0) {
+      head = '补账完成：扫描 ' + scanned + ' 条，入账 ' + credited + ' 条' +
+        (awaiting > 0 ? '，仍有 ' + awaiting + ' 条订单还没落库（过一会儿再点一次补）。' : '。');
+    } else if (scanned === 0) {
+      head = '补账完成：没有等待补账的事件（现在没有积压）。';
+    } else {
+      head = '补账完成：扫描 ' + scanned + ' 条，入账 0 条' +
+        (awaiting > 0 ? '，' + awaiting + ' 条的订单还没落库，过一会儿再点一次。' : '。');
+    }
+    // 要人看的那几条**必须单独提**：它们不会因为多等一会儿或再点一次就自己好
+    if (attention > 0) {
+      head += ' ⚠ 另有 ' + attention + ' 条需要人工看（撞单 / 环境不符 / 无法归户），' +
+        '去看这些事件行的 credit_note，再点也不会自己好。';
+    }
+    if (skipped > 0) head += ' 跳过 ' + skipped + ' 条（另一个补账正在处理它们）。';
+
+    /*
+     * 明细写进 err 通道（按钮下方那块，会停留）而不是只发 toast：
+     * 补账是「点一下看看结果」的动作，结果要能回头再看一眼。
+     * 但**颜色不能按错误处理**：除「没跑成 / 没处理完」之外，这些都是正常结论。
+     */
+    if (errEl) errEl.textContent = head;
+    const bad = Boolean(d.em) || errors > 0 || attention > 0;
+    tip(bad ? '补账完成，有需要留意的地方，详情见按钮下方。' : '补账完成。', bad ? 'err' : 'ok');
+  } catch {
+    tip('补账请求失败：网络错误，稍后再试', 'err');
+  } finally {
+    /*
+     * 恢复按钮必须在 finally 里：上面 401 那条 return 会直达这里。
+     * 少了这一段，401 之后按钮会永远卡在「补录中…」——用户只能刷新页面。
+     */
+    wcReconciling = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = btn.getAttribute('data-label') || '补录入账（扫描等待中的事件）';
+      btn.removeAttribute('data-label');
+    }
+  }
+}
+
 /* ================= 联网搜索（2026-12-06） ================= */
 /*
  * 跟爱发电 Token 同一套写法：加密存库、只回打码预览、留空 = 不修改、
@@ -3368,6 +4030,61 @@ function init() {
   });
   $('af-token').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); saveAfdian(); }
+  });
+  });
+
+  /* ---- Waffo 收款渠道 + 出站凭据（收费管理，2026-12-10 加） ---- */
+  safeInit('收费管理-Waffo 收款', () => {
+  // 加载成功前禁止保存（同爱发电 / R2：不拿「不知道现状」当「可以写」）
+  wcSetLoaded(false);
+  $('wc-save-switch').addEventListener('click', saveWaffoChannelSwitch);
+  $('wc-save-cred').addEventListener('click', saveWaffoChannelCreds);
+  $('wc-test').addEventListener('click', testWaffo);
+  $('wc-clear-key-test').addEventListener('click', () => clearWaffoApiKey('test'));
+  $('wc-clear-key-prod').addEventListener('click', () => clearWaffoApiKey('prod'));
+  /*
+   * 补录入账（E1）。绑定必须写在**已有的那一个 safeInit 里**，不要再开一个
+   * safeInit / DOMContentLoaded：这块的所有元素都只有一份，多一个初始化块只会多一处
+   * 「点了没反应」的可能来源（本文件的大坑，见 page.tsx 注释与 ADMIN 脚本注入那段）。
+   * 这个按钮不写库、只发一次 POST，所以不跟 wcLoaded 抢 disabled；
+   * 防连点由 reconcileWaffoOrders 自己管（见那里的注释）。
+   */
+  $('wc-reconcile').addEventListener('click', reconcileWaffoOrders);
+  /*
+   * 环境下拉一旦拨到 prod 就**立刻**在页面上标红提示，不等保存——
+   * 因为「拨过去但还没点保存」这个中间状态最危险：人以为已经生效了。
+   * 提示文案只说事实（还没保存 / 保存后就是收真钱）。
+   */
+  const envSel = $('wc-env');
+  if (envSel) {
+    envSel.addEventListener('change', () => {
+      const errEl = $('wc-err');
+      if (!errEl) return;
+      if (envSel.value === 'prod' && wcSnapshot.env !== 'prod') {
+        errEl.textContent = '已选 prod 但**还没保存**。点「保存开关」之后才会真的切到生产环境，' +
+          '那时候用户下单就会真的被扣钱。';
+      } else if (errEl.textContent.indexOf('已选 prod') >= 0) {
+        // 拨回去了：把这条临时提示清掉，别让旧状态留在页面上
+        errEl.textContent = '';
+      }
+    });
+  }
+  /*
+   * 六个凭据输入框回车 = 保存（粘贴完顺手敲回车，省得回鼠标）。
+   * 但两个私钥是 **textarea**：回车必须是换行（多行 PEM 只能这么输入），
+   * 所以它们走 Ctrl / ⌘ + Enter 保存——跟上面 Waffo 验签公钥那组同一个约定。
+   */
+  ['wc-merchant', 'wc-store', 'wc-product-test', 'wc-product-prod'].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveWaffoChannelCreds(); }
+    });
+  });
+  ['wc-key-test', 'wc-key-prod'].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveWaffoChannelCreds(); }
+    });
   });
   });
 
