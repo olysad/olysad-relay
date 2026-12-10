@@ -136,6 +136,16 @@ URL 还会进浏览器历史、referer、中间缓存。代理多花的是自己
 key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形状正则判合法性。
 只查前缀会被 `u1%2F..%2Fu12` 绕过（S3 的 URL 规范化会吃掉 `..`，实际落到 `u12`）。
 
+**存储配置自检**：
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `POST` | `/api/admin/r2/test` | 仅管理员 | 拿库里（或环境变量兜底）的配置发一次 bucket 级 HEAD → `{ok:true}` / `{ok:false, error}` |
+
+- 它**会拿服务端凭据发一次真实的对外请求**，所以鉴权和其它 admin 接口同规矩：
+  `statsEnabled()` 关着 503，未登录 401，非 admin 403。少一道就能被当「出网探针」用。
+- 配完当场知道通不通，不用等用户发图失败才发现。
+
 ## 余额（免登录）
 
 `GET /api/balance?days=7`，用 `Authorization: Bearer sk-oly-*`。`days` 只收 1 / 7 / 30。
@@ -207,6 +217,13 @@ key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形�
 | `POST` | `/api/pay/orders/<id>/check?channel=` | 20/分 | 补查 → `{order, status, credited, message}` |
 | `POST` | `/api/pay/orders/<id>/cancel?channel=` | 20/分 | 取消 → `{order, result}`，`result` ∈ `cancelled`/`credited`/`not_available`（只有 `pending` 能取消） |
 | `GET` | `/api/pay/orders/refund?rate=` | 10/分 | **只算不退**：可退款金额 → `{refundableCny, refundableUsd, grossUsd, refundedUsd}` |
+
+> **`GET /api/pay/orders` 就是「另一条」本身**——它是**唯一的订单列表接口**，
+> Waffo 与爱发电的订单在它这一个列表里合并展示，前端不再按渠道分开取。
+> 下面「Waffo」一节里下单接口写的「本接口不提供订单列表」，指的就是走这里。
+>
+> 其余几个接口（`/api/admin/r2/test`、`/api/pay/waffo/orders/<orderNo>`）分别在
+> 「图片存储」和「Waffo」两节里记。
 
 - `channel` ∈ `afdian` / `waffo`，其余（含缺失）→ **400**。**必须带渠道**：两表的 id 是各自主键、数字会撞。
   渠道走**查询串**而不是路径段，原因见取消路由文件头的说明。
@@ -319,7 +336,17 @@ paidAmountCny, creditedUsd, createdAt, paidAt, creditedAt, canRecheck, payUrl, r
 - **回的是 `checkout_url`，不是 `pay_url`**，前端必须用 `window.location.href` 或 `<a>` 跳——
   `window.open` 在 Safari / 移动端会被拦。
 - **渠道开关关着（`afdian`）或凭据没配齐 → 403**，由服务端判定，**不信任前端隐藏按钮**。
-- 本接口**不提供订单列表**，列表走另一条（见下面的接口表）。
+- 本接口**不提供订单列表**，列表走统一接口 `GET /api/pay/orders`（见「充值订单」一节）。
+
+### 按单号查状态
+
+| 方法 | 路径 | 限流 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/pay/waffo/orders/<orderNo>` | 20/分 | 按本地单号查当前状态 → `{order}`。`/pay/success` 页面轮询它 |
+
+- **付没付款不能由 URL 判定**：成功页只拿单号轮询这个接口，把**库里的真实状态**念给用户听。
+  真正的入账只有一个来源——Webhook 验签通过后的事务入账。
+- 必须登录，查询条件带 `user_id`：别人的单号一律 **404**，不泄露金额 / 会话号 / 收银台地址。
 
 状态码：
 

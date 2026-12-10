@@ -38,6 +38,7 @@
 | `20261216_usage_upstream_error` | `relay_usage` 加 `error_body` + 部分索引 | 写库静默失败，下次出 400 仍只能猜 |
 | `20261217_web_search_log` | 新建 `relay_web_search_log` | 联网搜索的额度统计写不进去 |
 | `20261218_chat_images` | `relay_chat_messages` 加 `images jsonb`（**不回填**） | 打开任意会话 **500**、发消息静默不落库 |
+| `20261219_waffo_webhook_events` | 新建 `relay_pay_webhook_events`（Waffo 事件表，`event_key` 唯一约束） | **Webhook 验签后没地方落库 → 接口 500**，钱付了收不到任何通知 |
 | `20261220_waffo_pay_orders` | 新建 `relay_pay_orders`（Waffo 订单表） | Waffo 下单 / 入账接口 500 |
 | `20261221_w2_credit_state` | `relay_pay_webhook_events` 加 `credit_state` / `credit_note` / `credited_at` + 索引；新增入账事务函数 `credit_pay_order` | 入账永远无法判定「入没入」，重试到达会被当成重复而不再尝试 → **钱付了额度不加** |
 
@@ -160,6 +161,11 @@ key/value 表。具体有哪些键见 [config.md](config.md)。
 
 两个唯一约束是幂等底线：`out_trade_no`（同一笔只能入账一次）、`remark`（归户码）。
 入账走事务函数 `relay_afdian_credit_order`，CAS 与加额度在同一个事务里。
+
+迁移 `20261222b_afdian_credit_cas_align` 是 `20261222` 的**补丁**：上一份只重建了 Waffo 的
+`credit_pay_order`，漏了爱发电这个函数，导致 `schema.sql`（已改成收口后的口径）和库里的
+定义不一致。行为上没差别（`expired` 行已经不可能存在），改的是**定义要跟 `schema.sql` 一致**。
+漏跑的症状是**没有症状**——只是有人照库里的定义推断行为时会推断错。两个迁移要一起跑。
 
 | 列 | 类型 | 含义 |
 | --- | --- | --- |

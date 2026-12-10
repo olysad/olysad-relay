@@ -1540,12 +1540,13 @@ export default async function OrdersPage() {
             <span id="count" className="dim"></span>
           </div>
           <div id="list"><p className="dim">加载中…</p></div>
-          {/* 订单列表目前只列爱发电订单（Waffo 没有列表接口，也不打算为此新建一条）。
-              这笔账必须主动说清楚，否则走 Waffo 付完的用户会以为「钱付了、订单页什么都没有」。 */}
+          {/* 两种渠道的订单在下面**是同一份合并列表**（`GET /api/pay/orders`，
+              中介层把两张表合起来）。这里曾经写着「只列爱发电订单」，那是列表合流
+              （dc43feb）之前的文案，留着会让走 Waffo 的用户以为自己的单没记录。 */}
           {channel === "waffo" && (
             <p className="hint" id="waffo-list-note">
-              下面只列爱发电充值订单；Waffo 充值记录在支付结果页可查（付完款自动跳转的那一页，
-              可用浏览器历史找回）。
+              两种渠道的订单都列在下面。
+              付款完成的单会在几秒内自动变成「已到账」，也可以打开支付结果页确认。
             </p>
           )}
           <div className="pager" id="pager" style={{ display: "none" }}>
