@@ -534,3 +534,225 @@ create index if not exists relay_web_search_log_user_created_idx
 alter table public.relay_web_search_log enable row level security;
 revoke all on table public.relay_web_search_log from anon;
 revoke all on table public.relay_web_search_log from authenticated;
+
+-- ============================================================
+-- relay_pay_orders —— Waffo Pancake 充值订单（2026-12-10，见 migrations/20261220）
+--
+-- 为什么不改造 relay_afdian_orders：那张表跑着真实付费流程，归户靠 remark、
+-- 到账按「实付/应付」比例折算，每条语义都是爱发电专属的。**两套渠道两套表**。
+-- Waffo 的金额由服务端 priceSnapshot 锁死、用户改不了，所以 credited_usd
+-- 恒等于下单时的 usd_amount，入账不需要折算。
+--
+-- 金额三件套（usd_amount / fee_usd / amount_cny）全部来自 calcQuote()，
+-- 汇率来自 fetchUsdCnyRate()，与爱发电同一条路——**不许有第二条取整路径**。
+--
+-- 权限三层都要收（RLS + revoke anon / authenticated + revoke public）：
+-- Postgres 对新建表默认授权给 PUBLIC，20261214 那次遍历管不到后来才建的表。
+-- ============================================================
+create table if not exists public.relay_pay_orders (
+  id                  bigserial     primary key,
+  channel             text          not null default 'waffo'
+                      constraint relay_pay_orders_channel_check check (channel in ('waffo')),
+  user_id             bigint        not null references public.relay_users (id) on delete cascade,
+  order_no            text          not null unique,
+  usd_amount          numeric(12, 4),
+  fee_usd             numeric(12, 4),
+  amount_cny          numeric(12, 2) not null
+                      constraint relay_pay_orders_amount_check check (amount_cny > 0),
+  rate_usd_cny        numeric(10, 6),
+  rate_source         text,
+  rate_at             timestamptz,
+  waffo_product_id    text,
+  session_id          text,
+  checkout_url        text,
+  session_expires_at  timestamptz,
+  external_id         text          unique,
+  environment         text          not null
+                      constraint relay_pay_orders_environment_check check (environment in ('test', 'prod')),
+  status              text          not null default 'pending'
+                      constraint relay_pay_orders_status_check
+                      check (status in ('pending', 'credited', 'cancelled', 'expired', 'ignored')),
+  credited_usd        numeric(12, 4),
+  paid_amount_cny     numeric(12, 2),
+  paid_at             timestamptz,
+  credited_at         timestamptz,
+  raw                 jsonb,
+  created_at          timestamptz   not null default now(),
+  updated_at          timestamptz   not null default now()
+);
+
+comment on column public.relay_pay_orders.order_no is
+  '本地单号；同时是 create-session 的 orderMerchantExternalId 与 metadata.order_no，Webhook 原样带回';
+comment on column public.relay_pay_orders.amount_cny is
+  '应付人民币，来自 calcQuote().cny（下单快照），直接填进 priceSnapshot.amount';
+comment on column public.relay_pay_orders.usd_amount is
+  '目标本金（美元），来自 calcQuote().usd';
+comment on column public.relay_pay_orders.credited_usd is
+  '实际入账额度，恒等于 usd_amount；Waffo 金额由 priceSnapshot 锁死，不需要按实付折算';
+comment on column public.relay_pay_orders.paid_amount_cny is
+  'Waffo 回报的实付人民币，只做对账告警，不参与折算';
+comment on column public.relay_pay_orders.external_id is
+  '平台侧单号（ORD_… / PAY_…），唯一约束是去重最后一道闸；付款前为 null';
+comment on column public.relay_pay_orders.environment is
+  'test / prod；测试单永不入真额度（入账函数只在 prod 加额度）';
+
+create index if not exists relay_pay_orders_user_created_idx
+  on public.relay_pay_orders (user_id, created_at desc);
+create index if not exists relay_pay_orders_status_idx
+  on public.relay_pay_orders (status);
+create index if not exists relay_pay_orders_env_status_idx
+  on public.relay_pay_orders (environment, status);
+
+alter table public.relay_pay_orders enable row level security;
+revoke all on table public.relay_pay_orders from public;
+revoke all on table public.relay_pay_orders from anon;
+revoke all on table public.relay_pay_orders from authenticated;
+
+-- ============================================================
+-- relay_pay_webhook_events —— Waffo Webhook 事件（2026-12-10，见 migrations/20261219、20261221）
+--
+-- 这张表承担两件事：**(eventType, eventId) 去重**（唯一约束落在 event_key 上，
+-- 拼法只在 lib/waffo.ts 的 eventKey 一处）与**先落盘再回 2xx**（官方交付契约要求）。
+--
+-- 20261221 加了入账结果三列（credit_state / credit_note / credited_at）：
+-- 落库去重只能证明「这条事件存过了」，证明不了「钱加上了」——重试到达时落库会命中
+-- duplicate，而首次投递的入账可能刚失败并回了 503。状态必须写在事件行上，
+-- 重试那一次才知道该不该重新尝试入账。语义见 src/lib/waffoCredit.ts。
+--
+-- 权限三层都收，理由同上面的订单表。
+-- ============================================================
+create table if not exists public.relay_pay_webhook_events (
+  id            bigserial    primary key,
+  channel       text         not null default 'waffo'
+                constraint relay_pay_webhook_events_channel_check check (channel in ('waffo')),
+  event_key     text         not null unique,
+  event_type    text         not null,
+  event_id      text         not null,
+  store_id      text         not null,
+  mode          text,
+  event_time    timestamptz,
+  raw           jsonb        not null,
+  raw_body      text         not null,
+  received_at   timestamptz  not null default now(),
+  -- 入账结果（迁移 20261221）。可空：非入账类事件永远是 null，就是「没入账这回事」
+  credit_state  text,
+  credit_note   text,
+  credited_at   timestamptz
+);
+
+comment on column public.relay_pay_webhook_events.credit_state is
+  '入账结果：pending/credited/awaiting_order/anomaly/unattributable/recorded_only；null = 非入账类事件';
+comment on column public.relay_pay_webhook_events.credit_note is
+  '一句话说明：失败原因、撞单说明、对账差额。只给人看，不参与任何判断';
+comment on column public.relay_pay_webhook_events.credited_at is
+  '入账完成时刻（不是事件到达时刻）';
+
+create index if not exists relay_pay_webhook_events_type_time_idx
+  on public.relay_pay_webhook_events (event_type, received_at desc);
+create index if not exists relay_pay_webhook_events_store_mode_idx
+  on public.relay_pay_webhook_events (store_id, mode);
+create index if not exists relay_pay_webhook_events_credit_state_idx
+  on public.relay_pay_webhook_events (event_type, credit_state);
+
+alter table public.relay_pay_webhook_events enable row level security;
+revoke all on table public.relay_pay_webhook_events from public;
+revoke all on table public.relay_pay_webhook_events from anon;
+revoke all on table public.relay_pay_webhook_events from authenticated;
+
+-- ============================================================
+-- credit_pay_order —— Waffo 订单入账事务（2026-12-10，见 migrations/20261221）
+--
+-- 一个事务里完成「订单 CAS（pending/expired → credited）+ 回填 + 加额度」，
+-- 任何一步失败整体回滚。返回 credited / already / missing / env_mismatch / wrong_status。
+--
+-- 三条口径（和 relay_afdian_credit_order 的区别）：
+--   1. 入账额度由 SQL 自己取 usd_amount，**不接受调用方传入**——回调金额不参与折算；
+--   2. 只有 p_environment = 'prod' 才动 relay_users.credit_limit_usd，test 只改订单状态；
+--   3. 金额快照缺失 / 非正数时整段回滚并抛 pay_order_amount_invalid，不按 0 入账。
+-- 全部理由见迁移文件的文件头。
+-- ============================================================
+create or replace function public.credit_pay_order(
+  p_order_id     bigint,
+  p_environment  text,
+  p_external_id  text,
+  p_paid_amount  numeric,
+  p_paid_at      timestamptz,
+  p_raw          jsonb
+)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_user_id   bigint;
+  v_env       text;
+  v_status    text;
+  v_external  text;
+  v_usd       numeric(12, 4);
+begin
+  if p_environment is null or p_environment not in ('test', 'prod') then
+    raise exception 'bad_environment';
+  end if;
+
+  update public.relay_pay_orders
+     set status          = 'credited',
+         external_id     = p_external_id,
+         paid_amount_cny = p_paid_amount,
+         paid_at         = coalesce(p_paid_at, now()),
+         credited_usd    = usd_amount,
+         credited_at     = now(),
+         raw             = p_raw,
+         updated_at      = now()
+   where id          = p_order_id
+     and environment = p_environment
+     and status      in ('pending', 'expired')
+     and (external_id is null or external_id = p_external_id)
+  returning user_id, usd_amount into v_user_id, v_usd;
+
+  if not found then
+    select user_id, environment, status, external_id
+      into v_user_id, v_env, v_status, v_external
+      from public.relay_pay_orders
+     where id = p_order_id;
+
+    if not found then
+      return 'missing';
+    end if;
+    if v_env is distinct from p_environment then
+      return 'env_mismatch';
+    end if;
+    if v_status = 'credited' and v_external is not null and v_external = p_external_id then
+      return 'already';
+    end if;
+    return 'wrong_status';
+  end if;
+
+  if v_usd is null or v_usd <= 0 then
+    raise exception 'pay_order_amount_invalid';
+  end if;
+
+  if p_environment = 'prod' then
+    update public.relay_users
+       set credit_limit_usd = round(coalesce(credit_limit_usd, 0) + v_usd, 4)
+     where id = v_user_id;
+    if not found then
+      raise exception 'user_not_found';
+    end if;
+  end if;
+
+  return 'credited';
+end;
+$$;
+
+revoke all on function public.credit_pay_order(bigint, text, text, numeric, timestamptz, jsonb) from public;
+revoke all on function public.credit_pay_order(bigint, text, text, numeric, timestamptz, jsonb) from anon;
+revoke all on function public.credit_pay_order(bigint, text, text, numeric, timestamptz, jsonb) from authenticated;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    execute 'grant execute on function public.credit_pay_order(bigint, text, text, numeric, timestamptz, jsonb) to service_role';
+  end if;
+end;
+$$;

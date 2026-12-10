@@ -27,8 +27,15 @@
 -- ## 为什么用动态遍历而不是写死表名
 --
 -- 写死 9 个表名，下次建表又漏。这里遍历 public schema 下所有表，
--- 新表也会被覆盖到。**只 revoke anon / authenticated，service_role 一律不动**
+-- **只 revoke anon / authenticated，service_role 一律不动**
 -- （应用全部走 service_role，见 src/lib/supabase.ts —— 项目只有一个 client）。
+--
+-- ⚠️ **它管不到后来的表（2026-12-10 更正）。** 本站原先写的是「新表也会被覆盖到」，
+-- 那是错的：迁移是一次性执行的快照，遍历范围只到**执行那一刻**已存在的表。
+-- 之后新建的表仍会从 Postgres 拿到默认的 `PUBLIC` 授权，**必须在那张表自己的迁移里
+-- 单独写 `revoke`**——`20261220_waffo_pay_orders.sql` 就是正面例子。
+-- 别指望改这张表来兜底：它不会重跑。
+-- 已登记在 docs/ledger/PITFALLS.md。
 --
 -- ## 安全性
 --
