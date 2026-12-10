@@ -611,10 +611,17 @@ function AdminView({ username }: { username: string }) {
 
           <div className="frm">
             <label htmlFor="wf-test">Test 环境公钥</label>
-            <input
+            {/*
+              必须是 textarea，不能是 input：PEM 天然多行，而单行 input 粘贴时会
+              把中间的换行变成空格，把结构压平（2026-12-10 真踩过，见 PITFALLS）。
+              服务端 normalizePem 现在能从压平的形态还原，但**这里才是根治**——
+              别让用户的内容在先被改坏、再靠后端猜回来。
+              用 .frm-input 的样式但显式给行数，读屏和键盘都能正常多行编辑。
+            */}
+            <textarea
               id="wf-test"
               className="frm-input frm-mono"
-              type="password"
+              rows={5}
               autoComplete="off"
               spellCheck={false}
               placeholder="粘贴 Test 环境的公钥（-----BEGIN PUBLIC KEY-----…）"
@@ -627,10 +634,11 @@ function AdminView({ username }: { username: string }) {
 
           <div className="frm">
             <label htmlFor="wf-prod">Production 环境公钥</label>
-            <input
+            {/* 同 Test：多行内容必须用 textarea，见上方注释 */}
+            <textarea
               id="wf-prod"
               className="frm-input frm-mono"
-              type="password"
+              rows={5}
               autoComplete="off"
               spellCheck={false}
               placeholder="粘贴 Production 环境的公钥（-----BEGIN PUBLIC KEY-----…）"
@@ -651,7 +659,7 @@ function AdminView({ username }: { username: string }) {
             想核对填进去的到底是哪把，去数据库看 <code>relay_settings</code> 表。
           </p>
           <p className="note">
-            输入框<b>留空 = 不修改</b>（按回车也是保存）；粘进来的内容会当场校验：
+            输入框<b>留空 = 不修改</b>（Ctrl / ⌘ + 回车也是保存）；粘进来的内容会当场校验：
             <b>私钥、证书、整份 .pem 文件都会被拒</b>，只收唯一一段
             <code>-----BEGIN PUBLIC KEY----- … -----END PUBLIC KEY-----</code>。
             想换就直接粘新的覆盖旧的（这一格会一直留空，是因为内容不回显）；

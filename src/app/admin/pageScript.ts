@@ -3447,8 +3447,17 @@ function init() {
     if (cb) cb.addEventListener('click', () => clearWaffoKey(i));
     const inp = $(k.input);
     if (inp) {
+      /*
+       * 这是 **textarea**，不是单行 input（理由见 page.tsx 里的注释：单行控件会把
+       * 多行 PEM 的换行压成空格）。所以回车必须是**换行**，绝不能拦下来当保存——
+       * 拦了就没法往框里粘多行内容，而多行正是这块唯一的输入形态。
+       * 想要键盘保存就走 Ctrl / Cmd + Enter，这是多行输入框的通用约定。
+       */
       inp.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); saveWaffoKey(i); }
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          saveWaffoKey(i);
+        }
       });
     }
   });
