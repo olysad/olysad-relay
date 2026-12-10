@@ -62,9 +62,33 @@ export const SETTING_KEYS = {
    *
    * 公开信息：公钥只能**验**签，泄漏它伪造不了任何请求（私钥仍在 Waffo 手里）。
    * 所以不登记进 SECRET_KEYS——登记了反而让管理员读不回来、没法核对页面上的键对不对。
-   * 读的地方是 `getWaffoWebhookPublicKey()`。
+   *
+   * ⚠️ **这是旧键，2026-12-10 拆成下面两个按环境分开的键**（W1）。它现在只剩一个身份：
+   * 「Test 那把的历史存放处」。拆键时库里已有的那一把实测就是 Test 的公钥，
+   * 所以 `getWaffoWebhookPublicKey("test")` 在新键没配时会回退到它；
+   * **prod 永不回退**（回退就等于把 Test 的钥匙当正式环境用，正是 W1 要修的错）。
+   * 它**不进** SETTING_KEYS 之外任何地方，也不出现在 API 响应里，只以布尔形式露脸。
+   * 保留这个常量只是为了别让老数据变成孤儿，键名不能改——改了就读不到了。
    */
   waffoWebhookPublicKey: "waffo_webhook_public_key",
+  /**
+   * Waffo Webhook 验签公钥 · Test 环境（PEM，明码存）。2026-12-10 拆键（W1）。
+   *
+   * **为什么必须拆成两个键**：Waffo 的 Test 与 Production 是**两套平台级密钥**
+   * （所有店铺各共用一把，见 docs/future/WAFFO.md「环境是两套平台级公钥」）。
+   * 单键方案下真实付款（`prod` 环境推送）用 Test 的公钥验签必然失败，
+   * 表现是「钱付了、事件进不来」，而且验签逻辑看起来完全正确、无从下手。
+   *
+   * **为什么不把两把拼成一个字符串再挨个试**：验签时「试哪一把」本身就是安全判断——
+   * 拿 Test 的钥匙放行一条声称来自 Prod 的请求（或反过来），等于让一个环境的密钥
+   * 替另一个环境背书。选钥规则必须按环境显式确定，不能靠拼接蒙。
+   *
+   * 明码存、不登记 SECRET_KEYS：公钥只能验签，伪造不了请求，管理员还要能读回来核对
+   * 「面板上填的是不是 Test 那一把」——配错的表现是验签恒失败，只能靠人眼比对。
+   */
+  waffoWebhookPublicKeyTest: "waffo_webhook_public_key_test",
+  /** Waffo Webhook 验签公钥 · Production 环境（PEM，明码存）。理由见上面 Test 那个键 */
+  waffoWebhookPublicKeyProd: "waffo_webhook_public_key_prod",
 } as const;
 /*
  * 「上游 billing 额外头」这个键搬去了 lib/headers.ts：2026-12 起它变成
@@ -88,6 +112,10 @@ export const CUSTOM_HEADERS_KEY = "aihubmix_billing_header";
  * r2_secret_key（2026-12-06）是 S3 签名的私钥：拿到它 + access key id 就能
  * 任意读写整个桶（所有用户的聊天图）。它和 access key id 是一对，
  * 但只有 secret 是秘密——登记这里，读的时候必须走 getSecret（getSetting 拿到的是密文）。
+ *
+ * Waffo 的两把 webhook 公钥**故意不在**这里：公钥是公开信息，只能验签、伪造不了请求
+ * （私钥在 Waffo 手里）。登记成密文反而有害——管理员在后台读回来核对「填的是哪一把」
+ * 是排查验签失败的唯一手段，加密之后连这个手段都没了。见 SETTING_KEYS 里那两个键。
  */
 const SECRET_KEYS = new Set<string>([
   SETTING_KEYS.upstreamKey,
@@ -755,6 +783,29 @@ export interface SettingsSummary {
    * 后台「图片存储」卡片用它回显。
    */
   r2: R2SettingsView;
+  /**
+   * Waffo webhook 验签公钥的配置状态（2026-12-10 拆成两把，见 SETTING_KEYS）。
+   *
+   * **只有布尔，两把公钥连同打码预览都不给**：公钥本身不是秘密，但这里的目的只是
+   * 「让管理员知道还差哪一把」。真要看内容去 `relay_settings` 表里读——
+   * 一旦这个对象里能拿到明文，前后端的边界就守不住了（总有人会把它直接回显到页面上，
+   * 而那页面的 HTML 会被缓存、被截图、被贴进 issue）。
+   *
+   * `legacy` 单独列出来是为了让 W1 的收尾可见：Test 环境正靠旧键兜底时，
+   * `test: false` 但 `legacy: true`——此时后台该提示「把旧键搬进 Test 键」，而不是
+   * 笼统地说「没配公钥」。`prod` 为 false 就意味着**真实付款现在一定验签失败**
+   * （prod 不回退），所以界面上它该比 test 更醒目。
+   */
+  waffo: {
+    webhook_keys: {
+      /** `waffo_webhook_public_key_test` 配了没有 */
+      test: boolean;
+      /** `waffo_webhook_public_key_prod` 配了没有。false = 正式环境事件进不来 */
+      prod: boolean;
+      /** 旧单键 `waffo_webhook_public_key` 还在不在（Test 环境会拿它兜底） */
+      legacy: boolean;
+    };
+  };
 }
 
 /** 密钥打码：只露头尾，够辨认是哪把，又没法直接拿去用 */
@@ -802,6 +853,13 @@ export async function settingsSummary(): Promise<SettingsSummary> {
   const webSearchKey = await secretView(SETTING_KEYS.webSearchKey);
   // R2 不用 secretView：它会给打码预览，而这里的 secret 连预览都不该给（理由见 r2SettingsView）
   const r2 = await r2SettingsView();
+  /*
+   * Waffo 两把公钥同样**不走 secretView**：它会顺带查出 updated_at、还会给打码预览。
+   * 这里只要「配没配」，直接读原始值时用到的就是同一份 60 秒缓存，不额外回库。
+   */
+  const waffoTest = (await getSetting(SETTING_KEYS.waffoWebhookPublicKeyTest))?.trim() || "";
+  const waffoProd = (await getSetting(SETTING_KEYS.waffoWebhookPublicKeyProd))?.trim() || "";
+  const waffoLegacy = (await getSetting(SETTING_KEYS.waffoWebhookPublicKey))?.trim() || "";
   return {
     upstream_key: upstream,
     pricing_source: {
@@ -825,22 +883,114 @@ export async function settingsSummary(): Promise<SettingsSummary> {
       configured: webSearchKey.configured,
     },
     r2,
+    waffo: {
+      webhook_keys: {
+        test: Boolean(waffoTest),
+        prod: Boolean(waffoProd),
+        legacy: Boolean(waffoLegacy),
+      },
+    },
   };
 }
 
-/* ---------------- Waffo Pancake Webhook 公钥 ---------------- */
+/* ---------------- Waffo Pancake Webhook 公钥（按环境两把） ---------------- */
 
 /**
- * Waffo webhook 的验签公钥（PEM 明文）。未配置 / 读不到返回 null，不抛。
+ * Waffo 的两个环境。**这是验签选钥的唯一依据**，别的地方不许自己拼字符串判。
  *
- * 为什么明文存：公钥只能验签，泄漏它伪造不了请求，管理员还要能读回来核对
- * 「页面上填的是不是 Test 那一把」（Test 与正式是两套密钥，配错的表现是验签恒失败）。
- *
- * ⚠️ **Test 和 Production 是两套平台级密钥**，当前只存了一把。
- * 两套都要支持时必须再加一个键，**不要**把两把钥匙拼成一个字符串——
- * 验签时试哪一把是有安全含义的判断，不能靠字符串拼接蒙。
+ * 为什么用联合类型而不是 string：调用方漏处理 `null`（环境头不认识）时，
+ * TypeScript 会当场报错，而不是在线上静悄悄落到「拿某一把试试看」的兜底分支。
+ * 环境是两套**平台级**密钥（所有店铺共用一对），这一层判断错了，
+ * 后面的验签算法再正确也没用。
  */
-export async function getWaffoWebhookPublicKey(): Promise<string | null> {
-  const v = (await getSetting(SETTING_KEYS.waffoWebhookPublicKey))?.trim();
-  return v || null;
+export type WaffoEnv = "test" | "prod";
+
+/** 环境头白名单。顺序固定（test 在前），错误信息里照这个顺序列 */
+export const WAFFO_ENVS: readonly WaffoEnv[] = ["test", "prod"];
+
+/**
+ * 解析 `X-Environment` 头（也可能是 `body.mode`，两者取值域相同）。
+ *
+ * **大小写不敏感**：不同投递方式的行文习惯不一样（`prod` / `Prod` / `PROD` 都见过），
+ * 对大小写吹毛求疵只会让一个正确的请求被拒；而白名单本身是封闭的，宽松大小写不扩大攻击面——
+ * 值不认识就还是 null。
+ *
+ * **除此之外一律 null，不兜底猜**：空 / 未知值 / `production` 之类的变体 / 前面带空白，
+ * 全部返回 null，调用方必须当「拒绝」处理（见 webhook 路由）。这里绝不能默认返回
+ * "test" 或 "prod"：给个默认值等于替攻击者选了一把钥匙，而 W1 的教训恰恰是
+ * 「默认落到 Test」这件事被当成无害的便利，结果正式付款全部验签失败。
+ *
+ * 纯函数、无 I/O：解析规则就是安全规则，单测里能直接覆盖。
+ */
+export function parseWaffoEnv(env: string | null | undefined): WaffoEnv | null {
+  const v = (env ?? "").trim().toLowerCase();
+  return (WAFFO_ENVS as readonly string[]).includes(v) ? (v as WaffoEnv) : null;
+}
+
+/**
+ * 进程内只警告一次「回退到旧键」。
+ *
+ * 回退状态会在**每个** webhook 请求上被求值一次，而这条日志说的是配置事实
+ * （「Test 公钥还是旧那一个键里那一把」），每请求刷一遍只会把真错误挤出日志。
+ * 每个实例各警告一次是够的：它报的是「该去补配置了」，不是「这条请求出了问题」。
+ */
+let warnedLegacyWaffoKey = false;
+
+/** 读一项公钥：trim 过，空串当「没配」。读库失败也是 null，跟没配等价（调用方只关心能不能验） */
+async function readWaffoKey(key: string): Promise<string | null> {
+  return (await getSetting(key))?.trim() || null;
+}
+
+/**
+ * 按环境取 Waffo webhook 的验签公钥（PEM 明文）。未配置 / 读不到返回 null，**不抛**。
+ *
+ * 选钥规则（两把分开的来由见 docs/ledger/HISTORY.md 里 2026-12-10 那条）：
+ *
+ *   - `test` → 读 `waffo_webhook_public_key_test`；**新键没配且旧键 `waffo_webhook_public_key`
+ *     有值**时回退到旧键（并警告一次）。旧键实测就是 Test 那把，拆键时库里只有它，
+ *     不回退的话当前线上所有测试推送会立刻全部 401——为了一个已经正确的配置去
+ *     制造一次新的中断，没有道理。
+ *   - `prod` → 只读 `waffo_webhook_public_key_prod`，**永不回退**。回退等于拿 Test 的
+ *     钥匙去放行真实付款事件：Test 是**所有店铺共用**的一套平台级密钥，
+ *     它的可信范围只到「有人拿 Waffo 测试环境签过」，够不着「真实付款成功了」。
+ *     宁可直接返回 null 让路由回 503（Waffo 会重试、事件不丢），也不能验错钥匙。
+ *
+ * **两把钥匙各读各的，绝不拼成一个字符串挨个试**：见 SETTING_KEYS 里 Test 键的注释。
+ *
+ * 拿到 null 的两种情况和处理方向：没配 → 去后台补；配了但线上恒 401 →
+ * 多半是把两把填反了（见 settingsSummary 里的 waffo.webhook_keys）。
+ */
+export async function getWaffoWebhookPublicKey(env: WaffoEnv): Promise<string | null> {
+  if (env === "prod") return readWaffoKey(SETTING_KEYS.waffoWebhookPublicKeyProd);
+
+  const own = await readWaffoKey(SETTING_KEYS.waffoWebhookPublicKeyTest);
+  if (own) return own;
+
+  /*
+   * 走回退分支这一行就是「旧键当 Test 用」的全部依据。注意它**只**在 env === "test" 时
+   * 可达：上面那行对 prod 已经提前 return 了。以后谁要「顺手支持一下 prod 兜底」，
+   * 改的就是这行上面的提前返回——代码结构让这件事没法被误改。
+   */
+  const legacy = await readWaffoKey(SETTING_KEYS.waffoWebhookPublicKey);
+  if (!legacy) return null;
+
+  if (!warnedLegacyWaffoKey) {
+    console.warn(
+      "[waffo] Test 环境验签公钥回退到旧键 relay_settings.waffo_webhook_public_key；" +
+        "请到后台把它们填进去，再清掉旧键（Prod 环境从不回退）",
+    );
+    warnedLegacyWaffoKey = true;
+  }
+  return legacy;
+}
+
+/**
+ * 兼容：旧单键 `waffo_webhook_public_key` 是否还在库里。**只回布尔，不回公钥内容。**
+ *
+ * 用途只有一个：后台提示「旧键还没清、Test 环境正在靠它兜底」。
+ * 不返回内容是为了让这个状态能安全地出现在任何响应 / 日志里——
+ * 一旦这里能拿到明文，调用方迟早会顺手把它塞进接口回包。
+ */
+export async function hasLegacyWaffoWebhookKey(): Promise<boolean> {
+  return (await readWaffoKey(SETTING_KEYS.waffoWebhookPublicKey)) != null;
 }

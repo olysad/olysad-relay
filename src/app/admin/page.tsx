@@ -580,6 +580,86 @@ function AdminView({ username }: { username: string }) {
           </p>
         </section>
 
+        {/* ===== Waffo 验签公钥（2026-12-10 加界面）=====
+            Waffo 的 webhook 用平台公钥签，本站验签。这个键组原先**只有接口、
+            没有界面**（管理员只能手打 curl），拆成两把之后补上表单。
+
+            数据在 GET /api/admin/settings 的 settings.waffo.webhook_keys：
+              test / prod / legacy  **三个布尔，没有别的**——公钥连同打码预览都不返回
+              （见 lib/settings.ts 的 SettingsSummary.waffo 注释）
+
+            两把公钥跟「上游密钥」那种单值块的结构差别：它俩是**平行的两份**，
+            各自一个输入框一个按钮，不合并成一个表单——一次只动一把，
+            填错哪把一眼看得出来。旧单键遗留不单独给按钮（见下方说明：这里没有清除入口）。
+            渲染见 pageScript.ts 的 renderWaffoKeys()。 */}
+        <section>
+          <div className="billhead">
+            <h2>Waffo 验签公钥</h2>
+          </div>
+
+          <p className="note">
+            Waffo 的付款通知（webhook）带平台签名，本站拿公钥验过才认。Waffo 的
+            <b>Test 和 Production 是两套平台级公钥</b>——所有店铺各自共用一把，
+            测试环境的推送签不开正式环境的事件，反过来也一样。所以这里要<b>分别粘两把</b>，
+            每把对应一个环境。
+          </p>
+
+          {/* 三行状态（Test / Prod / 旧单键遗留）由脚本渲染；Prod 没配那行会带警示色 */}
+          <div id="wf-state">
+            <p className="note"><span className="dim">加载中…</span></p>
+          </div>
+
+          <div className="frm">
+            <label htmlFor="wf-test">Test 环境公钥</label>
+            <input
+              id="wf-test"
+              className="frm-input frm-mono"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="粘贴 Test 环境的公钥（-----BEGIN PUBLIC KEY-----…）"
+            />
+            <div className="frm-actions">
+              <button id="wf-test-save" className="primary" type="button">保存 Test 公钥</button>
+              <button id="wf-test-clear" className="ghost danger" type="button">清除</button>
+            </div>
+          </div>
+
+          <div className="frm">
+            <label htmlFor="wf-prod">Production 环境公钥</label>
+            <input
+              id="wf-prod"
+              className="frm-input frm-mono"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="粘贴 Production 环境的公钥（-----BEGIN PUBLIC KEY-----…）"
+            />
+            <div className="frm-actions">
+              <button id="wf-prod-save" className="primary" type="button">保存 Production 公钥</button>
+              <button id="wf-prod-clear" className="ghost danger" type="button">清除</button>
+            </div>
+          </div>
+
+          {/* 状态提示（不是说明正文），保持 .hint 的小字号；内容由脚本按状态填充 */}
+          <p className="hint" id="wf-note"></p>
+
+          <p className="note">
+            已保存的公钥<b>只显示「已配置 / 未配置」</b>，<b>任何时候都不回显内容</b>
+            （连打码预览都没有）。公钥本身不是秘密——它只能验签、伪造不了请求，
+            私钥始终在 Waffo 后台；但这里不回显也没必要，这个页面只回答「还缺哪一把」。
+            想核对填进去的到底是哪把，去数据库看 <code>relay_settings</code> 表。
+          </p>
+          <p className="note">
+            输入框<b>留空 = 不修改</b>（按回车也是保存）；粘进来的内容会当场校验：
+            <b>私钥、证书、整份 .pem 文件都会被拒</b>，只收唯一一段
+            <code>-----BEGIN PUBLIC KEY----- … -----END PUBLIC KEY-----</code>。
+            想换就直接粘新的覆盖旧的（这一格会一直留空，是因为内容不回显）；
+            <b>要清掉某一把用旁边的「清除」</b>（会二次确认）——输入框留空不是清除，
+            是「不修改」。保存和清除都会记一条审计（只记字段名，不记公钥内容）。
+          </p>
+        </section>
+
         {/*
           ===== 可信客户端 IP（2026-12-04 加界面）=====
           背景：前置 Cloudflare 后 X-Forwarded-For 首段变成 CF 节点 IP，登录 IP 限流和

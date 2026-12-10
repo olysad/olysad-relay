@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { createPrivateKey, createPublicKey } from "node:crypto";
 import { badRequest, jsonError, requireApiAdmin, serverError, statsDisabled } from "@/lib/apiAuth";
 import { logAudit } from "@/lib/audit";
 import { statsEnabled } from "@/lib/config";
@@ -40,7 +41,8 @@ export const dynamic = "force-dynamic";
  *         settings.ip_trust 是可信 IP 配置（见下方「可信 IP」一段）。
  *   POST { aihubmix_api_key?, headers?, pricing_source_url?, service_fee_tiers?,
  *          afdian_user_id?, afdian_token?, afdian_enabled?,
- *          ip_trust_mode?, origin_verify_key? } → { settings, headers }
+ *          ip_trust_mode?, origin_verify_key?,
+ *          waffo_webhook_public_key_test?, waffo_webhook_public_key_prod? } → { settings, headers }
  *        - aihubmix_api_key：空串 = 清除，不传 = 不动；
  *        - headers：**整份覆盖**，`[{name, value}]`，传 [] = 全部清掉。
  *          某条 value 留空 = 这条不算数（页面删行用），不想动就别传这个字段。
@@ -57,6 +59,8 @@ export const dynamic = "force-dynamic";
  *          不传 = 不动；空串 / null = 清除（清除后 cloudflare 模式不再校验密钥，
  *          整体退回按 XFF 取 IP——这是有意的降级，见 lib/clientIp.ts）。
  *          会加密落库（settings.ts 的 SECRET_KEYS），这里不用管加密。
+ *        - waffo_webhook_public_key_test / _prod：Waffo webhook 验签公钥，按环境两把
+ *          （语义与校验见下方「Waffo 两把公钥」一段）。不传 = 不动；空串 / null = 清除。
  *
  * 返回里永远只有打码预览，读不回明文。
  *
@@ -149,6 +153,41 @@ export const dynamic = "force-dynamic";
  *
  * 配一半不会 400（管理员本来就该能一项一项填），但图片存储会整体关闭；
  * 保存回包里带 `r2_missing` 告诉界面还差哪几项。
+ *
+ * ## Waffo 两把 webhook 公钥（2026-12-10 新增，修 W1）
+ *
+ * Waffo 的 Test 与 Production 是**两套平台级公钥**，原来只存了一把，
+ * 表现是真实付款（`prod` 环境推送）验签必然 401。现在拆成两个键：
+ *
+ *   GET  settings.waffo.webhook_keys = {
+ *          test: boolean,    // waffo_webhook_public_key_test 配了没有
+ *          prod: boolean,    // waffo_webhook_public_key_prod 配了没有；false = 正式付款进不来
+ *          legacy: boolean   // 旧单键 waffo_webhook_public_key 还在不在（Test 环境拿它兜底）
+ *        }
+ *   POST { waffo_webhook_public_key_test?, waffo_webhook_public_key_prod? }
+ *
+ * 三条界面必须知道的规则：
+ *
+ * 1. 公钥**只进不出**：响应里连打码预览都没有，只有上面三个布尔。想核对「填的是哪一把」
+ *    直接去 `relay_settings` 表里读——这里的布尔只回答「缺不缺」，回答不了「对不对」。
+ *
+ * 2. `test: false` + `legacy: true` 不是错误：选钥时会回退到旧键（见
+ *    settings.ts 的 getWaffoWebhookPublicKey），Test 推送照样能验过。
+ *    但 `prod: false` **就是错误状态**——prod 永不回退，界面必须提示「真实付款事件会全部失败」。
+ *
+ * 3. 非空值要过**三道门**，任何一道不过都当场 400，三道按顺序判：
+ *    ① **私钥一律拒**，且给一句专门的文案（「检测到这是私钥，不是公钥…私钥请留在
+ *       Waffo 后台」）。含糊的「不是合法 PEM」对私钥场景是错的——它确实是合法 PEM。
+ *       私钥进了库，界面显示「已配置」一片绿，而验签永远失败，等真实付款进来就是丢钱。
+ *    ② **必须恰好是一个公钥块**（`PUBLIC KEY` / `RSA PUBLIC KEY`），不多不少。
+ *       `createPublicKey` 会跳过不认识的块只解析第一个能认的，所以证书在前、公钥在后
+ *       时它照样成功——「文本里包含 BEGIN PUBLIC KEY」这条口径拦不住「整份 .pem 贴进来」。
+ *       数块才能拦住：多出证书 / 另一把公钥 / 私钥都算粘贴范围错了。
+ *    ③ 最后才 `createPublicKey()` 试解析，确认密钥材料本身完好（复制不完整会在这里现形）。
+ *       顺序不能换：私钥先被 `createPublicKey` 「解析成功」就会绕过 ①。
+ *
+ *    注意这三道**只验「是不是一把能用的公钥」，不验「是不是 Waffo 那一把」**——
+ *    后者要把两把钥匙拿去跟实际推送比对，属于 W1 的验收步骤，不是保存能判断的。
  */
 
 export async function GET(req: NextRequest) {
@@ -226,6 +265,28 @@ function r2Missing(r2: R2SettingsView): string[] {
 }
 
 /**
+ * 这段输入能不能当私钥解析。**只用于「拒绝」，不用于「接受」**：
+ * 返回 true 就 400，返回 false 什么也不说明（还得继续往下验公钥）。
+ *
+ * 为什么需要它：PEM 文本层面的 `PRIVATE KEY` 字样只挡得住带标准头尾的私钥。
+ * 有人把私钥换成别的包装（或者只是改了注释行）塞进来时，`createPublicKey`
+ * 照样能从里面拎出公钥部分并成功返回——然后这个值就带着「已配置」的绿灯进了库，
+ * 而验签永远失败。等真实付款进来才发现，那就是丢钱。
+ *
+ * 用 `createPrivateKey` 而不是自己判 `asymmetricKeyType`：前者就是「这段东西
+ * 能不能当私钥用」的标准答案，而自己判类型还得维护一份算法清单，
+ * Node 以后加了新算法这里就漏了。
+ */
+function canBePrivateKey(pem: string): boolean {
+  try {
+    createPrivateKey(pem);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 「今日搜索花费」视图。
  *
  * 时间按**本地自然日**算（从今天 0 点起），因为管理员问的是「今天花了多少」，
@@ -267,6 +328,12 @@ export async function POST(req: NextRequest) {
     r2_access_key_id?: unknown;
     /** S3 签名的私钥：**只进不出**，任何响应里都不会回它（见 lib/settings.ts 的 r2SettingsView） */
     r2_secret_key?: unknown;
+    /**
+     * Waffo webhook 验签公钥（PEM），按环境两把。只进不出，响应里只有
+     * `settings.waffo.webhook_keys` 那三个布尔（见文件头「Waffo 两把公钥」一段）。
+     */
+    waffo_webhook_public_key_test?: unknown;
+    waffo_webhook_public_key_prod?: unknown;
   };
   try {
     body = await req.json();
@@ -564,6 +631,112 @@ export async function POST(req: NextRequest) {
    * 但「配了一半 = 图片存储整体关闭」这个后果从面板上看不出来（只显示「未配置」），
    * 所以回包时把「还差哪几项」算好给界面（见下方 r2Missing）。
    */
+
+  /*
+   * ── Waffo 两把 webhook 公钥（2026-12-10 拆键，修 W1）─────────────────
+   *
+   * 两个字段一张表，写法照抄 R2 那段（字段名 → SETTING_KEYS 的映射只在这里一份，
+   * 校验文案也从表里取字段名）。语义与其它字段一致：
+   * **不传 = 不动，空串 / null = 清除这一项**。
+   *
+   * 两个关键决定：
+   *
+   * 1. **非空值要过三道门**（私钥 / 公钥块 / 能解析，见下面那段注释）。
+   *    PEM 只是「看起来像一串 base64」，少一行 `-----END PUBLIC KEY-----`、粘贴时混进
+   *    两个全角空格，或者干脆贴成私钥，都不会在保存时自己暴露——症状是往后每一次
+   *    webhook 都 401，而 401 跟「签名算法写错」长得一模一样，排查要从签名头一路查到
+   *    库里的字符串。这里一次验完，把这类故障挡在保存按钮上。
+   *    注意：**只验「是不是一把能用的公钥」，不验「是不是 Waffo 那一把」**——
+   *    后者要把两把钥匙拿去跟实际推送比对，属于 W1 的验收步骤，不是保存能判断的。
+   *
+   * 2. **不走 setWaffoPublicKey 之类的封装**：公钥是明码存的一项，
+   *    没有清洗 / 派生规则，多包一层只会让「写进库里的到底是什么」变得要跳两处才看得清。
+   *    是否加密由 SECRET_KEYS 决定（公钥不登记，故意不加密，见 SETTING_KEYS 的注释）。
+   */
+  if (
+    body.waffo_webhook_public_key_test !== undefined ||
+    body.waffo_webhook_public_key_prod !== undefined
+  ) {
+    const WAFFO_KEY_FIELDS = {
+      waffo_webhook_public_key_test: SETTING_KEYS.waffoWebhookPublicKeyTest,
+      waffo_webhook_public_key_prod: SETTING_KEYS.waffoWebhookPublicKeyProd,
+    } as const;
+
+    for (const [field, settingKey] of Object.entries(WAFFO_KEY_FIELDS) as [
+      keyof typeof WAFFO_KEY_FIELDS,
+      string,
+    ][]) {
+      const raw = body[field];
+      if (raw === undefined) continue;
+      if (raw !== null && typeof raw !== "string") return badRequest(`${field} 必须是字符串`);
+      const v = raw === null ? "" : raw.trim();
+      if (v) {
+        /*
+         * 三道门，顺序不能换：**先判私钥，再判头尾，最后才试解析**。
+         * 反过来的话，私钥会先被 `createPublicKey` 成功「解析」——它对任何带密钥
+         * 材料的输入都能拎出公钥部分——于是管理员看到「已配置」一片绿，
+         * 而每一次验签都会失败。等他发现的时候已经是真实付款丢了。
+         *
+         * 第 1 道：**私钥一律拒**。命中任一条就拒，宁可误拒不可误存。
+         *   - 文本里出现 `PRIVATE KEY`：覆盖 `BEGIN PRIVATE KEY`（PKCS8）、
+         *     `BEGIN RSA PRIVATE KEY`（PKCS1）、`BEGIN EC PRIVATE KEY`、
+         *     `BEGIN OPENSSH PRIVATE KEY`、`ENCRYPTED PRIVATE KEY` 全部变体；
+         *   - `createPrivateKey()` 能成功：防的是「把私钥换个壳塞进来」。
+         *     实测：裸 DER base64、以及把私钥 DER 硬包成 `BEGIN PUBLIC KEY` 头尾，
+         *     `createPrivateKey` 和 `createPublicKey` 都解不出来，所以这条路挡的是
+         *     其它形式的私钥包装，不是万能兜底。
+         *
+         * 不只校验、还要**专门给一句不同的文案**：含糊的「不是合法 PEM」在私钥场景下是
+         * 错的——它确实是合法的 PEM，只是用错了地方。管理员照着「格式不对」去反复
+         * 重贴，永远也贴不对。而且私钥**根本不该出现在任何 Web 表单里**：
+         * 就算这次被拒，粘贴动作可能已经被浏览器密码管理器接管、被剪贴板历史记下，
+         * 所以文案要把「私钥请留在 Waffo 后台」讲明白，而不是只说「格式错了」。
+         */
+        if (/PRIVATE KEY/i.test(v) || canBePrivateKey(v)) {
+          return badRequest(
+            `${field} 检测到这是私钥，不是公钥。这里只收公钥（-----BEGIN PUBLIC KEY----- 开头）。` +
+              "私钥请留在 Waffo 后台，任何时候都不要粘进本系统。",
+          );
+        }
+        /*
+         * 第 2 道：**必须恰好是一个公钥块**，头和身子都得对。
+         *
+         * 为什么是「恰好一个」而不是「包含一个」：`createPublicKey` 会**跳过不认识的
+         * 块**只认第一个能解析的。实测过：证书块在前、公钥块在后，或者公钥块后面
+         * 再跟一份证书，它都照样解析成功。也就是说「只要文本里出现过 BEGIN PUBLIC KEY
+         * 就放行」这条口径其实拦不住「整份 .pem 文件被粘进来」——文件里既有证书又有
+         * 公钥时，两样都会被接受。这里改成数块：除了唯一那个公钥块，多出任何一块
+         * （证书 / 另一把公钥 / 私钥）都算粘贴范围错了。
+         *
+         * 只认 `PUBLIC KEY`（SPKI）和 `RSA PUBLIC KEY`（PKCS1）这两种头：
+         * `createPublicKey` 对它们都支持，别的包装形式（证书、PGP、OpenSSH）一律当贴错。
+         *
+         * 允许块前后有说明文字（有些导出工具会带 `# comment`），只数 `-----BEGIN xxx-----` 头，
+         * 所以这类正常输入不会被误拒。
+         */
+        const pemBlocks = [...v.matchAll(/-----BEGIN ([A-Z0-9 ]+)-----/g)].map((m) => m[1]);
+        if (pemBlocks.length !== 1 || (pemBlocks[0] !== "PUBLIC KEY" && pemBlocks[0] !== "RSA PUBLIC KEY")) {
+          return badRequest(
+            `${field} 不是合法的 PEM 公钥，已拒绝保存。` +
+              "请只复制 Waffo 后台那一段 -----BEGIN PUBLIC KEY----- … -----END PUBLIC KEY-----，" +
+              "不要整份 .pem 文件贴进来，证书（CERTIFICATE）也不算。",
+          );
+        }
+        // 第 3 道：真能解析吗。前面两道只按文本判，这一步才验证密钥材料本身完好
+        // （少一行 END、混进全角空格、base64 被截断，都到这里才现形）。
+        try {
+          createPublicKey(v);
+        } catch {
+          return badRequest(
+            `${field} 不是合法的 PEM 公钥，已拒绝保存（内容解析失败，可能是复制不完整）。` +
+              "请到 Waffo 后台复制完整的 -----BEGIN PUBLIC KEY----- … -----END PUBLIC KEY----- 块。",
+          );
+        }
+      }
+      tasks.push(setSetting(settingKey, v || null));
+      changedFields.push(field);
+    }
+  }
 
   // 网页对话的模型白名单：**整份覆盖**。
   // 三条规则：

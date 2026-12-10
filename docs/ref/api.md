@@ -217,9 +217,23 @@ key 的**两道校验缺一不可**：前缀 `u<userId>/` 判归属 + 完整形�
 
 | 方法 | 路径 | 限流 | 说明 |
 | --- | --- | --- | --- |
-| `POST` | `/api/pay/waffo/webhook` | 60/分（进程内） | 公开接口，**不认 Cookie / 密钥**，只认 `X-Waffo-Signature`。首次与重试都回 `200 {ok, duplicate}`；验签不过 → **401**；body 不是合法事件 → **400**；公钥没配 / 落库失败 → **503**（让对端重试） |
+| `POST` | `/api/pay/waffo/webhook` | 60/分（进程内） | 公开接口，**不认 Cookie / 密钥**，只认 `X-Waffo-Signature`。首次与重试都回 `200 {ok, duplicate}` |
 
-- 验签口径、时间窗、去重键见 [Waffo 方案](../future/WAFFO.md)与 `lib/waffo.ts` 的文件头。
+状态码按处理顺序：
+
+| 状态码 | 什么时候 |
+| --- | --- |
+| `429` | 进程内限流 |
+| `503` | 两把公钥都没配，或配了但解析不了 |
+| `401` | 验签不通过、缺签名头，**或**验中的那把钥匙所属环境与 body 的 `mode` 不符（含没有 `mode`） |
+| `400` | 验签通过但 body 不是合法事件 |
+| `503` | 统计未启用、落库失败——**让对端重试，不是丢事件** |
+| `200` | 已落库（重试撞唯一约束也算，`duplicate: true`） |
+
+- 选钥**不看 `X-Environment` 头**：两把都验，验中的那把所属环境必须严格等于 body 的 `mode`。
+  环境头的原值只进日志，不参与判断。
+- 验签口径、时间窗、去重键见 [Waffo 方案](../future/WAFFO.md)与 `lib/waffo.ts` 的文件头；
+  公钥怎么配见 [config.md](config.md)。
 - 当前**只收、验、存**（落 `relay_pay_webhook_events`），**不入账**——方案第一步。
 
 - `usd_amount` = 目标本金（美元）；`fee_usd` = 服务费（美元）；`total_usd` = 两者之和。

@@ -61,6 +61,10 @@ function renderStatus() {
   renderAfdian();
   renderWebSearch();
 
+  // Waffo 验签公钥（网站设置 Tab，2026-12-10 加）。
+  // 只拼「已配置 / 未配置」，不回显内容；settings.waffo 缺失时按未配置显示，不抛错。
+  renderWaffoKeys();
+
   // 可信客户端 IP（网站设置 Tab，2026-12-04 加）
   renderIpTrust(s.ip_trust);
 
@@ -1731,6 +1735,252 @@ async function testAfdian() {
 
 
 
+/* ================= Waffo 验签公钥（网站设置 Tab，2026-12-10 加） ================= */
+/*
+ * Waffo 的 webhook 用平台公钥签，本站验签。Test 与 Production 是**两套平台级公钥**，
+ * 所以面板上并排两个输入框，各配各的、各存各的——一次只动一把。
+ * 这个键组原来**完全没有界面**（管理员只能手打 curl），拆键之后补上。
+ *
+ * 数据来自 GET /api/admin/settings 的 settings.waffo.webhook_keys：
+ *   { test: boolean, prod: boolean, legacy: boolean }
+ * **只有三个布尔，没有任何内容**——公钥连同打码预览后端都不给
+ * （理由见 lib/settings.ts 的 SettingsSummary.waffo 注释：一旦对象里能拿到明文，
+ *  早晚会有人把它直接回显到页面上）。所以这里**永远不拼公钥内容**，只拼状态。
+ *
+ * 三条必须守住的语义：
+ *   1. **渲染要能容忍 settings.waffo 整个不存在**（后端还没部署 / 老版本 / 缓存）：
+ *      一律按「未配置」显示，不许抛错——抛了就是整块白屏，比显示旧状态更糟。
+ *   2. **输入框永远留空**：写进去等于不修改；而且框里一旦有内容，就分不清
+ *      「管理员刚粘的」和「页面自己填的」，保存到底提交了什么就说不清了。
+ *   3. **保存后立刻用回包刷新**（last = await res.json()），不重查一次 GET，
+ *      跟联网搜索 / R2 同一套写法。
+ *
+ * 清除用**单独的按钮**，不复用「输入框留空 + 保存」：后端语义里空串 = 清除，
+ * 但空串在输入框里同时是「没填」，同一个按钮没法区分这两件事。
+ * 所以保存按钮只负责「粘贴 / 覆盖」，清除走 wf-test-clear / wf-prod-clear 两个按钮
+ * （会二次确认，因为清掉 Prod 那把等于关掉真实付款事件的接收）。
+ * 旧单键遗留（legacy）只提示，不提供单独的清除入口——它不在 WF_KEYS 里，
+ * 要清就等两把新键配好之后走后台接口。
+ */
+
+/** 上一次拿到 settings.waffo 了没有。没拿到就不让保存，免得把「不知道现状」当成「可以写」 */
+let wfLoaded = false;
+
+/** 两把公钥：输入框 id / 保存按钮 id / 字段名 / 面板上的叫法，都从这张表取，别处不许再拼 */
+const WF_KEYS = [
+  {
+    input: 'wf-test',
+    btn: 'wf-test-save',
+    clearBtn: 'wf-test-clear',
+    label: 'Test 环境',
+    field: 'waffo_webhook_public_key_test',
+    okTip: 'Test 环境公钥已保存，Waffo 测试环境的推送现在能验过。',
+  },
+  {
+    input: 'wf-prod',
+    btn: 'wf-prod-save',
+    clearBtn: 'wf-prod-clear',
+    label: 'Production 环境',
+    field: 'waffo_webhook_public_key_prod',
+    okTip: 'Production 环境公钥已保存，真实付款的推送现在能验过。',
+  },
+];
+
+/** 保存 / 清除按钮在「配置没加载」时置灰但**不 disabled**（跟 R2 / 爱发电同一理由：得能给出提示） */
+function wfSetLoaded(ok) {
+  wfLoaded = Boolean(ok);
+  for (const k of WF_KEYS) {
+    for (const id of [k.btn, k.clearBtn]) {
+      const btn = $(id);
+      if (!btn) continue;
+      btn.setAttribute('aria-disabled', wfLoaded ? 'false' : 'true');
+      btn.title = wfLoaded ? '' : '配置未加载，请刷新页面';
+    }
+  }
+}
+
+/** 一把公钥的状态徽章。后端只给布尔，这里也只输出徽章，绝不输出内容 */
+function wfBadge(configured) {
+  return configured
+    ? '<span class="badge ok-badge">已配置</span>'
+    : '<span class="badge off-badge">未配置</span>';
+}
+
+/**
+ * 渲染状态行 + 提示行。
+ *
+ * 状态行一次给三行：Test / Production / 旧单键遗留。
+ * Production 那一行是**最要紧的一条**：prod 键没配时验签直接 503，而 503 的后果是
+ * 「钱付了，事件收不到」——这是静默的、只有在真付款发生时才暴露的错误，
+ * 所以它在三行里用的是警示色，而不是和另外两行一样的灰字。
+ */
+function renderWaffoKeys() {
+  const el = $('wf-state');
+  if (!el) return;
+
+  /*
+   * 容忍整个 settings.waffo 缺失（后端还没部署 / 老版本 / 回包里没有这个键）：
+   * 两级兜底把 undefined 吃成 {}，三个布尔都判 === true，拿不到就是 false，
+   * 于是显示「未配置」而不是抛错白屏。这是刻意的取舍——整块不出现比显示旧状态更难查。
+   *
+   * 但「拿不到」和「库里真的没配」在页面上是同一个样子，所以拿不到时
+   * 提示行要说明这一点，否则管理员会以为是自己没配。
+   */
+  const s = (last && last.settings) || {};
+  const wk = (s.waffo && s.waffo.webhook_keys) || {};
+  const testOk = wk.test === true;
+  const prodOk = wk.prod === true;
+  const legacyOk = wk.legacy === true;
+
+  let html = '';
+  html += '<div class="staterow"><span class="slbl">Test 环境</span><span>' + wfBadge(testOk) +
+    '<span class="dim">Waffo 测试环境的推送</span></span></div>';
+  html += '<div class="staterow"><span class="slbl">Production 环境</span><span>' + wfBadge(prodOk) +
+    (prodOk
+      ? '<span class="dim">真实付款的推送能验过</span>'
+      : '<b style="color:#b42318">没配就等于关掉了收款事件：真实付款推过来会回 503，' +
+        '钱付了事件收不到</b>') +
+    '</span></div>';
+  html += '<div class="staterow"><span class="slbl">旧单键遗留</span><span>' + wfBadge(legacyOk) +
+    (legacyOk
+      ? '<span class="dim">waffo_webhook_public_key 还在库里，目前被当作 Test 那把使用</span>'
+      : '<span class="dim">没有旧单键</span>') +
+    '</span></div>';
+  el.innerHTML = html;
+
+  // 提示行：只讲「现在是什么状态、接下来该干什么」，不复述上面三行
+  const note = $('wf-note');
+  if (note) {
+    const parts = [];
+    if (!testOk && !legacyOk) {
+      parts.push('Test 那把没配：Waffo 测试环境推过来的事件一律验签失败，本地联调没法端到端跑通。');
+    }
+    if (!prodOk) {
+      parts.push('<b style="color:#b42318">Prod 那把没配：真实付款推过来会 503，钱付了事件收不到。</b>');
+    }
+    if (legacyOk) {
+      parts.push('检测到旧的单键 waffo_webhook_public_key，目前被当作 Test 那把用；' +
+        '请把两把新的都配好之后清除它。');
+    }
+    if (testOk && prodOk && !legacyOk) {
+      parts.push('两把都配好了，旧单键也清掉了。');
+    }
+    if (typeof s.waffo === 'undefined') {
+      parts.push('这次没读到后端返回的公钥配置状态（可能是后端版本还旧），上面按「未配置」显示，' +
+        '不代表库里真的没有——刷新一下再看。');
+    }
+    // 面板里有清除按钮（见本块文件头），这里只说「改不了也清不掉」以后怎么核
+    parts.push('这里只显示「已配置 / 未配置」，任何时候都不回显公钥内容；' +
+      '输入框留空 = 不修改。要核对填进去的到底是哪把，去数据库看 relay_settings 表。');
+    note.innerHTML = parts.join(' ');
+  }
+
+  wfSetLoaded(true);
+}
+
+/**
+ * 保存一把公钥。index 取 WF_KEYS 的下标——按钮绑定的时候就把下标给死，
+ * 不走「从按钮反查输入框」那套，省得以后改 id 时两边对不上。
+ *
+ * 结构照抄 saveWebSearch()：401 跳登录、403 提示无权限、!ok 取 e.error、
+ * catch 网络错误、finally 复位按钮。校验规则一条都不在这里重写——
+ * 后端那三道门（私钥 / 公钥块 / 能解析）才是权威，前端再抄一遍只会两边口径分叉。
+ */
+async function saveWaffoKey(index) {
+  const k = WF_KEYS[index];
+  if (!k) return;
+  const inputEl = $(k.input);
+  const v = inputEl ? inputEl.value.trim() : '';
+  if (!v) {
+    tip('没有可保存的内容（留空 = 不修改）。', 'info');
+    return;
+  }
+  if (!wfLoaded) {
+    tip('配置未加载，请刷新页面后重试', 'err');
+    return;
+  }
+  const btn = $(k.btn);
+  if (btn) btn.disabled = true;
+  tip('保存中…', 'info');
+  try {
+    const body = {};
+    body[k.field] = v;
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      // 后端的 400 文案是给人看的（尤其「检测到这是私钥」那句），原样转出去，不要改写
+      const e = await res.json().catch(function () { return {}; });
+      tip('保存失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderWaffoKeys();
+    // 回包渲染完，输入框里那把其实已经落库了，这里清掉它，避免下次点保存重复提交同一段内容
+    if (inputEl) inputEl.value = '';
+    tip(k.okTip, 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/**
+ * 清除一把公钥。**必须二次确认**，因为后端语义是「发空串 = 删掉这一项」，
+ * 清掉之后那个环境的所有推送立刻验不过：
+ *   - 清 Test → Waffo 测试环境的推送全部 401，本地联调断掉；
+ *   - 清 Prod → **真实付款的推送全部 503，钱付了事件收不到**。这一条要在确认框里说清楚。
+ *
+ * 为什么不能复用「输入框留空 + 保存」：空串在输入框里同时表示「没填」，
+ * 保存按钮必须把它当「不修改」。两个语义挤在一个按钮上，迟早有人清了个寂寞还以为是清掉了。
+ */
+async function clearWaffoKey(index) {
+  const k = WF_KEYS[index];
+  if (!k) return;
+  if (!wfLoaded) {
+    tip('配置未加载，请刷新页面后重试', 'err');
+    return;
+  }
+  const warn = k.label === 'Production 环境'
+    ? '\\n\\n注意：清掉之后真实付款的推送会全部验不过（回 503），钱付了事件收不到，' +
+      '要等重新配置并让 Waffo 重放才行。'
+    : '\\n\\n清掉之后 Waffo 测试环境的推送会全部验签失败。';
+  if (!confirm('清除「' + k.label + '」的公钥？' + warn)) return;
+
+  const btn = $(k.clearBtn);
+  if (btn) btn.disabled = true;
+  tip('清除中…', 'info');
+  try {
+    const body = {};
+    // 空串 = 清除这一项（后端 setSetting 的语义：空值删行）
+    body[k.field] = '';
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+    if (res.status === 403) { tip('没有权限：需要管理员账号。', 'err'); return; }
+    if (!res.ok) {
+      const e = await res.json().catch(function () { return {}; });
+      tip('清除失败：' + (e.error || res.status), 'err');
+      return;
+    }
+    last = await res.json();
+    renderWaffoKeys();
+    tip(k.label + '的公钥已清除。', 'ok');
+  } catch {
+    tip('网络错误，稍后再试', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ================= 联网搜索（2026-12-06） ================= */
 /*
  * 跟爱发电 Token 同一套写法：加密存库、只回打码预览、留空 = 不修改、
@@ -3183,6 +3433,24 @@ function init() {
     $(id).addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); saveR2(); }
     });
+  });
+
+  /* ---- Waffo 验签公钥（2026-12-10 加）----
+   * 两把各有自己的按钮和输入框，回车 = 保存对应的那一把。
+   * 加载成功前不让保存（同 R2 / 爱发电：不拿「不知道现状」当「可以写」）。
+   * 绑定用 WF_KEYS 的下标，不用闭包里现算的变量——for + var 那个坑这里不用碰。 */
+  wfSetLoaded(false);
+  WF_KEYS.forEach((k, i) => {
+    const b = $(k.btn);
+    if (b) b.addEventListener('click', () => saveWaffoKey(i));
+    const cb = $(k.clearBtn);
+    if (cb) cb.addEventListener('click', () => clearWaffoKey(i));
+    const inp = $(k.input);
+    if (inp) {
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); saveWaffoKey(i); }
+      });
+    }
   });
 
   /* ---- 请求头 ---- */
