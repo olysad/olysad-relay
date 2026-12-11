@@ -94,6 +94,7 @@
 | --- | --- |
 | [future/REDEEM.md](future/REDEEM.md) | 兑换码自助提额：管理员发码，用户自助兑换 |
 | [future/MULTI-UPSTREAM.md](future/MULTI-UPSTREAM.md) | 多上游资源池 + 客单价：多上游 × 多把 key，调度与容灾 |
+| [future/SELF-HOST.md](future/SELF-HOST.md) | 从 Vercel + Supabase 迁到自建服务器：耦合点、成本、迁移顺序 |
 
 ### 明确否掉的
 
@@ -121,6 +122,7 @@
 | [PAY.md](PAY.md) | 两条充值渠道的共用口径、渠道开关的设计意图、Waffo 这条线 | 爱发电那条线的流程与状态机（那是 AFDIAN 的）、表列与接口定义 |
 | [WAFFO.md](WAFFO.md) | Waffo 这条线的实施现状、从平台文档和实测里核对过的事实（哪些字段可信、金额上限取哪个）、KYB 侧要求 | 两条渠道的共用口径（那是 PAY 的）、表列与接口定义（那是 ref/ 的）、退款处置进度（那是技术债总账的） |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 代码放哪、模块之间怎么依赖、为什么这么切 | 功能规则、技术债状态 |
+| [future/SELF-HOST.md](future/SELF-HOST.md) | 平台耦合点、各段迁移成本、迁移顺序与被否掉的走法 | 部署五个步骤（那是 README 的）、具体 SQL 与函数签名（那是 ref/ 的） |
 | [future/](future/) | 还没做的方案的**正文**（每份一个文件） | 方案清单（清单在上面的表里）、已经实施的东西 |
 | [ledger/TECH-DEBT.md](ledger/TECH-DEBT.md) | 技术债的**编号与状态**（修没修的唯一出处） | 各功能的设计与规则 |
 | [ledger/HISTORY.md](ledger/HISTORY.md) | 每次大改的来龙去脉、事故复盘 | 现在是什么样、修没修 |
