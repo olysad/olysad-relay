@@ -457,6 +457,22 @@ let creds: WaffoCredentialsLib;
 let fee: ServiceFeeLib;
 let settings: SettingsLib;
 
+/**
+ * 打桩用的会话过期时间：**当前时刻 + 30 分钟**。
+ *
+ * 以前这里是写死的 `"2026-12-10T16:00:00.000Z"`，于是这个文件在 **2026-12-11 开始
+ * 恒失败**：`ensureSessionFor` 判断「会话未过期才复用」，写死的时间一旦成为过去，
+ * 复用条件就永远不成立，每次「去付款」都重新建会话。G-2 那条断言「不许再建一次」
+ * 于是永远红——而代码一行没错，是测试自己长了个时间炸弹。
+ *
+ * 判据：**凡是会被拿去和 `Date.now()` 比的时间，测试里一律用相对时间**，
+ * 写死绝对时间就等着某天自己塌。
+ *
+ * 注意只打一处：下面两处默认 `createSession` 和回填断言都引用它，
+ * 这样改一个地方三处一起变，不会出现「mock 改了断言没改」的分叉。
+ */
+const SESSION_EXPIRES_AT = () => new Date(Date.now() + 30 * 60_000).toISOString();
+
 before(async () => {
   (globalThis as unknown as { __waffoOrdFake: unknown }).__waffoOrdFake = { from: fakeQuery };
   (globalThis as unknown as { __waffoOrdFetch: FetchCtl }).__waffoOrdFetch = {
@@ -468,7 +484,7 @@ before(async () => {
         data: {
           sessionId: "cs_Test0001",
           checkoutUrl: "https://pay.waffo.ai/cs_Test0001",
-          expiresAt: "2026-12-10T16:00:00.000Z",
+          expiresAt: SESSION_EXPIRES_AT(),
         },
       }),
     }),
@@ -481,7 +497,7 @@ before(async () => {
           data: {
             sessionId: "cs_Test0001",
             checkoutUrl: "https://pay.waffo.ai/cs_Test0001",
-            expiresAt: "2026-12-10T16:00:00.000Z",
+            expiresAt: SESSION_EXPIRES_AT(),
           },
         }),
       });
@@ -1070,7 +1086,18 @@ describe("F. createWaffoOrder：先落库再建会话，金额全来自 calcQuot
     assert.equal(order.status, "pending");
     assert.equal(checkoutUrl, "https://pay.waffo.ai/cs_Test0001");
     assert.equal(order.sessionId, "cs_Test0001");
-    assert.equal(order.sessionExpiresAt, "2026-12-10T16:00:00.000Z");
+    /*
+     * 这里断言的是「回填了、且回填的是一个未来的有效时间」，不是等于某个写死的字符串。
+     *
+     * 原来写死成 `"2026-12-10T16:00:00.000Z"`，而 mock 现在返回 `SESSION_EXPIRES_AT()`
+     * （每次调用取当前时刻，毫秒不同），写死就对不上了。
+     * 而这个用例真正要守的东西是「会话信息确实回填进了订单行」——
+     * 用「能被 Date 解析 + 在未来」来表达，既守住了意图，也不会随日期到期。
+     */
+    assert.ok(order.sessionExpiresAt, "sessionExpiresAt 必须回填");
+    const expMs = Date.parse(order.sessionExpiresAt!);
+    assert.ok(Number.isFinite(expMs), `回填的时间要能被解析，实际是 ${order.sessionExpiresAt}`);
+    assert.ok(expMs > Date.now(), "回填的会话过期时间应该在未来");
 
     // 库里那一行也必须一致（不是只把返回对象拼对）
     const row = [...orderRows.values()][0]!;
