@@ -320,6 +320,8 @@ apiAuth.ts       ← 接口鉴权（requireApiUser / requireApiAdmin）
   （先垫资、后补仓），`tests/allocation-guard.test.ts` 钉住这条边界。
 - **`orderStore.ts` 是订单表的唯一读写入口**：建单 / 列表 / 查单入账 / 取消 / 删除全在这里；
   路由层只做鉴权、限流、审计。`afdian.ts` 只负责开放 API 协议细节（签名、翻页、字段归一化），不碰数据库。
+  入账路径的解读层（RPC 返回值各归各的、状态短路、金额异常不下账）由
+  `tests/order-store-credit.test.ts` 钉住。
 - **审计是旁路**：路由在业务成功后调 `logAudit`（`afdian.order_created` / `credited` / `cancelled` / `deleted`），
   写失败不影响接口；`orderStore` 里不写审计，避免 lib 层依赖请求上下文。
 

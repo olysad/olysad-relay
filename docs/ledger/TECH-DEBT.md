@@ -29,7 +29,7 @@
 | [B4](#b4) | 四个页面仍用 `DOMContentLoaded` | 🟡 中 | ⏳ 待修 |
 | [B5](#b5) | 项目没有 lint 配置 | 🟡 中 | ⏳ 待修 |
 | [C1](#c1) | `relay_usage` 没有单一写入边界 | 🟡 中 | ⏳ 待修 |
-| [C2](#c2) | `meter.ts` / `orderStore.ts` 等几乎没测试 | 🟡 中 | ⏳ 待修 |
+| [C2](#c2) | `meter.ts` / `orderStore.ts` 等几乎没测试 | 🟡 中 | ◐ 部分修 |
 | [C3](#c3) | `lib/` 28 个文件平铺一个目录 | ⚪ 低 | ⏳ 待修 |
 | [D1](#d1) | `/api/pricing` 在路由层写 SQL | ⚪ 低 | ⏳ 待修 |
 | [D2](#d2) | 界面可见文案写了上游真名（`admin/page.tsx`） | ⚪ 低 | ⏳ 待修 |
@@ -146,18 +146,24 @@
   `relay_pricing` 的所有 SQL；金额口径合并成 `costOf(row)` 一个函数。
 - **和 A2 一起做**（A2 要往这个表体系里加新表）。
 
-### C2. `meter.ts` / `orderStore.ts` 等几乎没测试 ⏳ 待修
+### C2. `meter.ts` / `orderStore.ts` 等几乎没测试 ◐ 部分修
 <a id="c2"></a>
 
 - 2026-12-05 已把最危险的 delta 分配抽成 `planDeltaAllocation` 并配了 21 条用例
   （`tests/meter-delta.test.ts`），但 `meter.ts` + `orderStore.ts` 合计 1318 行，
   **绝大部分仍无测试**。
+- **2026-12-11 补了 `orderStore` 的入账路径**（`tests/order-store-credit.test.ts`，14 条）：
+  RPC 四种返回值（credited / pending / cancelled / unexpected / missing）各归各的解读、
+  状态短路（已入账不再查单）、金额异常（实付 ≤ 0、快照缺失）、RPC 错误分类
+  （唯一约束冲突要单独识别）。做过 5 个变异验证，全部被抓住。
+  **这一半成了**：入账解读层不会再悄悄读错。
+- **还没成的**：`meter.ts` 仍缺（`settleStaleEstimates` 的 7 天判定、`readSnapshot`
+  的缺列处理）；`keys.ts` 的 `Authorization` 解析三条分支；`priceSync.ts` 的 SSRF 防线。
 - **重要：不是「因为耦合所以测不了」**。`meter.ts` / `orderStore.ts` 顶层零副作用
   （`adminClient()` 懒创建），**完全能被 Node 直接导入**，只是没人写。
 - 真正因机制测不了的只有两个：`apiAuth.ts`（`next/server`）和 `session.ts`
   （`next/headers`）——纯 Node 环境提供不了 Next 的请求上下文。
-- **可以马上补的**（纯函数或接近纯函数）：
-  - `orderStore`：状态机能删 / 能取消 / 能查单的判定、金额折算分支；
+- **还能马上补的**（纯函数或接近纯函数）：
   - `meter`：`settleStaleEstimates` 的 7 天判定、`readSnapshot` 的缺列处理；
   - `keys.ts`：`looksLikeKey` / `readRelayKey`（`Authorization` 解析有
     「逗号合并 / 大小写 / 裸 token」三条分支，**是安全边界**，零测试）；
