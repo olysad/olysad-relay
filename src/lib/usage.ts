@@ -287,6 +287,11 @@ export interface StatsSummary {
     cost_usd: number | null;
     cost_kind: string | null;
     cost_pending: boolean;
+    /** 这次调用用的密钥；null = 没带密钥（网页版） */
+    key_id: number | null;
+    /** 密钥展示前缀（sk-oly-xxxx）。**为空不等于网页版**，两种空要分开看：
+     *  密钥被删了也查不到前缀。记录页的注释里也有同一说法。 */
+    key_prefix: string | null;
   }[];
 }
 
@@ -353,6 +358,9 @@ interface StatsRow {
   cost_usd: number | string | null;
   cost_kind: string | null;
   settled_at: string | null;
+  /** 这次调用用的密钥；null = 网页版。统计聚合本身不按密钥拆，
+   *  但控制台的「最近调用」要显示是哪把密钥调的，所以必须带上。 */
+  key_id: number | null;
 }
 
 /**
@@ -414,6 +422,20 @@ export async function loadStats(scope: Scope, limitDays = 7): Promise<StatsSumma
   const since = new Date(Date.now() - (days + 1) * 86400_000).toISOString();
   const rows = await fetchStatsRows(ids, since);
 
+  /*
+   * 「最近调用」要显示是哪把密钥调的，这里把 key_id 翻成前缀。
+   *
+   * **只查首屏要显示的那几条**（`RECENT_LIMIT`），不查整个窗口——
+   * 统计可能扫几万行，为了 10 行显示去翻几万个 key_id 是浪费。
+   * 和记录页 `loadCallsPage` 的做法一致：那边也是拿当前页的 key_id 批量查一次。
+   *
+   * 这段以前**漏了**：`fetchStatsRows` 的 select 里明明带了 `key_id`，
+   * 但 recent 映射没把它取出来，前端拿到 `key_prefix: undefined`，
+   * 就一律渲染成「网页版」。症状是「控制台全是网页版，记录页却正常」。
+   */
+  const recentRows = rows.slice(0, RECENT_LIMIT);
+  const prefixes = await keyPrefixes(recentRows.map((r) => r.key_id));
+
   const byModel = new Map<string, { calls: number; total_tokens: number }>();
   const byDay = new Map<string, { calls: number; total_tokens: number }>();
   // 先把窗口内每一天都放进去（0 次），这样没有调用的日子也会画成空柱，
@@ -462,7 +484,7 @@ export async function loadStats(scope: Scope, limitDays = 7): Promise<StatsSumma
       .sort((a, b) => b.calls - a.calls),
     by_day: [...byDay].map(([day, v]) => ({ day, ...v }))
       .sort((a, b) => a.day.localeCompare(b.day)),
-    recent: rows.slice(0, RECENT_LIMIT).map((r) => ({
+    recent: recentRows.map((r) => ({
       // 这几列在 DB 里都是 not null；类型写宽是为了 select 字符串推不出准确类型，
       // 这里统一兜一下，语义不变（以前是 as 过去的，等于信了 Supabase 的类型）。
       created_at: r.created_at ?? "",
@@ -477,6 +499,10 @@ export async function loadStats(scope: Scope, limitDays = 7): Promise<StatsSumma
       // 「待定」只用于成功但金额还没结清的调用（上游计费延迟）。
       // 失败请求（>= 400）不产生消耗，直接按无金额处理，不显示待定。
       cost_pending: r.cost_usd == null && !r.settled_at && (r.status ?? 200) < 400,
+      key_id: r.key_id == null ? null : Number(r.key_id),
+      // 查不到（密钥已删）就是 null，前端照样显示「网页版」——
+      // 和记录页同一取舍：那 30 行里也分不清「没带密钥」和「密钥没了」。
+      key_prefix: prefixes.get(Number(r.key_id)) ?? null,
     })),
   };
 }
