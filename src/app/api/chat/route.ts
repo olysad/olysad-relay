@@ -676,8 +676,13 @@ export async function POST(req: NextRequest): Promise<Response> {
     injectDefaultSystemPrompt(afterRestorePlan.kept as unknown[]),
     imageNotes,
   );
-  const trimmed = trimHistory(withSystem);
-  const droppedCount = trimmed.dropped;
+  // ── 2026-12-15 用户拍板：上下文裁剪整段停用 ──────────────────────
+  // 从历史里裁掉最老的消息会影响体验（模型失忆、一问一答被拆开），
+  // 先把裁剪停掉，全量历史照发。下面这段是原来的裁剪调用，留作对照；
+  // 恢复时把 `afterTrim` / `droppedCount` 两处改回去即可（测试里的
+  // 源码接线断言也一并恢复）。
+  // const trimmed = trimHistory(withSystem);
+  // const droppedCount = trimmed.dropped;
 
   /*
    * ── ⑤.3 裁掉的消息要告诉**模型**（2026-12-06 用户拍板）──────────────
@@ -705,7 +710,10 @@ export async function POST(req: NextRequest): Promise<Response> {
    *
    * `dropped === 0` 时什么都不做（原样返回同一个数组）——不给正常对话加噪音。
    */
-  const afterTrim = appendSystemNoteInPlace(trimmed.messages, trimHistoryNote(droppedCount));
+  // const afterTrim = appendSystemNoteInPlace(trimmed.messages, trimHistoryNote(droppedCount));
+  // 裁剪停用期间：不裁、也不写那条「前面有 N 条没带上」的 system 说明。
+  const afterTrim = withSystem;
+  const droppedCount = 0;
 
   // 传给 forward 的请求体：用裁剪后的 messages **替换原值**。
   //

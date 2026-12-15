@@ -1330,8 +1330,10 @@ describe("route.ts：裁剪说明接线的源码契约", () => {
     // 「追加到末尾」的典型写法一个都不许有
     assert.doesNotMatch(codeLines, /\[\s*\.\.\.trimmed\.messages\s*,\s*\{\s*role:\s*"system"/);
     assert.doesNotMatch(codeLines, /trimmed\.messages\.push\(/);
-    // 必须走那个保证「只有一条 system」的工具
-    assert.match(codeLines, /appendSystemNoteInPlace\(/);
+    // 2026-12-15 裁剪停用后，`appendSystemNoteInPlace` 那一行被注释掉了
+    // （裁剪不跑就没有 dropped 要说明）。恢复裁剪时把下面这行加回来。
+    // assert.match(codeLines, /appendSystemNoteInPlace\(/);
+    assert.doesNotMatch(codeLines, /appendSystemNoteInPlace\(/);
   });
 
   it("转发和快照用的是 afterTrim（system 已带说明的那份），不是 trimmed.messages", () => {
