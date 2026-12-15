@@ -189,18 +189,18 @@
 
 | 常量 | 值 | 含义 |
 | --- | --- | --- |
-| `MAX_HISTORY_MESSAGES` | 40 条 | 每轮最多带多少条历史 |
-| `MAX_HISTORY_CHARS` | 40 000 字符 | 字符预算，和条数**两个都生效**，先到哪个算哪个 |
+| `MAX_HISTORY_MESSAGES` | 40 条 | 每轮最多带多少条历史（**2026-12-15 起 `trimHistory` 停用，不再生效**） |
+| `MAX_HISTORY_CHARS` | 40 000 字符 | 字符预算（同上，停用） |
 | `IMAGE_MAX_BYTES` | 4 MB | 单张图片 |
 | `IMAGE_MAX_PER_MESSAGE` / 每次 | 4 张 / 6 张 | 每条 / 每轮 |
 | `HISTORY_IMAGE_BYTES_BUDGET` | 24 MB | 追问时带的历史图总字节预算，对齐 30MB 闸门留 6MB 余量 |
-| `IMAGE_CHAR_WEIGHT` | 2 000 | `trimHistory` 里一张图折算多少字符（**低估两千多倍**，是已知债） |
+| `IMAGE_CHAR_WEIGHT` | 2 000 | `trimHistory` 里一张图折算多少字符（**低估两千多倍**，是已知债；**2026-12-15 起裁剪停用，暂不生效**） |
 | `LIST_LIMIT` | 200 | 会话列表条数上限，超出静默截断、没有分页 |
 | `MAX_MARKDOWN_CHARS` | 20 000 | 超了整条消息退回纯文本 |
 | `MAX_HIGHLIGHT_CODE_CHARS` | 4 096 | 超了这块代码不高亮 |
 
-**上下文裁剪是条数 / 字符，不是 token**：不同模型分词不同，同样字符数可能差一倍。
-`MAX_HISTORY_*` 和 `IMAGE_CHAR_WEIGHT` 只在 `chatLimits.ts` 定义一处。
+**2026-12-15 起 `trimHistory()` 停用，全量历史照发**；`MAX_HISTORY_*` / `IMAGE_CHAR_WEIGHT`
+仍只在 `chatLimits.ts` 定义一处（恢复裁剪时照旧生效）。
 
 **估算占额**：无 usage 的成功调用按字节粗估（`ceil(bytes/4)`），**字节按 64KB 封顶**。
 带图请求的 base64 能有几 MB，不封顶会估出上百万 token、一次把用户顶到 402。

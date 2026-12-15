@@ -66,7 +66,7 @@ export const dynamic = "force-dynamic";
  *    → restoreHistoryImages() 把「只有 key 没有字节」的历史图从 R2 取回来（取不到就跳过）
  *    → injectDefaultSystemPrompt()  没给 system 就插一条默认的（前端不拼）
  *    → appendSystemNote()     图没带全时把原因写进 system（丢了几张 / 几张取不到）
- *    → trimHistory()          超预算从最老的裁（system 不动）
+ *    → trimHistory()          **2026-12-15 起停用**（全量历史照发，见下方注释）
  *    → uploadTurnImages()     这一轮的图存进 R2（失败只降级，不阻断回答）
  *    → forward({segs:写死, keyId:null, userId}, req, {rateKey, allowedModels})
  *    → 响应原样透传（含 SSE）+ 响应头：x-chat-id / x-chat-truncated / x-chat-images-degraded
@@ -94,6 +94,8 @@ export const dynamic = "force-dynamic";
  * - **上下文裁剪**：每轮全量重发，超了 `MAX_HISTORY_MESSAGES` / `MAX_HISTORY_CHARS`
  *   就从**最老的**开始裁，`system` 永远保留。**裁了要告诉前端**
  *   （响应头 `x-chat-truncated`），否则用户会以为 AI 失忆。
+ *   **2026-12-15 起停用**：用户反馈裁剪影响体验，把 `trimHistory()` 整段注释掉，
+ *   全量历史照发（恢复办法见第 ⑤.3 节那段代码旁注释）。
  *
  * ## 能力范围（2026-12-06 起；原来的「只做纯文本」已经作废，别再照旧读）
  *

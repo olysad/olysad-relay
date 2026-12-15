@@ -544,7 +544,7 @@ TypeError: Body is unusable: Body has already been read
   这类 bug 报错信息看起来像框架问题，很容易被误判成 Next 的 bug 去查半天。
 
 **给流式响应加响应头，不能 `res.clone()` 再包一层，必须 `new Response(res.body, {...})`**。
-`/api/chat` 要在 SSE 流上加 `x-chat-id` / `x-chat-truncated` 两个头。直觉做法是
+`/api/chat` 要在 SSE 流上加 `x-chat-id` / `x-chat-truncated` 两个头（后者 2026-12-15 起因裁剪停用恒不写，写法仍适用）。直觉做法是
 `new Response(res.clone().body, { headers })`——**错的**：`clone()` 让两个 `Response`
 各持**同一半**流，谁先被 GC 谁的流就断，表现是「回答说到一半停住、没有任何报错」。
 

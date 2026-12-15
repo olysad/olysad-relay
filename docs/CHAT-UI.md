@@ -18,7 +18,7 @@
 >   气泡里是**完整缩放的缩略图**，点一下用原生 `<dialog>` 看全屏大图（超屏才滚动），详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)；
 > - **模型选择会被记住**，刷新不再静默打回第一个（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)）；
 > - **流式不卡、也有逐字效果**：增量按帧合并（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)），再按帧匀速吐出（打字机）；
-> - **上下文有上限**：最多 40 条 / 4 万字符，裁了会告诉用户（详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)，部分修）；
+> - **上下文不再裁剪**：2026-12-15 起全量历史照发（原来的 40 条 / 4 万字符上限停用，详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)，部分修）；
 > - **默认 system prompt 由服务端注入**，前端不拼（上下文与默认 system prompt 另有规定的，从其规定）。
 >
 > 仍然不满意的：
@@ -107,7 +107,7 @@ key 那一层是给站外客户端用的「身份凭证」；站内页面不经�
 ③ getWebModelWhitelist()      空 = 503（连 body 都不读）
 ④ 体积闸门 + validateChatBody()  纯文本 / 反多模态 / 反联网 / chatId 形状，不通过 400
 ⑤ injectDefaultSystemPrompt() 一条 system 都没有才注入（前端不拼）
-⑥ trimHistory()               超预算从最老的裁，system 不动
+⑥ trimHistory()               **2026-12-15 起停用**，全量历史照发（图另有 24MB 字节预算，见 CHAT-IMAGES.md）
    ↓
 forward({ segs: ["v1","chat","completions"], keyId: null, userId },
         forwardReq,
@@ -119,13 +119,14 @@ forward({ segs: ["v1","chat","completions"], keyId: null, userId },
    ↓
 响应**原样透传**（SSE 流一个字节不动）+ 两个响应头
    x-chat-id         这一轮落库的会话 id（存库失败时**不带**）
-   x-chat-truncated  被裁掉的历史条数（0 或省略 = 没裁）
+   x-chat-truncated  被裁掉的历史条数（裁剪停用期间恒不出现）
    ↓
 after()：把这一轮（user + assistant）写进 relay_chat_messages
 ```
 
-**⑤ 必须在 ⑥ 之前，顺序是硬的**：`trimHistory` 的规则是「system 无条件保留且排在最前」，
-先注入再裁 system 自然活下来；反过来会让 `sent_payload`（发送时快照）的顺序和真正发出去的**对不上**。
+**⑤ 在裁剪流水线之前，顺序是硬的**：system 要先注入并写进 `withSystem`，
+后面的图预算说明与裁剪才能看到它；反过来会让 `sent_payload`（发送时快照）的顺序
+和真正发出去的**对不上**。
 
 **为什么用响应头而不是在 SSE 里插一帧**：那会破坏「响应原样透传」这条从第一天就定死的规矩，
 前端解析也多一个分支。
@@ -593,8 +594,8 @@ select distinct model from relay_usage
   `injectDefaultSystemPrompt()`。**前端不拼 system**，改文案只改这一个常量、不发版前端。
 - **只在一条 `role === "system"` 都没有时才注入**；前端已经给了 system 就用前端的，
   **不覆盖、不加双份**。
-- **注入在裁剪之前**（顺序第 ⑤ → ⑥ 步）：`trimHistory` 会无条件保留 system 并放最前面，
-  先注入再裁它自然活下来，`sent_payload` 的顺序也和真正发出去的一致。
+- **注入在裁剪流水线之前**（顺序第 ⑤ → ⑥ 步）：先注入再进图预算 / 裁剪，
+  system 自然活下来，`sent_payload` 的顺序也和真正发出去的一致。
 - **文案刻意不承诺做不到的事**：是中文，不提联网 / 搜索 / 图片 / 多模态 / 工具调用
   （第一阶段本来就不支持），也不写模型名（换模型时那句话不能变成假话）。有测试钉着。
   **文案原文只在 `chatLimits.ts` 那个常量里，本文不抄**——抄一份就会过期。
@@ -604,14 +605,18 @@ select distinct model from relay_usage
 
 ### 裁剪上限
 
-- 两个上限 `MAX_HISTORY_MESSAGES` / `MAX_HISTORY_CHARS` **都生效**，
-  先到哪个算哪个。具体数字和「为什么是这两个数」见 [ref/config.md](ref/config.md)；
-  数字只在 `chatLimits.ts` 定义一处。
-- 从**最老的**开始裁；**system 无条件保留**；**至少保留最新那条**（哪怕单条就超预算）。
-- 裁了就通过响应头 `x-chat-truncated` 告诉前端，界面显示「前面的对话被裁掉了 N 条」——
-  **必须告诉**，否则用户会以为 AI 失忆。
-- 这是「条数 / 字符」上限，**不是 token 预算**：不同模型分词不同，同样的字符数可能差一倍。
-  真正的 token 预算还没做，详见 [TECH-DEBT.md](ledger/TECH-DEBT.md)。
+**2026-12-15 起 `trimHistory()` 停用，全量历史照发。** 原来的两个上限
+`MAX_HISTORY_MESSAGES` / `MAX_HISTORY_CHARS` 还在 `chatLimits.ts` 里定义，
+但 `route.ts` 不再调用 `trimHistory()`，`x-chat-truncated` 也不会再出现；
+界面上的「前面的对话被裁掉了 N 条」提示自然不会再触发。恢复方法见
+`route.ts` 里那段注释（取消两行注释 + 把测试里的那条断言加回来）。
+
+- 现在唯一还生效的历史闸门是**图片的真实字节预算**
+  `HISTORY_IMAGE_BYTES_BUDGET`（24MB，见 [CHAT-IMAGES.md](CHAT-IMAGES.md)）：
+  取图前后各过一遍 `planHistoryImages()`，超了从最旧的摘图。
+- **越聊越贵 / 最终被上游拒**的代价回到台面，详见
+  [TECH-DEBT.md](ledger/TECH-DEBT.md) 的 E2；真正的 token 预算（含恢复裁剪后怎么算）
+  也记在那里。
 
 
 ## 用量怎么区分网页版 / API
@@ -687,8 +692,8 @@ select distinct model from relay_usage
   选过的模型会被记住（`relay-chat-model-v1`），下次打开还是它。
   `phase === "loading"` 时整页只显示「加载中…」，**下拉框根本不出现**——
   不会出现「先闪一下 DeepSeek 再跳回 Claude」
-- **会话被裁 / 没存上**：被裁时气泡上方显示「前面的对话被裁掉了 N 条」；
-  这一轮没存上时提示「这一轮没存上，刷新后会消失」，但**不打断对话**
+- **会话没存上**：这一轮没存上时提示「这一轮没存上，刷新后会消失」，
+  但**不打断对话**（裁剪停用期间不会再出现「被裁掉了 N 条」）
 
 前端页面结构：服务端组件（`page.tsx`）只做「认人 + 注入样式」，
 数据由浏览器 fetch 后端接口拿，避免服务端组件再去调自己的 API。
@@ -753,9 +758,11 @@ select distinct model from relay_usage
 19. **给流式响应加响应头，不能 `res.clone()` 再包一层**，必须
     `new Response(res.body, { status, headers })`。`clone()` 是「一条流分成两半」，
     两个 Response 各持一半，谁先被 GC 谁的流就断。见 [PITFALLS.md](ledger/PITFALLS.md)。
-20. **裁剪完 body 必须删掉 `content-length`。** 裁剪改变了 body 长度，留着会让
-    `forward()` 的体积闸门把本该能过的大请求仍判 413，等于白裁；而且 fetch 可能因长度不符报错。
-21. **`injectDefaultSystemPrompt()` 必须在 `trimHistory()` 之前。** 反过来 `sent_payload`
+20. **重建请求 body 时仍要删掉 `content-length`。** 取回历史图（以及恢复后的裁剪）会改变 body 长度，
+    留着会让 `forward()` 的体积闸门把本该能过的大请求仍判 413，
+    而且 fetch 可能因长度不符报错——这是既有约束，不随裁剪停用而失效。
+21. **`injectDefaultSystemPrompt()` 必须在裁剪流水线之前。** `withSystem` 要先拿到 system，
+    后面的图预算说明与（恢复后的）裁剪才能把它一起带上；反过来 `sent_payload`
     的顺序会和真正发出去的对不上，而快照存在的意义就是「能一字不差重建那次请求」。
 22. **硬删没有后悔药。** 删会话必须显式先删消息再删会话（不靠级联），
     `deleted_at` 不读不写。原因见 [PITFALLS.md](ledger/PITFALLS.md)。
@@ -792,7 +799,7 @@ select distinct model from relay_usage
 | B4 / B5 | 不支持删单条 / 不支持多开 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（✅ 已修） |
 | B6 | 没有重新生成 / 编辑 / 复制 | 仍未做——不在本轮范围，没登记成技术债 |
 | B7 | 模型下拉只有白名单那几个 | 与前面那条「模型名可信度」的缺口一起决定范围 |
-| C1 | 上下文不裁剪 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（◐ 部分修） |
+| C1 | 上下文不裁剪 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（2026-12-15 起裁剪停用，全量历史照发；按 E2 查） |
 | C2 / C3 | 换设备就丢 / 两标签互相覆盖 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（✅ 已修） |
 | C4 | 移动端软键盘布局 | 未登记为技术债（需实机复现后再定） |
 | C5 | 没有 Markdown / 代码高亮 | [TECH-DEBT.md](ledger/TECH-DEBT.md)（✅ 已修，**代码高亮是 V2 一起补的**） |
